@@ -1,0 +1,22 @@
+[package]
+name = "ferrostat"
+version = "0.1.0"
+edition = "2021"
+description = "Statistics and machine learning for Rust, written from scratch with zero dependencies."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gsoultan/ferrostat"
+readme = "README.md"
+keywords = ["statistics", "math", "linear-algebra", "probability", "machine-learning"]
+categories = ["mathematics", "science", "algorithms"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+# `!(x > 0.0)` is used on purpose: unlike `x <= 0.0`, it also rejects NaN.
+neg_cmp_op_on_partial_ord = "allow"
+# Index loops mirror the textbook algorithms and are clearer for linear algebra.
+needless_range_loop = "allow"

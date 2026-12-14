@@ -1,0 +1,127 @@
+//! The library-wide error type.
+
+use std::fmt;
+
+/// Every fallible function in ferrostat returns this error type.
+///
+/// Library code never panics on bad input: empty data, mismatched
+/// dimensions, invalid parameters and numerical failures are all reported
+/// through one of these variants.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StatError {
+    /// The input contained no data, or too little data for the computation
+    /// (for example a sample variance of one value).
+    EmptyInput,
+    /// The input needs at least `needed` values but only `got` were given.
+    NotEnoughData {
+        /// Minimum number of values required.
+        needed: usize,
+        /// Number of values supplied.
+        got: usize,
+    },
+    /// The input contained `NaN` (ferrostat rejects NaN instead of
+    /// propagating it, see the crate docs).
+    NaNInput,
+    /// Two inputs that must have matching sizes did not.
+    DimensionMismatch {
+        /// The size that was expected.
+        expected: usize,
+        /// The size that was found.
+        found: usize,
+    },
+    /// A matrix was not square where a square matrix is required.
+    NotSquare {
+        /// Number of rows.
+        rows: usize,
+        /// Number of columns.
+        cols: usize,
+    },
+    /// A matrix was singular (or numerically singular), so it cannot be
+    /// inverted or used to solve a system.
+    SingularMatrix,
+    /// A matrix was not symmetric positive-definite where one is required.
+    NotPositiveDefinite,
+    /// A parameter was outside its valid domain.
+    InvalidParameter(String),
+    /// An iterative algorithm did not converge within its iteration limit.
+    NoConvergence {
+        /// The algorithm that failed.
+        algorithm: &'static str,
+        /// The number of iterations performed.
+        iterations: usize,
+    },
+}
+
+impl fmt::Display for StatError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StatError::EmptyInput => write!(f, "input is empty"),
+            StatError::NotEnoughData { needed, got } => {
+                write!(f, "need at least {needed} values, got {got}")
+            }
+            StatError::NaNInput => write!(f, "input contains NaN"),
+            StatError::DimensionMismatch { expected, found } => {
+                write!(f, "dimension mismatch: expected {expected}, found {found}")
+            }
+            StatError::NotSquare { rows, cols } => {
+                write!(f, "matrix must be square, got {rows}x{cols}")
+            }
+            StatError::SingularMatrix => write!(f, "matrix is singular"),
+            StatError::NotPositiveDefinite => {
+                write!(f, "matrix is not symmetric positive-definite")
+            }
+            StatError::InvalidParameter(msg) => write!(f, "invalid parameter: {msg}"),
+            StatError::NoConvergence {
+                algorithm,
+                iterations,
+            } => write!(
+                f,
+                "{algorithm} did not converge after {iterations} iterations"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StatError {}
+
+/// Shorthand for `Result<T, StatError>`.
+pub type Result<T> = std::result::Result<T, StatError>;
+
+/// Returns `Err(NaNInput)` if any value is NaN, `Err(EmptyInput)` if empty.
+pub(crate) fn check_data(data: &[f64]) -> Result<()> {
+    if data.is_empty() {
+        return Err(StatError::EmptyInput);
+    }
+    if data.iter().any(|x| x.is_nan()) {
+        return Err(StatError::NaNInput);
+    }
+    Ok(())
+}
+
+/// Like [`check_data`] but also requires at least `n` values.
+pub(crate) fn check_len(data: &[f64], n: usize) -> Result<()> {
+    check_data(data)?;
+    if data.len() < n {
+        return Err(StatError::NotEnoughData {
+            needed: n,
+            got: data.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Requires two slices of equal length.
+pub(crate) fn check_same_len(a: &[f64], b: &[f64]) -> Result<()> {
+    if a.len() != b.len() {
+        return Err(StatError::DimensionMismatch {
+            expected: a.len(),
+            found: b.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Builds an `InvalidParameter` error.
+pub(crate) fn invalid(msg: impl Into<String>) -> StatError {
+    StatError::InvalidParameter(msg.into())
+}
