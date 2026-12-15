@@ -11,15 +11,21 @@
 
 use std::f64::consts::PI;
 
-use crate::error::{invalid, Result, StatError};
-use crate::numeric::invert_monotone;
+use crate::error::{invalid, Result};
+
+mod beta_inc;
+mod erf;
+mod gamma_inc;
+
+pub use beta_inc::{beta_inc, beta_inc_inv};
+
+#[allow(unused_imports)] // For distributions that carry an argument's rounding error.
+pub(crate) use erf::erfc_dd;
+pub use erf::{erf, erf_inv, erfc, erfc_inv};
+pub use gamma_inc::{gamma_p, gamma_p_inv, gamma_q, gamma_q_inv};
 
 /// `ln(√(2π))`.
 const LN_SQRT_2PI: f64 = 0.918_938_533_204_672_8;
-/// Tiny number used by Lentz's method to avoid division by zero.
-const FPMIN: f64 = 1e-300;
-/// Iteration limit for series and continued fractions.
-const MAX_ITER: usize = 100_000;
 
 /// Lanczos approximation coefficients, g = 7, n = 9.
 const LANCZOS_G: f64 = 7.0;
@@ -44,6 +50,118 @@ fn lanczos_sum(x: f64) -> f64 {
     a
 }
 
+/// `sin(πx)`, exact in its argument reduction: `x − round(x)` is computed
+/// without rounding, so the result keeps full relative precision next to
+/// the integers (where `(π·x).sin()` loses it all).
+fn sin_pi(x: f64) -> f64 {
+    let n = x.round();
+    let s = (PI * (x - n)).sin();
+    if n % 2.0 == 0.0 {
+        s
+    } else {
+        -s
+    }
+}
+
+/// `π·cot(πx)`, with the same exact argument reduction as [`sin_pi`]
+/// (cot has period π, so only `x − round(x)` matters).
+fn pi_cot_pi(x: f64) -> f64 {
+    PI / (PI * (x - x.round())).tan()
+}
+
+/// Taylor coefficients of `ln Γ(2 + z)`: `(1 − γ)` then
+/// `(−1)ᵏ (ζ(k) − 1)/k` for k = 2…30 (computed with mpmath at 50 digits).
+/// For `|z| <= ½` the terms fall like `4⁻ᵏ`, so thirty reach full precision.
+#[allow(clippy::excessive_precision)]
+const LN_GAMMA_2: [f64; 30] = [
+    0.42278433509846713,
+    0.3224670334241132,
+    -0.0673523010531981,
+    0.020580808427784546,
+    -0.007385551028673986,
+    0.0028905103307415234,
+    -0.001192753911703261,
+    0.0005096695247430425,
+    -0.00022315475845357939,
+    9.945751278180853e-05,
+    -4.492623673813314e-05,
+    2.050721277567069e-05,
+    -9.439488275268397e-06,
+    4.374866789907488e-06,
+    -2.039215753801366e-06,
+    9.55141213040742e-07,
+    -4.492469198764566e-07,
+    2.1207184805554665e-07,
+    -1.0043224823968099e-07,
+    4.7698101693639804e-08,
+    -2.2711094608943164e-08,
+    1.0838659214896955e-08,
+    -5.183475041970047e-09,
+    2.4836745438024785e-09,
+    -1.1921401405860912e-09,
+    5.731367241678862e-10,
+    -2.7595228851242334e-10,
+    1.330476437424449e-10,
+    -6.4229645638381e-11,
+    3.1044247747322276e-11,
+];
+
+/// `ln Γ(2 + z)` for `|z| <= ½`, accurate to an ulp of the result even next
+/// to the root at `z = 0`.
+fn ln_gamma_2(z: f64) -> f64 {
+    z * erf::poly(&LN_GAMMA_2, z)
+}
+
+/// The positive root of ψ, as a double-double `X0_HI + X0_LO`.
+const DIGAMMA_ROOT_HI: f64 = 1.4616321449683622;
+const DIGAMMA_ROOT_LO: f64 = 9.549995429965697e-17;
+/// Taylor coefficients of ψ around its positive root, `ψ⁽ᵏ⁾(x₀)/k!` for
+/// k = 1…40 (mpmath, 50 digits); for `|x − x₀| <= 0.54` the terms fall like
+/// `0.37ᵏ`.
+#[allow(clippy::excessive_precision)]
+const DIGAMMA_AT_ROOT: [f64; 40] = [
+    0.9676722454476212,
+    -0.4427631689835921,
+    0.258499760955651,
+    -0.16394270544240652,
+    0.10782405069126237,
+    -0.07219956125645471,
+    0.04880428816414311,
+    -0.03316112647484736,
+    0.022597648232218104,
+    -0.01542476590494896,
+    0.010538791616612175,
+    -0.007204534386356869,
+    0.004926781395729853,
+    -0.003369801655439328,
+    0.002305126326734928,
+    -0.0015769367714301972,
+    0.0010788252019162967,
+    -0.0007380709389960052,
+    0.000504953265834602,
+    -0.0003454680251063077,
+    0.00023635601564027053,
+    -0.00016170622091974803,
+    0.0001106337276874741,
+    -7.569179582195066e-05,
+    5.178575795222081e-05,
+    -3.5430070947659604e-05,
+    2.424006611860132e-05,
+    -1.6584242271854135e-05,
+    1.134638458466385e-05,
+    -7.762817668462094e-06,
+    5.3110609208898636e-06,
+    -3.6336507898010456e-06,
+    2.486022733129538e-06,
+    -1.7008538854332607e-06,
+    1.1636675363548843e-06,
+    -7.96142543124197e-07,
+    5.446941930669446e-07,
+    -3.7266161283438227e-07,
+    2.549626552021554e-07,
+    -1.7443695117727745e-07,
+];
+
 /// The gamma function Γ(x).
 ///
 /// Exact for positive integers up to 171 (where it is `(x-1)!`). Returns
@@ -64,16 +182,36 @@ pub fn gamma(x: f64) -> f64 {
     }
     if x < 0.5 {
         // Reflection formula.
-        return PI / ((PI * x).sin() * gamma(1.0 - x));
+        return PI / (sin_pi(x) * gamma(1.0 - x));
     }
     if x > 171.7 {
         return f64::INFINITY;
     }
-    let z = x - 1.0;
-    let t = z + LANCZOS_G + 0.5;
-    // Split the power to avoid intermediate overflow near the upper limit.
-    let half = t.powf((z + 0.5) / 2.0);
-    (2.0 * PI).sqrt() * half * (-t).exp() * half * lanczos_sum(z)
+    if x < 2.5 {
+        // |ln Γ| < 0.6 here and ln_gamma is accurate to an ulp, so exp
+        // adds only about one more.
+        return ln_gamma(x).exp();
+    }
+    // Γ(x) = Γ(w)·w(w+1)…(x−1) with w in [1.5, 2.5): products of exact
+    // inputs (eight independent chains, so the latency overlaps) instead of
+    // the Lanczos power, whose x·ln t rounding costs hundreds of ulps.
+    let n = (x - 1.5).floor();
+    let w = x - n;
+    let mut acc = [1.0; 8];
+    acc[0] = ln_gamma(w).exp();
+    let mut k = w;
+    while k + 7.0 < x - 0.25 {
+        for (j, a) in acc.iter_mut().enumerate() {
+            *a *= k + j as f64;
+        }
+        k += 8.0;
+    }
+    while k < x - 0.25 {
+        acc[0] *= k;
+        k += 1.0;
+    }
+    // Pairwise, so no partial product overflows before the true result.
+    ((acc[0] * acc[1]) * (acc[2] * acc[3])) * ((acc[4] * acc[5]) * (acc[6] * acc[7]))
 }
 
 /// The natural log of `|Γ(x)|`.
@@ -90,9 +228,6 @@ pub fn ln_gamma(x: f64) -> f64 {
     if x <= 0.0 && x == x.floor() {
         return f64::INFINITY;
     }
-    if x == 1.0 || x == 2.0 {
-        return 0.0;
-    }
     if x.abs() < 1e-8 {
         // Γ(x) = 1/x − γ + O(x), so ln|Γ(x)| = −ln|x| − γx + O(x²). Needed
         // for subnormal x, where π / sin(πx) below would overflow.
@@ -100,11 +235,23 @@ pub fn ln_gamma(x: f64) -> f64 {
     }
     if x < 0.5 {
         // Reflection: ln|Γ(x)| = ln(π / |sin(πx)|) − ln|Γ(1 − x)|.
-        return (PI / (PI * x).sin().abs()).ln() - ln_gamma(1.0 - x);
+        return (PI / sin_pi(x).abs()).ln() - ln_gamma(1.0 - x);
     }
-    if x > 1e15 {
-        // Stirling's series; Lanczos loses accuracy at astronomically large x.
-        return (x - 0.5) * x.ln() - x + LN_SQRT_2PI + 1.0 / (12.0 * x);
+    if x >= 10.0 {
+        // Stirling's series: cheaper than the Lanczos sum (no divisions in a
+        // loop) and more accurate, since the Lanczos coefficients carry a
+        // relative error of about 1e-13 for large x.
+        return (x - 0.5) * x.ln() - x + LN_SQRT_2PI + stirling_mu(x);
+    }
+    if x < 1.5 {
+        // ln Γ(x) = ln Γ(2 + z) − ln(1 + z) with z = x − 1 exact; keeps full
+        // relative precision next to the root at x = 1.
+        let z = x - 1.0;
+        return ln_gamma_2(z) - z.ln_1p();
+    }
+    if x < 2.5 {
+        // Next to the root at x = 2 (x − 2 is exact).
+        return ln_gamma_2(x - 2.0);
     }
     let z = x - 1.0;
     let t = z + LANCZOS_G + 0.5;
@@ -123,7 +270,13 @@ pub fn digamma(x: f64) -> f64 {
     }
     if x < 0.0 {
         // Reflection: ψ(1 − x) − ψ(x) = π cot(πx).
-        return digamma(1.0 - x) - PI / (PI * x).tan();
+        return digamma(1.0 - x) - pi_cot_pi(x);
+    }
+    if (1.0..=2.0).contains(&x) {
+        // Around the root x₀ ≈ 1.4616 the recurrence below cancels; use the
+        // Taylor series in (x − x₀), with x₀ in double-double.
+        let d = (x - DIGAMMA_ROOT_HI) - DIGAMMA_ROOT_LO;
+        return d * erf::poly(&DIGAMMA_AT_ROOT, d);
     }
     let mut x = x;
     let mut result = 0.0;
@@ -202,501 +355,32 @@ pub fn ln_beta(a: f64, b: f64) -> Result<f64> {
         return Err(invalid("beta needs a > 0 and b > 0"));
     }
     let (small, large) = if a < b { (a, b) } else { (b, a) };
-    if large < 30.0 {
+    if large < 10.0 {
         return Ok(ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b));
     }
     // ln Γ(large) − ln Γ(small + large) suffers cancellation when computed
     // directly; expand both with Stirling's series and subtract analytically.
     let sum = small + large;
-    let diff = -(large - 0.5) * (small / large).ln_1p() - small * sum.ln()
-        + small
-        + stirling_correction(large)
-        - stirling_correction(sum);
+    let diff =
+        -(large - 0.5) * (small / large).ln_1p() - small * sum.ln() + small + stirling_mu(large)
+            - stirling_mu(sum);
     Ok(ln_gamma(small) + diff)
 }
 
-/// `ln Γ(x) − [(x − ½) ln x − x + ln √(2π)]`, accurate for `x >= 30`.
-fn stirling_correction(x: f64) -> f64 {
+/// The Stirling correction `μ(x) = ln Γ(x) − [(x − ½) ln x − x + ln √(2π)]`,
+/// accurate to an ulp of `μ` for `x >= 10` (nine terms of the asymptotic
+/// series, the last of order `x⁻¹⁷`).
+pub(crate) fn stirling_mu(x: f64) -> f64 {
     let inv = 1.0 / x;
-    let inv2 = inv * inv;
-    inv * (1.0 / 12.0 - inv2 * (1.0 / 360.0 - inv2 * (1.0 / 1260.0 - inv2 / 1680.0)))
-}
-
-// ---------------------------------------------------------------------------
-// Incomplete gamma
-// ---------------------------------------------------------------------------
-
-fn check_gamma_args(a: f64, x: f64) -> Result<()> {
-    if a.is_nan() || x.is_nan() {
-        return Err(StatError::NaNInput);
-    }
-    if !(a > 0.0) || !a.is_finite() {
-        return Err(invalid("incomplete gamma needs finite a > 0"));
-    }
-    if x < 0.0 {
-        return Err(invalid("incomplete gamma needs x >= 0"));
-    }
-    Ok(())
-}
-
-/// `x^a e^(−x) / Γ(a)`, computed in log space.
-fn gamma_prefactor(a: f64, x: f64) -> f64 {
-    (a * x.ln() - x - ln_gamma(a)).exp()
-}
-
-/// Series for P(a, x); converges quickly for x < a + 1.
-fn gamma_p_series(a: f64, x: f64) -> Result<f64> {
-    let mut ap = a;
-    let mut del = 1.0 / a;
-    let mut sum = del;
-    for _ in 0..MAX_ITER {
-        ap += 1.0;
-        del *= x / ap;
-        sum += del;
-        if del.abs() < sum.abs() * f64::EPSILON {
-            return Ok(sum * gamma_prefactor(a, x));
-        }
-    }
-    Err(StatError::NoConvergence {
-        algorithm: "incomplete gamma series",
-        iterations: MAX_ITER,
-    })
-}
-
-/// Continued fraction for Q(a, x) (modified Lentz); converges for x >= a + 1.
-fn gamma_q_cf(a: f64, x: f64) -> Result<f64> {
-    let mut b = x + 1.0 - a;
-    let mut c = 1.0 / FPMIN;
-    let mut d = 1.0 / b;
-    let mut h = d;
-    for i in 1..MAX_ITER {
-        let an = -(i as f64) * (i as f64 - a);
-        b += 2.0;
-        d = an * d + b;
-        if d.abs() < FPMIN {
-            d = FPMIN;
-        }
-        c = b + an / c;
-        if c.abs() < FPMIN {
-            c = FPMIN;
-        }
-        d = 1.0 / d;
-        let del = d * c;
-        h *= del;
-        if (del - 1.0).abs() < f64::EPSILON {
-            return Ok(gamma_prefactor(a, x) * h);
-        }
-    }
-    Err(StatError::NoConvergence {
-        algorithm: "incomplete gamma continued fraction",
-        iterations: MAX_ITER,
-    })
-}
-
-/// The regularized lower incomplete gamma function
-/// `P(a, x) = γ(a, x) / Γ(a)`, for `a > 0`, `x >= 0`.
-///
-/// This is the CDF of the Gamma(a, 1) distribution.
-pub fn gamma_p(a: f64, x: f64) -> Result<f64> {
-    check_gamma_args(a, x)?;
-    if x == 0.0 {
-        return Ok(0.0);
-    }
-    if x == f64::INFINITY {
-        return Ok(1.0);
-    }
-    if x < a + 1.0 {
-        gamma_p_series(a, x)
-    } else {
-        Ok(1.0 - gamma_q_cf(a, x)?)
-    }
-}
-
-/// The regularized upper incomplete gamma function
-/// `Q(a, x) = 1 − P(a, x)`, computed directly so small tails keep their
-/// precision.
-pub fn gamma_q(a: f64, x: f64) -> Result<f64> {
-    check_gamma_args(a, x)?;
-    if x == 0.0 {
-        return Ok(1.0);
-    }
-    if x == f64::INFINITY {
-        return Ok(0.0);
-    }
-    if x < a + 1.0 {
-        Ok(1.0 - gamma_p_series(a, x)?)
-    } else {
-        gamma_q_cf(a, x)
-    }
-}
-
-/// Initial guess for the inverse of P(a, ·) (Numerical Recipes, 3rd ed.).
-fn gamma_inv_guess(a: f64, p: f64) -> f64 {
-    if a > 1.0 {
-        let pp = if p < 0.5 { p } else { 1.0 - p };
-        let t = (-2.0 * pp.ln()).sqrt();
-        let mut x = (2.30753 + t * 0.27061) / (1.0 + t * (0.99229 + t * 0.04481)) - t;
-        if p < 0.5 {
-            x = -x;
-        }
-        (a * (1.0 - 1.0 / (9.0 * a) - x / (3.0 * a.sqrt())).powi(3)).max(1e-3)
-    } else {
-        let t = 1.0 - a * (0.253 + a * 0.12);
-        if p < t {
-            (p / t).powf(1.0 / a)
-        } else {
-            1.0 - (1.0 - (p - t) / (1.0 - t)).ln()
-        }
-    }
-}
-
-/// An upper bound `hi` with `P(a, hi) >= p`, found by doubling.
-fn gamma_upper_bracket(a: f64, start: f64, upper_tail: bool, target: f64) -> Result<f64> {
-    let mut hi = start.max(a).max(1.0);
-    for _ in 0..2000 {
-        let reached = if upper_tail {
-            gamma_q(a, hi)? <= target
-        } else {
-            gamma_p(a, hi)? >= target
-        };
-        if reached {
-            return Ok(hi);
-        }
-        hi *= 2.0;
-    }
-    Ok(hi)
-}
-
-/// The inverse of `P(a, ·)`: the `x` with `P(a, x) = p`, for `p` in `[0, 1]`.
-pub fn gamma_p_inv(a: f64, p: f64) -> Result<f64> {
-    check_gamma_args(a, 0.0)?;
-    if !(0.0..=1.0).contains(&p) {
-        return Err(invalid("gamma_p_inv needs p in [0, 1]"));
-    }
-    if p == 0.0 {
-        return Ok(0.0);
-    }
-    if p == 1.0 {
-        return Ok(f64::INFINITY);
-    }
-    // For upper-half probabilities, inverting Q keeps more precision.
-    if p > 0.9 {
-        return gamma_q_inv(a, 1.0 - p);
-    }
-    let x0 = gamma_inv_guess(a, p);
-    let hi = gamma_upper_bracket(a, x0, false, p)?;
-    invert_monotone(
-        |x| Ok((gamma_p(a, x)?, gamma_density(a, x))),
-        p,
-        0.0,
-        hi,
-        x0,
-        true,
-    )
-}
-
-/// The inverse of `Q(a, ·)`: the `x` with `Q(a, x) = q`, for `q` in `[0, 1]`.
-pub fn gamma_q_inv(a: f64, q: f64) -> Result<f64> {
-    check_gamma_args(a, 0.0)?;
-    if !(0.0..=1.0).contains(&q) {
-        return Err(invalid("gamma_q_inv needs q in [0, 1]"));
-    }
-    if q == 0.0 {
-        return Ok(f64::INFINITY);
-    }
-    if q == 1.0 {
-        return Ok(0.0);
-    }
-    if q > 0.1 {
-        return gamma_p_inv(a, 1.0 - q);
-    }
-    let x0 = gamma_inv_guess(a, 1.0 - q);
-    let hi = gamma_upper_bracket(a, x0, true, q)?;
-    // Q is decreasing: invert the increasing function −Q.
-    invert_monotone(
-        |x| Ok((-gamma_q(a, x)?, gamma_density(a, x))),
-        -q,
-        0.0,
-        hi,
-        x0,
-        true,
-    )
-}
-
-/// The Gamma(a, 1) density, the derivative of P(a, x).
-fn gamma_density(a: f64, x: f64) -> f64 {
-    if x <= 0.0 {
-        return if a < 1.0 {
-            f64::INFINITY
-        } else if a == 1.0 {
-            1.0
-        } else {
-            0.0
-        };
-    }
-    ((a - 1.0) * x.ln() - x - ln_gamma(a)).exp()
-}
-
-// ---------------------------------------------------------------------------
-// Incomplete beta
-// ---------------------------------------------------------------------------
-
-fn check_beta_args(a: f64, b: f64) -> Result<()> {
-    if a.is_nan() || b.is_nan() {
-        return Err(StatError::NaNInput);
-    }
-    if !(a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()) {
-        return Err(invalid("incomplete beta needs finite a > 0 and b > 0"));
-    }
-    Ok(())
-}
-
-/// Continued fraction for the incomplete beta function (modified Lentz).
-fn beta_cf(a: f64, b: f64, x: f64) -> Result<f64> {
-    let qab = a + b;
-    let qap = a + 1.0;
-    let qam = a - 1.0;
-    let mut c = 1.0;
-    let mut d = 1.0 - qab * x / qap;
-    if d.abs() < FPMIN {
-        d = FPMIN;
-    }
-    d = 1.0 / d;
-    let mut h = d;
-    for m in 1..MAX_ITER {
-        let m = m as f64;
-        let m2 = 2.0 * m;
-        let aa = m * (b - m) * x / ((qam + m2) * (a + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < FPMIN {
-            d = FPMIN;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < FPMIN {
-            c = FPMIN;
-        }
-        d = 1.0 / d;
-        h *= d * c;
-        let aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < FPMIN {
-            d = FPMIN;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < FPMIN {
-            c = FPMIN;
-        }
-        d = 1.0 / d;
-        let del = d * c;
-        h *= del;
-        if (del - 1.0).abs() < f64::EPSILON {
-            return Ok(h);
-        }
-    }
-    Err(StatError::NoConvergence {
-        algorithm: "incomplete beta continued fraction",
-        iterations: MAX_ITER,
-    })
-}
-
-/// The regularized incomplete beta function `I_x(a, b)`, for `a, b > 0`
-/// and `x` in `[0, 1]`.
-///
-/// This is the CDF of the Beta(a, b) distribution.
-pub fn beta_inc(a: f64, b: f64, x: f64) -> Result<f64> {
-    check_beta_args(a, b)?;
-    if x.is_nan() {
-        return Err(StatError::NaNInput);
-    }
-    if !(0.0..=1.0).contains(&x) {
-        return Err(invalid("incomplete beta needs x in [0, 1]"));
-    }
-    if x == 0.0 || x == 1.0 {
-        return Ok(x);
-    }
-    let ln_front = a * x.ln() + b * (-x).ln_1p() - ln_beta(a, b)?;
-    // Divide by a (or b) in log space: for tiny shapes both the prefactor
-    // and the shape can be subnormal, and dividing them directly loses all
-    // precision.
-    if x < (a + 1.0) / (a + b + 2.0) {
-        Ok((ln_front - a.ln()).exp() * beta_cf(a, b, x)?)
-    } else {
-        Ok(1.0 - (ln_front - b.ln()).exp() * beta_cf(b, a, 1.0 - x)?)
-    }
-}
-
-/// The inverse of `I_·(a, b)`: the `x` in `[0, 1]` with `I_x(a, b) = p`.
-pub fn beta_inc_inv(a: f64, b: f64, p: f64) -> Result<f64> {
-    check_beta_args(a, b)?;
-    if !(0.0..=1.0).contains(&p) {
-        return Err(invalid("beta_inc_inv needs p in [0, 1]"));
-    }
-    if p == 0.0 || p == 1.0 {
-        return Ok(p);
-    }
-    // For upper-half probabilities, use the symmetry I_x(a, b) = 1 − I_{1−x}(b, a)
-    // so that the target stays small and precise.
-    if p > 0.5 {
-        return Ok(1.0 - beta_inc_inv(b, a, 1.0 - p)?);
-    }
-    // Initial guess (Numerical Recipes, 3rd ed.).
-    let x0 = if a >= 1.0 && b >= 1.0 {
-        let t = (-2.0 * p.ln()).sqrt();
-        let x = -((2.30753 + t * 0.27061) / (1.0 + t * (0.99229 + t * 0.04481)) - t);
-        let al = (x * x - 3.0) / 6.0;
-        let h = 2.0 / (1.0 / (2.0 * a - 1.0) + 1.0 / (2.0 * b - 1.0));
-        let w = x * (al + h).sqrt() / h
-            - (1.0 / (2.0 * b - 1.0) - 1.0 / (2.0 * a - 1.0)) * (al + 5.0 / 6.0 - 2.0 / (3.0 * h));
-        a / (a + b * (2.0 * w).exp())
-    } else {
-        let lna = (a / (a + b)).ln();
-        let lnb = (b / (a + b)).ln();
-        let t = (a * lna).exp() / a;
-        let u = (b * lnb).exp() / b;
-        let w = t + u;
-        if p < t / w {
-            (a * w * p).powf(1.0 / a)
-        } else {
-            1.0 - (b * w * (1.0 - p)).powf(1.0 / b)
-        }
-    };
-    let lb = ln_beta(a, b)?;
-    let density = move |x: f64| -> f64 {
-        if x <= 0.0 || x >= 1.0 {
-            return 0.0;
-        }
-        ((a - 1.0) * x.ln() + (b - 1.0) * (-x).ln_1p() - lb).exp()
-    };
-    let x0 = if x0.is_finite() && x0 > 0.0 && x0 < 1.0 {
-        x0
-    } else {
-        0.5
-    };
-    invert_monotone(
-        |x| Ok((beta_inc(a, b, x)?, density(x))),
-        p,
-        0.0,
-        1.0,
-        x0,
-        // Geometric bisection toward 0: for small shapes the root can be
-        // astronomically small (Beta(0.001, 0.001) at p = 0.025 is below
-        // the smallest f64), and halving linearly would need over 1000 steps.
-        true,
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Error function
-// ---------------------------------------------------------------------------
-
-/// The error function `erf(x) = 2/√π ∫₀ˣ e^(−t²) dt`.
-pub fn erf(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x.abs() < 1e-10 {
-        return 2.0 / PI.sqrt() * x;
-    }
-    // erf(x) = sign(x) · P(1/2, x²). Arguments are always valid here.
-    let p = gamma_p(0.5, x * x).unwrap_or(1.0);
-    if x < 0.0 {
-        -p
-    } else {
-        p
-    }
-}
-
-/// The complementary error function `erfc(x) = 1 − erf(x)`, accurate in
-/// the far tail where `1 − erf(x)` would round to zero.
-pub fn erfc(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x < 0.0 {
-        return 2.0 - erfc(-x);
-    }
-    if x < 1e-10 {
-        return 1.0 - 2.0 / PI.sqrt() * x;
-    }
-    gamma_q(0.5, x * x).unwrap_or(0.0)
-}
-
-/// Winitzki's approximation to the inverse error function, used as a
-/// starting point. `ln_1m_y2` is `ln(1 − y²)`.
-fn erf_inv_guess(ln_1m_y2: f64) -> f64 {
-    const A: f64 = 0.147;
-    let t = 2.0 / (PI * A) + ln_1m_y2 / 2.0;
-    ((t * t - ln_1m_y2 / A).sqrt() - t).sqrt()
-}
-
-/// The inverse error function: the `x` with `erf(x) = y`, for `y` in `[−1, 1]`.
-pub fn erf_inv(y: f64) -> Result<f64> {
-    if y.is_nan() {
-        return Err(StatError::NaNInput);
-    }
-    if !(-1.0..=1.0).contains(&y) {
-        return Err(invalid("erf_inv needs y in [-1, 1]"));
-    }
-    if y == 0.0 {
-        return Ok(0.0);
-    }
-    if y.abs() > 0.5 {
-        // Near ±1, work with erfc for precision.
-        let x = erfc_inv(1.0 - y.abs())?;
-        return Ok(x.copysign(y));
-    }
-    let target = y.abs();
-    let mut x = erf_inv_guess((1.0 - target * target).ln());
-    // Halley iterations: f = erf(x) − y, f' = 2/√π e^(−x²), f''/f' = −2x.
-    for _ in 0..50 {
-        let f = erf(x) - target;
-        let fp = 2.0 / PI.sqrt() * (-x * x).exp();
-        let step = f / (fp * (1.0 + x * f / fp));
-        x -= step;
-        if step.abs() <= 4.0 * f64::EPSILON * x.abs() {
-            break;
-        }
-    }
-    Ok(x.copysign(y))
-}
-
-/// The inverse complementary error function: the `x` with `erfc(x) = z`,
-/// for `z` in `[0, 2]`.
-pub fn erfc_inv(z: f64) -> Result<f64> {
-    if z.is_nan() {
-        return Err(StatError::NaNInput);
-    }
-    if !(0.0..=2.0).contains(&z) {
-        return Err(invalid("erfc_inv needs z in [0, 2]"));
-    }
-    if z == 0.0 {
-        return Ok(f64::INFINITY);
-    }
-    if z == 2.0 {
-        return Ok(f64::NEG_INFINITY);
-    }
-    if z > 1.0 {
-        return Ok(-erfc_inv(2.0 - z)?);
-    }
-    if z > 0.5 {
-        return erf_inv(1.0 - z);
-    }
-    // ln(1 − y²) with y = 1 − z, i.e. ln(z (2 − z)), without cancellation.
-    let mut x = erf_inv_guess(z.ln() + (2.0 - z).ln());
-    // Halley on f = erfc(x) − z, with f' = −2/√π e^(−x²).
-    for _ in 0..100 {
-        let f = erfc(x) - z;
-        let fp = -2.0 / PI.sqrt() * (-x * x).exp();
-        if fp == 0.0 {
-            break;
-        }
-        let step = f / (fp * (1.0 + x * f / fp));
-        x -= step;
-        if step.abs() <= 4.0 * f64::EPSILON * x.abs() {
-            break;
-        }
-    }
-    Ok(x)
+    let z = inv * inv;
+    inv * (1.0 / 12.0
+        + z * (-1.0 / 360.0
+            + z * (1.0 / 1260.0
+                + z * (-1.0 / 1680.0
+                    + z * (1.0 / 1188.0
+                        + z * (-691.0 / 360_360.0
+                            + z * (1.0 / 156.0
+                                + z * (-3617.0 / 122_400.0 + z * (43_867.0 / 244_188.0)))))))))
 }
 
 #[cfg(test)]
@@ -742,5 +426,59 @@ mod tests {
         assert_eq!(erf_inv(-1.0).unwrap(), f64::NEG_INFINITY);
         assert_eq!(erf(0.0), 0.0);
         assert_eq!(erfc(0.0), 1.0);
+    }
+
+    #[test]
+    fn special_cases_take_the_fast_paths_correctly() {
+        // a = ½: P = erf(√x).
+        assert!(close(
+            gamma_p(0.5, 2.0).unwrap(),
+            erf(2.0_f64.sqrt()),
+            1e-15
+        ));
+        // Integer a with x >= a: the finite sum, checked against e^(−x)(1 + x).
+        let x = 3.7_f64;
+        assert!(close(
+            gamma_q(2.0, x).unwrap(),
+            (-x).exp() * (1.0 + x),
+            1e-15
+        ));
+        // Half-integer a: Q(3/2, x) = erfc(√x) + 2√(x/π) e^(−x).
+        let want = erfc(x.sqrt()) + 2.0 * (x / PI).sqrt() * (-x).exp();
+        assert!(close(gamma_q(1.5, x).unwrap(), want, 1e-15));
+    }
+
+    #[test]
+    fn inverses_reach_far_tails() {
+        // Upper tails far below 1 − ε with a large shape used to fail.
+        let x = gamma_q_inv(42.5, 1e-23).unwrap();
+        assert!(close(gamma_q(42.5, x).unwrap(), 1e-23, 1e-12));
+        // The smallest subnormal still has a finite inverse.
+        let z = erfc_inv(5e-324).unwrap();
+        assert!(z.is_finite() && z > 27.0 && z < 27.5);
+        assert!(close(erfc(erfc_inv(1e-300).unwrap()), 1e-300, 1e-13));
+        // Round trips through the incomplete beta.
+        for &(a, b, p) in &[(2.0, 3.0, 0.3), (0.3, 3.2, 1e-7), (4955.0, 46.0, 0.25)] {
+            let x = beta_inc_inv(a, b, p).unwrap();
+            assert!(close(beta_inc(a, b, x).unwrap(), p, 1e-12), "{a} {b} {p}");
+        }
+    }
+
+    #[test]
+    fn huge_arguments_do_not_overflow_the_continued_fraction() {
+        assert_eq!(gamma_q(3.0, 1e300).unwrap(), 0.0);
+        assert_eq!(gamma_p(3.0, 1e300).unwrap(), 1.0);
+        assert_eq!(gamma_q(3.0, f64::MAX).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn erfc_dd_carries_the_low_part() {
+        // erfc(26 + 2⁻⁴⁸) vs erfc(26): the low part moves the result by
+        // about 2·26·2⁻⁴⁸ ≈ 1.8e-13 relative, ~800 ulps.
+        let lo = 2f64.powi(-48);
+        let shifted = erf::erfc_dd(26.0, lo);
+        let ratio = shifted / erfc(26.0);
+        let want = (-(2.0 * 26.0 + 1.0 / 26.0) * lo).exp();
+        assert!((ratio - want).abs() < 1e-15, "{ratio} {want}");
     }
 }
