@@ -44,6 +44,26 @@ Speed: `mean` and `variance` got faster (0.6–0.8×), skewness and kurtosis
 about 12% slower, covariance and correlation unchanged; `Matrix::solve`
 costs 1.5× at n = 100 (2.7× at n = 10) for the refinement.
 
+## Unreleased: hypothesis tests
+
+- New `hypothesis` module matching `scipy.stats`: `ttest_1samp`,
+  `ttest_ind` (Student and Welch), `ttest_rel` with
+  `TTest::confidence_interval`; `f_oneway`; `chisquare`,
+  `chi2_contingency`, `expected_freq`; `mannwhitneyu`; `wilcoxon`,
+  `wilcoxon_paired`; `ks_1samp`, `ks_2samp`; `shapiro`. Each takes an
+  `Alternative` where it has a direction and, for rank and KS tests, a
+  `Method` (`Auto` follows SciPy's rules for exact versus asymptotic
+  p-values).
+- Null distributions `kolmogorov_smirnov_sf` (SciPy's `kstwo`),
+  `smirnov_sf` (`ksone`) and `kolmogorov_sf` (`kstwobign`).
+- `ferrostat::Alternative` (two-sided, less, greater), shared with
+  resampling.
+- t-tests, ANOVA and `chisquare` never allocate. Rank, KS, Shapiro–Wilk
+  and contingency tests use stack scratch up to 512 values and have
+  `*_with` forms taking a reusable `Workspace`, so repeated tests never
+  allocate. Exact Mann–Whitney and Wilcoxon p-values build only the tail
+  of the null distribution they need.
+
 ## Unreleased: resampling
 
 ### Added
