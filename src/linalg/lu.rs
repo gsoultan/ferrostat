@@ -1,6 +1,6 @@
 //! LU decomposition with partial pivoting.
 
-use super::Matrix;
+use super::{dot, Matrix};
 use crate::error::{Result, StatError};
 
 /// `P A = L U` with partial (row) pivoting, for general square systems.
@@ -28,37 +28,42 @@ impl Lu {
         let mut perm: Vec<usize> = (0..n).collect();
         let mut sign = 1.0;
         let tol = a.max_abs() * n as f64 * f64::EPSILON;
+        let data = lu.as_mut_slice();
 
         for k in 0..n {
-            // Find the pivot row.
-            let mut p = k;
-            let mut best = lu[(k, k)].abs();
-            for i in (k + 1)..n {
-                let v = lu[(i, k)].abs();
-                if v > best {
-                    best = v;
-                    p = i;
-                }
-            }
+            // Find the pivot row (largest |value| in column k, rows k..n).
+            let (p, best) = data[k * n..]
+                .chunks_exact(n)
+                .map(|row| row[k].abs())
+                .enumerate()
+                .fold((0, f64::NEG_INFINITY), |(bi, bv), (i, v)| {
+                    if v > bv {
+                        (i, v)
+                    } else {
+                        (bi, bv)
+                    }
+                });
+            let p = p + k;
             if best <= tol || best == 0.0 {
                 return Err(StatError::SingularMatrix);
             }
             if p != k {
-                for j in 0..n {
-                    let s = lu.as_mut_slice();
-                    s.swap(k * n + j, p * n + j);
-                }
+                let (upper, lower) = data.split_at_mut(p * n);
+                upper[k * n..(k + 1) * n].swap_with_slice(&mut lower[..n]);
                 perm.swap(k, p);
                 sign = -sign;
             }
-            let pivot = lu[(k, k)];
-            for i in (k + 1)..n {
-                let f = lu[(i, k)] / pivot;
-                lu[(i, k)] = f;
+            // Eliminate below the pivot, one contiguous row at a time.
+            let (upper, lower) = data.split_at_mut((k + 1) * n);
+            let pivot_row = &upper[k * n..];
+            let pivot = pivot_row[k];
+            let pivot_tail = &pivot_row[k + 1..];
+            for row in lower.chunks_exact_mut(n) {
+                let f = row[k] / pivot;
+                row[k] = f;
                 if f != 0.0 {
-                    for j in (k + 1)..n {
-                        let v = lu[(k, j)];
-                        lu[(i, j)] -= f * v;
+                    for (x, &u) in row[k + 1..].iter_mut().zip(pivot_tail) {
+                        *x -= f * u;
                     }
                 }
             }
@@ -79,14 +84,12 @@ impl Lu {
         // Forward substitution with unit-diagonal L.
         for i in 0..n {
             let row = self.lu.row(i);
-            let s: f64 = (0..i).map(|j| row[j] * x[j]).sum();
-            x[i] -= s;
+            x[i] -= dot(&row[..i], &x[..i]);
         }
         // Back substitution with U.
         for i in (0..n).rev() {
             let row = self.lu.row(i);
-            let s: f64 = ((i + 1)..n).map(|j| row[j] * x[j]).sum();
-            x[i] = (x[i] - s) / row[i];
+            x[i] = (x[i] - dot(&row[i + 1..], &x[i + 1..])) / row[i];
         }
         Ok(x)
     }

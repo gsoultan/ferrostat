@@ -13,7 +13,9 @@ categories = ["mathematics", "science", "algorithms"]
 [dependencies]
 
 [lints.rust]
-unsafe_code = "forbid"
+# The library itself forbids unsafe (see src/lib.rs); only the
+# allocation-counting test harness opts in.
+unsafe_code = "deny"
 missing_docs = "warn"
 
 [lints.clippy]

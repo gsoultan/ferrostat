@@ -26,12 +26,30 @@ pub struct Matrix {
 
 impl Matrix {
     /// A `rows x cols` matrix of zeros.
+    ///
+    /// # Panics
+    /// Panics if `rows * cols` overflows or the allocation fails, like
+    /// `vec![0.0; n]`. Use [`try_zeros`](Self::try_zeros) for sizes that come
+    /// from untrusted input.
     pub fn zeros(rows: usize, cols: usize) -> Self {
         Self {
             rows,
             cols,
             data: vec![0.0; rows * cols],
         }
+    }
+
+    /// A `rows x cols` matrix of zeros, failing instead of panicking or
+    /// aborting when the size overflows or cannot be allocated.
+    pub fn try_zeros(rows: usize, cols: usize) -> Result<Self> {
+        let len = rows
+            .checked_mul(cols)
+            .ok_or(StatError::InvalidParameter("matrix size overflows usize"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len)
+            .map_err(|_| StatError::InvalidParameter("matrix is too large to allocate"))?;
+        data.resize(len, 0.0);
+        Ok(Self { rows, cols, data })
     }
 
     /// A `rows x cols` matrix with every element equal to `value`.
@@ -66,9 +84,12 @@ impl Matrix {
     ///
     /// Fails if `data.len() != rows * cols`.
     pub fn from_vec(rows: usize, cols: usize, data: Vec<f64>) -> Result<Self> {
-        if data.len() != rows * cols {
+        let expected = rows
+            .checked_mul(cols)
+            .ok_or(StatError::InvalidParameter("matrix size overflows usize"))?;
+        if data.len() != expected {
             return Err(StatError::DimensionMismatch {
-                expected: rows * cols,
+                expected,
                 found: data.len(),
             });
         }
@@ -260,17 +281,20 @@ impl Matrix {
 
     /// `selfᵀ * self`, the Gram matrix, computed without forming the transpose.
     pub fn gram(&self) -> Matrix {
-        let (n, p) = (self.rows, self.cols);
+        let p = self.cols;
         let mut g = Matrix::zeros(p, p);
-        for r in 0..n {
-            let row = self.row(r);
-            for i in 0..p {
-                let a = row[i];
+        if p == 0 {
+            return g;
+        }
+        // Accumulate the upper triangle as a sum of row outer products; the
+        // inner loop is a contiguous axpy the compiler vectorizes.
+        for row in self.data.chunks_exact(p) {
+            for (i, (g_row, &a)) in g.data.chunks_exact_mut(p).zip(row).enumerate() {
                 if a == 0.0 {
                     continue;
                 }
-                for j in i..p {
-                    g.data[i * p + j] += a * row[j];
+                for (gij, &rj) in g_row[i..].iter_mut().zip(&row[i..]) {
+                    *gij += a * rj;
                 }
             }
         }
@@ -401,8 +425,24 @@ impl Matrix {
 
 /// Dot product of two equal-length slices. Extra elements of the longer
 /// slice are ignored.
+///
+/// Keeps four independent partial sums so the multiplications and additions
+/// pipeline (and vectorize) instead of forming one serial chain.
+#[inline]
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let (ca, ra) = a.as_chunks::<4>();
+    let (cb, rb) = b.as_chunks::<4>();
+    let mut acc = [0.0; 4];
+    for (x, y) in ca.iter().zip(cb) {
+        for ((s, &u), &v) in acc.iter_mut().zip(x).zip(y) {
+            *s += u * v;
+        }
+    }
+    let tail: f64 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
+    let [a0, a1, a2, a3] = acc;
+    (a0 + a1) + (a2 + a3) + tail
 }
 
 /// Euclidean norm of a vector.

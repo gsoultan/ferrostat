@@ -57,6 +57,17 @@ fn single_pass(c: &mut Criterion) {
                 s
             })
         });
+        g.bench_with_input(
+            BenchmarkId::new("online_extend_from_slice", n),
+            &x,
+            |b, x| {
+                b.iter(|| {
+                    let mut s = d::OnlineStats::new();
+                    let _ = s.extend_from_slice(black_box(x));
+                    s
+                })
+            },
+        );
     }
     g.finish();
 }
@@ -80,6 +91,10 @@ fn order_statistics(c: &mut Criterion) {
         });
         g.bench_with_input(BenchmarkId::new("describe", n), &x, |b, x| {
             b.iter(|| d::describe(black_box(x)))
+        });
+        let mut buf = x.clone();
+        g.bench_function(BenchmarkId::new("quantile_in_place_p90", n), |b| {
+            b.iter(|| d::quantile_in_place(black_box(&mut buf), 0.9, d::QuantileMethod::Linear))
         });
         g.bench_with_input(BenchmarkId::new("histogram_fd", n), &x, |b, x| {
             b.iter(|| d::histogram(black_box(x), d::BinRule::FreedmanDiaconis))

@@ -62,9 +62,7 @@ pub fn geometric_mean(data: &[f64]) -> Result<f64> {
     let n = data.len() as f64;
     let s = kernels::csum_map(data, f64::ln);
     if s.is_finite() {
-        let m = s / n;
-        let correction = kernels::sum_map(data, |x| x.ln() - m) / n;
-        return Ok((m + correction).exp());
+        return Ok((s / n).exp());
     }
     // An infinite value: ln(inf) = inf.
     Ok((kernels::sum_map(data, f64::ln) / n).exp())
@@ -147,10 +145,15 @@ pub fn median_sorted(sorted: &[f64]) -> Result<f64> {
     Ok(midpoint(lo, hi))
 }
 
-/// `(a + b) / 2` without overflow for large finite values.
+/// `(a + b) / 2` without overflow for large finite values (and exact when
+/// `a == b`, where halving each subnormal would underflow).
 #[inline]
 fn midpoint(a: f64, b: f64) -> f64 {
-    0.5 * a + 0.5 * b
+    if a == b {
+        a
+    } else {
+        0.5 * a + 0.5 * b
+    }
 }
 
 /// Median of a non-empty, NaN-free buffer by selection.

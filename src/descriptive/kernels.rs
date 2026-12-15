@@ -8,8 +8,13 @@
 
 use crate::error::{Result, StatError};
 
-/// Number of independent accumulators per kernel.
+/// Independent accumulators for kernels that carry several sums at once
+/// (more would spill registers).
 const LANES: usize = 4;
+
+/// Independent accumulators for the single compensated sum, whose TwoSum
+/// step has a long dependency chain and so benefits from more lanes.
+const SUM_LANES: usize = 8;
 
 /// Knuth's branch-free TwoSum: returns `(s, e)` with `s = fl(a + b)` and
 /// `a + b = s + e` exactly.
@@ -22,24 +27,24 @@ fn two_sum(a: f64, b: f64) -> (f64, f64) {
 }
 
 /// A compensated (Kahan–Babuška–Neumaier) running sum spread over
-/// [`LANES`] lanes.
+/// `N` lanes.
 #[derive(Clone, Copy)]
-pub(crate) struct CompensatedSum {
-    sum: [f64; LANES],
-    comp: [f64; LANES],
+pub(crate) struct CompensatedSum<const N: usize> {
+    sum: [f64; N],
+    comp: [f64; N],
 }
 
-impl CompensatedSum {
+impl<const N: usize> CompensatedSum<N> {
     #[inline(always)]
     pub(crate) const fn new() -> Self {
         Self {
-            sum: [0.0; LANES],
-            comp: [0.0; LANES],
+            sum: [0.0; N],
+            comp: [0.0; N],
         }
     }
 
     #[inline(always)]
-    fn add_lanes(&mut self, xs: [f64; LANES]) {
+    fn add_lanes(&mut self, xs: [f64; N]) {
         for ((s, c), x) in self.sum.iter_mut().zip(self.comp.iter_mut()).zip(xs) {
             let (t, e) = two_sum(*s, x);
             *s = t;
@@ -49,11 +54,11 @@ impl CompensatedSum {
 
     #[inline(always)]
     fn add(&mut self, x: f64) {
-        let [s, ..] = &mut self.sum;
-        let [c, ..] = &mut self.comp;
-        let (t, e) = two_sum(*s, x);
-        *s = t;
-        *c += e;
+        if let (Some(s), Some(c)) = (self.sum.first_mut(), self.comp.first_mut()) {
+            let (t, e) = two_sum(*s, x);
+            *s = t;
+            *c += e;
+        }
     }
 
     /// Combines the lanes into one correctly compensated total.
@@ -73,8 +78,8 @@ impl CompensatedSum {
 /// Compensated sum of `f(x)` over `data`.
 #[inline(always)]
 pub(crate) fn csum_map(data: &[f64], f: impl Fn(f64) -> f64) -> f64 {
-    let mut acc = CompensatedSum::new();
-    let (chunks, rest) = data.as_chunks::<LANES>();
+    let mut acc = CompensatedSum::<SUM_LANES>::new();
+    let (chunks, rest) = data.as_chunks::<SUM_LANES>();
     for c in chunks {
         acc.add_lanes(c.map(&f));
     }
@@ -96,8 +101,8 @@ pub(crate) fn csum_zip2(
     let n = a.len().min(b.len());
     let a = a.get(..n).unwrap_or_default();
     let b = b.get(..n).unwrap_or_default();
-    let mut acc_f = CompensatedSum::new();
-    let mut acc_g = CompensatedSum::new();
+    let mut acc_f = CompensatedSum::<LANES>::new();
+    let mut acc_g = CompensatedSum::<LANES>::new();
     let (ca, ra) = a.as_chunks::<LANES>();
     let (cb, rb) = b.as_chunks::<LANES>();
     for (x, y) in ca.iter().zip(cb) {
@@ -121,8 +126,8 @@ pub(crate) fn csum_zip2(
 /// non-negative terms, where compensation buys little accuracy.
 #[inline(always)]
 pub(crate) fn sum_map(data: &[f64], f: impl Fn(f64) -> f64) -> f64 {
-    let mut acc = [0.0; LANES];
-    let (chunks, rest) = data.as_chunks::<LANES>();
+    let mut acc = [0.0; SUM_LANES];
+    let (chunks, rest) = data.as_chunks::<SUM_LANES>();
     for c in chunks {
         for (a, &x) in acc.iter_mut().zip(c) {
             *a += f(x);
@@ -137,9 +142,8 @@ pub(crate) fn sum_map(data: &[f64], f: impl Fn(f64) -> f64) -> f64 {
 
 /// Adds up the lanes pairwise, then the scalar tail.
 #[inline(always)]
-fn fold(a: [f64; LANES], tail: f64) -> f64 {
-    let [a0, a1, a2, a3] = a;
-    (a0 + a1) + (a2 + a3) + tail
+fn fold<const N: usize>(a: [f64; N], tail: f64) -> f64 {
+    a.into_iter().sum::<f64>() + tail
 }
 
 /// True if any value is NaN.

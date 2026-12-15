@@ -170,11 +170,24 @@ impl Plan {
     /// Combines the two order statistics.
     #[inline]
     fn combine(self, lo: f64, hi: f64) -> f64 {
+        if lo == hi {
+            // Exact, and avoids `0.5·x + 0.5·x` underflowing for subnormals.
+            return lo;
+        }
         match self.interp {
             Interp::Lo => lo,
             Interp::Hi => hi,
             Interp::Mix(g) => (1.0 - g) * lo + g * hi,
-            Interp::Lerp(g) => lo + g * (hi - lo),
+            Interp::Lerp(g) => {
+                let span = hi - lo;
+                if span.is_finite() {
+                    lo + g * span
+                } else {
+                    // The span overflows (e.g. −1e308 to 1e308): use the
+                    // convex form, which cannot.
+                    (1.0 - g) * lo + g * hi
+                }
+            }
         }
     }
 

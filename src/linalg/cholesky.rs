@@ -1,6 +1,6 @@
 //! Cholesky decomposition for symmetric positive-definite matrices.
 
-use super::Matrix;
+use super::{dot, Matrix};
 use crate::error::{Result, StatError};
 
 /// `A = L Lᵀ` for a symmetric positive-definite `A`.
@@ -18,26 +18,26 @@ impl Cholesky {
             return Err(StatError::NotSquare { rows: n, cols: c });
         }
         let mut l = Matrix::zeros(n, n);
-        for j in 0..n {
-            let mut d = a[(j, j)];
-            for k in 0..j {
-                d -= l[(j, k)] * l[(j, k)];
+        let ad = a.as_slice();
+        let ld = l.as_mut_slice();
+        // Row-by-row (Cholesky–Banachiewicz): every inner product runs over
+        // two contiguous row prefixes.
+        for i in 0..n {
+            let (done, rest) = ld.split_at_mut(i * n);
+            let row_i = &mut rest[..n];
+            let a_row = &ad[i * n..(i + 1) * n];
+            for (j, row_j) in done.chunks_exact(n).enumerate() {
+                let s = a_row[j] - dot(&row_i[..j], &row_j[..j]);
+                row_i[j] = s / row_j[j];
             }
+            let d = a_row[i] - dot(&row_i[..i], &row_i[..i]);
             if d.is_nan() {
                 return Err(StatError::NaNInput);
             }
             if d <= 0.0 {
                 return Err(StatError::NotPositiveDefinite);
             }
-            let djj = d.sqrt();
-            l[(j, j)] = djj;
-            for i in (j + 1)..n {
-                let mut s = a[(i, j)];
-                for k in 0..j {
-                    s -= l[(i, k)] * l[(j, k)];
-                }
-                l[(i, j)] = s / djj;
-            }
+            row_i[i] = d.sqrt();
         }
         Ok(Self { l })
     }
@@ -57,14 +57,20 @@ impl Cholesky {
             });
         }
         let mut y = b.to_vec();
+        // Forward substitution, L y = b.
         for i in 0..n {
             let row = self.l.row(i);
-            let s: f64 = (0..i).map(|k| row[k] * y[k]).sum();
-            y[i] = (y[i] - s) / row[i];
+            y[i] = (y[i] - dot(&row[..i], &y[..i])) / row[i];
         }
+        // Back substitution, Lᵀ x = y, reading L by rows: once x_i is known,
+        // remove its contribution from the equations above it.
         for i in (0..n).rev() {
-            let s: f64 = ((i + 1)..n).map(|k| self.l[(k, i)] * y[k]).sum();
-            y[i] = (y[i] - s) / self.l[(i, i)];
+            let row = self.l.row(i);
+            let xi = y[i] / row[i];
+            y[i] = xi;
+            for (yk, &lik) in y[..i].iter_mut().zip(&row[..i]) {
+                *yk -= lik * xi;
+            }
         }
         Ok(y)
     }
