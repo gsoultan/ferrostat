@@ -30,6 +30,10 @@
 //!   moments, entropy, sampling and fitting).
 //! - [`density`]: kernel density estimation with nine kernels and Scott /
 //!   Silverman bandwidths.
+//! - [`resampling`]: bootstrap confidence intervals (percentile, basic,
+//!   BCa), permutation tests (two-sample, paired, correlation) and the
+//!   jackknife, allocation-free with a reusable workspace and reproducible
+//!   per-resample random streams.
 //!
 //! Together with [`descriptive`] this covers everything in Python's
 //! `statistics` module (`NormalDist` is
@@ -74,6 +78,7 @@
 
 #![forbid(unsafe_code)]
 
+mod alternative;
 pub mod density;
 pub mod descriptive;
 pub mod distributions;
@@ -81,8 +86,10 @@ mod error;
 pub mod linalg;
 pub mod numeric;
 pub mod random;
+pub mod resampling;
 pub mod special;
 
+pub use alternative::Alternative;
 pub use error::{Result, StatError};
 
 /// The most commonly used items, for `use ferrostat::prelude::*`.

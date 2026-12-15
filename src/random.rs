@@ -60,6 +60,30 @@ impl Rng {
         }
     }
 
+    /// The generator for stream `index` of the family named by `key`.
+    ///
+    /// Each `(key, index)` pair gives its own stream, so work split into
+    /// numbered tasks (one bootstrap resample each, say) draws the same
+    /// numbers whichever thread runs which task, and in any order. Distinct
+    /// indices always give distinct seeds: the index goes through a
+    /// bijective 64-bit mixer before it is combined with the key.
+    ///
+    /// ```
+    /// use ferrostat::random::Rng;
+    ///
+    /// let key = Rng::seed_from_u64(42).next_u64();
+    /// let a = Rng::stream(key, 7).next_u64();
+    /// assert_eq!(a, Rng::stream(key, 7).next_u64());
+    /// assert_ne!(a, Rng::stream(key, 8).next_u64());
+    /// ```
+    #[inline]
+    pub fn stream(key: u64, index: u64) -> Self {
+        let mut z = index.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Self::seed_from_u64(key ^ z ^ (z >> 31))
+    }
+
     /// A generator seeded from the system clock and a stack address.
     ///
     /// Use [`seed_from_u64`](Self::seed_from_u64) whenever results must be
@@ -143,7 +167,9 @@ impl Rng {
         Ok(self.below_unchecked(n))
     }
 
-    fn below_unchecked(&mut self, n: u64) -> u64 {
+    /// [`below`](Self::below) without the `n > 0` check; `n == 0` returns 0.
+    #[inline]
+    pub(crate) fn below_unchecked(&mut self, n: u64) -> u64 {
         let mut m = (self.next_u64() as u128) * (n as u128);
         let mut low = m as u64;
         if low < n {
