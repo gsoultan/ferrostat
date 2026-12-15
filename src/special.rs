@@ -48,6 +48,118 @@ fn lanczos_sum(x: f64) -> f64 {
     a
 }
 
+/// `sin(πx)`, exact in its argument reduction: `x − round(x)` is computed
+/// without rounding, so the result keeps full relative precision next to
+/// the integers (where `(π·x).sin()` loses it all).
+fn sin_pi(x: f64) -> f64 {
+    let n = x.round();
+    let s = (PI * (x - n)).sin();
+    if n % 2.0 == 0.0 {
+        s
+    } else {
+        -s
+    }
+}
+
+/// `π·cot(πx)`, with the same exact argument reduction as [`sin_pi`]
+/// (cot has period π, so only `x − round(x)` matters).
+fn pi_cot_pi(x: f64) -> f64 {
+    PI / (PI * (x - x.round())).tan()
+}
+
+/// Taylor coefficients of `ln Γ(2 + z)`: `(1 − γ)` then
+/// `(−1)ᵏ (ζ(k) − 1)/k` for k = 2…30 (computed with mpmath at 50 digits).
+/// For `|z| <= ½` the terms fall like `4⁻ᵏ`, so thirty reach full precision.
+#[allow(clippy::excessive_precision)]
+const LN_GAMMA_2: [f64; 30] = [
+    0.42278433509846713,
+    0.3224670334241132,
+    -0.0673523010531981,
+    0.020580808427784546,
+    -0.007385551028673986,
+    0.0028905103307415234,
+    -0.001192753911703261,
+    0.0005096695247430425,
+    -0.00022315475845357939,
+    9.945751278180853e-05,
+    -4.492623673813314e-05,
+    2.050721277567069e-05,
+    -9.439488275268397e-06,
+    4.374866789907488e-06,
+    -2.039215753801366e-06,
+    9.55141213040742e-07,
+    -4.492469198764566e-07,
+    2.1207184805554665e-07,
+    -1.0043224823968099e-07,
+    4.7698101693639804e-08,
+    -2.2711094608943164e-08,
+    1.0838659214896955e-08,
+    -5.183475041970047e-09,
+    2.4836745438024785e-09,
+    -1.1921401405860912e-09,
+    5.731367241678862e-10,
+    -2.7595228851242334e-10,
+    1.330476437424449e-10,
+    -6.4229645638381e-11,
+    3.1044247747322276e-11,
+];
+
+/// `ln Γ(2 + z)` for `|z| <= ½`, accurate to an ulp of the result even next
+/// to the root at `z = 0`.
+fn ln_gamma_2(z: f64) -> f64 {
+    z * erf::poly(&LN_GAMMA_2, z)
+}
+
+/// The positive root of ψ, as a double-double `X0_HI + X0_LO`.
+const DIGAMMA_ROOT_HI: f64 = 1.4616321449683622;
+const DIGAMMA_ROOT_LO: f64 = 9.549995429965697e-17;
+/// Taylor coefficients of ψ around its positive root, `ψ⁽ᵏ⁾(x₀)/k!` for
+/// k = 1…40 (mpmath, 50 digits); for `|x − x₀| <= 0.54` the terms fall like
+/// `0.37ᵏ`.
+#[allow(clippy::excessive_precision)]
+const DIGAMMA_AT_ROOT: [f64; 40] = [
+    0.9676722454476212,
+    -0.4427631689835921,
+    0.258499760955651,
+    -0.16394270544240652,
+    0.10782405069126237,
+    -0.07219956125645471,
+    0.04880428816414311,
+    -0.03316112647484736,
+    0.022597648232218104,
+    -0.01542476590494896,
+    0.010538791616612175,
+    -0.007204534386356869,
+    0.004926781395729853,
+    -0.003369801655439328,
+    0.002305126326734928,
+    -0.0015769367714301972,
+    0.0010788252019162967,
+    -0.0007380709389960052,
+    0.000504953265834602,
+    -0.0003454680251063077,
+    0.00023635601564027053,
+    -0.00016170622091974803,
+    0.0001106337276874741,
+    -7.569179582195066e-05,
+    5.178575795222081e-05,
+    -3.5430070947659604e-05,
+    2.424006611860132e-05,
+    -1.6584242271854135e-05,
+    1.134638458466385e-05,
+    -7.762817668462094e-06,
+    5.3110609208898636e-06,
+    -3.6336507898010456e-06,
+    2.486022733129538e-06,
+    -1.7008538854332607e-06,
+    1.1636675363548843e-06,
+    -7.96142543124197e-07,
+    5.446941930669446e-07,
+    -3.7266161283438227e-07,
+    2.549626552021554e-07,
+    -1.7443695117727745e-07,
+];
+
 /// The gamma function Γ(x).
 ///
 /// Exact for positive integers up to 171 (where it is `(x-1)!`). Returns
@@ -68,16 +180,36 @@ pub fn gamma(x: f64) -> f64 {
     }
     if x < 0.5 {
         // Reflection formula.
-        return PI / ((PI * x).sin() * gamma(1.0 - x));
+        return PI / (sin_pi(x) * gamma(1.0 - x));
     }
     if x > 171.7 {
         return f64::INFINITY;
     }
-    let z = x - 1.0;
-    let t = z + LANCZOS_G + 0.5;
-    // Split the power to avoid intermediate overflow near the upper limit.
-    let half = t.powf((z + 0.5) / 2.0);
-    (2.0 * PI).sqrt() * half * (-t).exp() * half * lanczos_sum(z)
+    if x < 2.5 {
+        // |ln Γ| < 0.6 here and ln_gamma is accurate to an ulp, so exp
+        // adds only about one more.
+        return ln_gamma(x).exp();
+    }
+    // Γ(x) = Γ(w)·w(w+1)…(x−1) with w in [1.5, 2.5): products of exact
+    // inputs (eight independent chains, so the latency overlaps) instead of
+    // the Lanczos power, whose x·ln t rounding costs hundreds of ulps.
+    let n = (x - 1.5).floor();
+    let w = x - n;
+    let mut acc = [1.0; 8];
+    acc[0] = ln_gamma(w).exp();
+    let mut k = w;
+    while k + 7.0 < x - 0.25 {
+        for (j, a) in acc.iter_mut().enumerate() {
+            *a *= k + j as f64;
+        }
+        k += 8.0;
+    }
+    while k < x - 0.25 {
+        acc[0] *= k;
+        k += 1.0;
+    }
+    // Pairwise, so no partial product overflows before the true result.
+    ((acc[0] * acc[1]) * (acc[2] * acc[3])) * ((acc[4] * acc[5]) * (acc[6] * acc[7]))
 }
 
 /// The natural log of `|Γ(x)|`.
@@ -94,9 +226,6 @@ pub fn ln_gamma(x: f64) -> f64 {
     if x <= 0.0 && x == x.floor() {
         return f64::INFINITY;
     }
-    if x == 1.0 || x == 2.0 {
-        return 0.0;
-    }
     if x.abs() < 1e-8 {
         // Γ(x) = 1/x − γ + O(x), so ln|Γ(x)| = −ln|x| − γx + O(x²). Needed
         // for subnormal x, where π / sin(πx) below would overflow.
@@ -104,13 +233,23 @@ pub fn ln_gamma(x: f64) -> f64 {
     }
     if x < 0.5 {
         // Reflection: ln|Γ(x)| = ln(π / |sin(πx)|) − ln|Γ(1 − x)|.
-        return (PI / (PI * x).sin().abs()).ln() - ln_gamma(1.0 - x);
+        return (PI / sin_pi(x).abs()).ln() - ln_gamma(1.0 - x);
     }
     if x >= 10.0 {
         // Stirling's series: cheaper than the Lanczos sum (no divisions in a
         // loop) and more accurate, since the Lanczos coefficients carry a
         // relative error of about 1e-13 for large x.
         return (x - 0.5) * x.ln() - x + LN_SQRT_2PI + stirling_mu(x);
+    }
+    if x < 1.5 {
+        // ln Γ(x) = ln Γ(2 + z) − ln(1 + z) with z = x − 1 exact; keeps full
+        // relative precision next to the root at x = 1.
+        let z = x - 1.0;
+        return ln_gamma_2(z) - z.ln_1p();
+    }
+    if x < 2.5 {
+        // Next to the root at x = 2 (x − 2 is exact).
+        return ln_gamma_2(x - 2.0);
     }
     let z = x - 1.0;
     let t = z + LANCZOS_G + 0.5;
@@ -129,7 +268,13 @@ pub fn digamma(x: f64) -> f64 {
     }
     if x < 0.0 {
         // Reflection: ψ(1 − x) − ψ(x) = π cot(πx).
-        return digamma(1.0 - x) - PI / (PI * x).tan();
+        return digamma(1.0 - x) - pi_cot_pi(x);
+    }
+    if (1.0..=2.0).contains(&x) {
+        // Around the root x₀ ≈ 1.4616 the recurrence below cancels; use the
+        // Taylor series in (x − x₀), with x₀ in double-double.
+        let d = (x - DIGAMMA_ROOT_HI) - DIGAMMA_ROOT_LO;
+        return d * erf::poly(&DIGAMMA_AT_ROOT, d);
     }
     let mut x = x;
     let mut result = 0.0;
