@@ -338,17 +338,12 @@ impl LinearFit {
 /// `statistics.linear_regression`. Needs at least two points and `x`
 /// values that are not all equal.
 pub fn linear_regression(x: &[f64], y: &[f64]) -> Result<LinearFit> {
-    check_same_len(x, y)?;
-    kernels::require_len(x, 2)?;
-    check_data(x)?;
-    check_data(y)?;
-    let n = x.len() as f64;
-    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
-    let (mut sxy, mut sxx) = (0.0, 0.0);
-    for (&a, &b) in x.iter().zip(y) {
-        sxy += (a - mx) * (b - my);
-        sxx += (a - mx) * (a - mx);
-    }
+    check_pair(x, y)?;
+    // Accurate means (NaN detected in-pass), then one fused pass for the
+    // centered cross products. No allocation.
+    let mx = mean(x)?;
+    let my = mean(y)?;
+    let [sxx, _, sxy] = kernels::cross_sums(x, y, mx, my);
     if sxx == 0.0 {
         return Err(invalid("x values are all equal"));
     }
@@ -365,8 +360,7 @@ pub fn linear_regression_through_origin(x: &[f64], y: &[f64]) -> Result<LinearFi
     check_same_len(x, y)?;
     check_data(x)?;
     check_data(y)?;
-    let sxy: f64 = x.iter().zip(y).map(|(a, b)| a * b).sum();
-    let sxx: f64 = x.iter().map(|a| a * a).sum();
+    let [sxx, _, sxy] = kernels::cross_sums(x, y, 0.0, 0.0);
     if sxx == 0.0 {
         return Err(invalid("x values are all zero"));
     }
