@@ -23,6 +23,19 @@
 //!   definitions, moments, correlation, frequency tables, histograms,
 //!   entropy, a one-call [`describe`](descriptive::describe) summary, and
 //!   the streaming [`OnlineStats`](descriptive::OnlineStats).
+//! - [`distributions`]: Normal, Student t, χ², F, Gamma, Beta,
+//!   Exponential, Uniform, LogNormal, Binomial and Poisson behind shared
+//!   [`Continuous`](distributions::Continuous) and
+//!   [`Discrete`](distributions::Discrete) traits (pdf, cdf, sf, ppf, isf,
+//!   moments, entropy, sampling and fitting).
+//! - [`density`]: kernel density estimation with nine kernels and Scott /
+//!   Silverman bandwidths.
+//!
+//! Together with [`descriptive`] this covers everything in Python's
+//! `statistics` module (`NormalDist` is
+//! [`distributions::Normal`], `kde` is [`density::Kde`]); see
+//! `docs/PYTHON_PARITY.md` for the full comparison with `scipy.stats` and
+//! `statsmodels`.
 //!
 //! ## Design rules
 //!
@@ -59,7 +72,9 @@
 //! assert!((online.mean() - summary.mean).abs() < 1e-12);
 //! ```
 
+pub mod density;
 pub mod descriptive;
+pub mod distributions;
 mod error;
 pub mod linalg;
 pub mod numeric;
@@ -74,6 +89,7 @@ pub mod prelude {
         correlation, covariance, describe, kurtosis, mean, median, quantile, quantile_with,
         skewness, std_dev, variance, OnlineStats, QuantileMethod, Summary,
     };
+    pub use crate::distributions::{Continuous, Discrete};
     pub use crate::error::{Result, StatError};
     pub use crate::linalg::Matrix;
     pub use crate::random::Rng;
