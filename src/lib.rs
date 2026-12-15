@@ -1,0 +1,80 @@
+//! # ferrostat
+//!
+//! Statistics and machine learning for Rust, written from scratch with zero
+//! dependencies.
+//!
+//! ferrostat aims to cover what a standard statistics library offers (in the
+//! spirit of SciPy's `stats` module and R's base `stats` package), plus core
+//! machine learning, as a native Rust crate. See `SPEC.md` in the repository
+//! for the full scope and milestones.
+//!
+//! ## What's in v0.1
+//!
+//! - [`linalg`]: a dense [`Matrix`](linalg::Matrix) with LU, Cholesky,
+//!   Householder QR and symmetric (Jacobi) eigendecomposition.
+//! - [`random`]: a seedable xoshiro256** generator with normal, gamma and
+//!   beta sampling, shuffling and sampling without replacement.
+//! - [`special`]: gamma, log-gamma, digamma, beta, the regularized
+//!   incomplete gamma and beta functions and their inverses, erf, erfc and
+//!   their inverses, factorials and binomial coefficients.
+//! - [`numeric`]: root finding, adaptive quadrature, and minimization
+//!   (Brent, Nelder–Mead, BFGS, Newton).
+//! - [`descriptive`]: means, medians, modes, spread, all nine quantile
+//!   definitions, moments, correlation, frequency tables, histograms,
+//!   entropy, a one-call [`describe`](descriptive::describe) summary, and
+//!   the streaming [`OnlineStats`](descriptive::OnlineStats).
+//!
+//! ## Design rules
+//!
+//! - **No panics on bad input.** Fallible functions return
+//!   [`Result<T, StatError>`](StatError). Operator overloads on
+//!   [`Matrix`](linalg::Matrix) are the one documented exception, mirroring
+//!   `std`; use the `try_*`/`matmul` methods for the fallible forms.
+//! - **NaN is rejected, not propagated.** Data containing `NaN` gives
+//!   [`StatError::NaNInput`]. Special functions that take a single number
+//!   behave like `f64` methods and return `NaN` outside their domain.
+//! - **Plain inputs.** Functions take `&[f64]`, so they work with whatever
+//!   the application already has.
+//! - **Reproducible randomness.** Anything random takes an explicit
+//!   [`Rng`](random::Rng), so the same seed gives the same result.
+//! - **Checked against references.** The test suite compares results with
+//!   SciPy and NumPy values (see `scripts/gen_reference.py`). Python is
+//!   only a test oracle; it never ships with the crate.
+//!
+//! ## Example
+//!
+//! ```
+//! use ferrostat::prelude::*;
+//!
+//! let latency = [12.1, 15.3, 11.8, 40.2, 13.0];
+//! let summary = describe(&latency).unwrap();
+//! assert_eq!(summary.count, 5);
+//! let p90 = quantile(&latency, 0.9).unwrap();
+//! assert!(p90 > 15.3);
+//!
+//! let mut online = OnlineStats::new();
+//! for x in latency {
+//!     online.push(x).unwrap();
+//! }
+//! assert!((online.mean() - summary.mean).abs() < 1e-12);
+//! ```
+
+pub mod descriptive;
+mod error;
+pub mod linalg;
+pub mod numeric;
+pub mod random;
+pub mod special;
+
+pub use error::{Result, StatError};
+
+/// The most commonly used items, for `use ferrostat::prelude::*`.
+pub mod prelude {
+    pub use crate::descriptive::{
+        correlation, covariance, describe, kurtosis, mean, median, quantile, quantile_with,
+        skewness, std_dev, variance, OnlineStats, QuantileMethod, Summary,
+    };
+    pub use crate::error::{Result, StatError};
+    pub use crate::linalg::Matrix;
+    pub use crate::random::Rng;
+}
