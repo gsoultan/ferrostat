@@ -57,7 +57,7 @@
   Tukey HSD, McNemar, r×c Fisher and Type III, from the `hypothesis_more`
   mode. Its studentized-range values are nested 24-point Gauss–Legendre
   integrals at 128 bits (a different method from the library's), and
-  rerunning with every panel halved (`REFINE=1`) gives identical tables.
+  rerunning with every panel halved (`REFINE=1`) reproduces those tables digit for digit.
 
 ## Unreleased: high precision
 
