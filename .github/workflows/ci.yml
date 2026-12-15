@@ -19,7 +19,7 @@ jobs:
           components: clippy, rustfmt
       - name: No third-party crates
         run: |
-          deps=$(cargo tree -e all --prefix none --edges normal,build,dev | sort -u | grep -v '^ferrostat ')
+          deps=$(cargo tree -e all --prefix none --edges normal,build,dev | sort -u | grep -v '^ferrostat ' || true)
           if [ -n "$deps" ]; then echo "Third-party crates found:"; echo "$deps"; exit 1; fi
       - run: cargo fmt --check
       - run: cargo clippy --all-targets
