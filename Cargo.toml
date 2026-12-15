@@ -12,6 +12,14 @@ categories = ["mathematics", "science", "algorithms"]
 
 [dependencies]
 
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+# Arbitrary-precision floating point (`ferrostat::bigfloat`). Pure Rust,
+# no dependencies, off by default.
+bigfloat = []
+
 [lints.rust]
 # The library itself forbids unsafe (see src/lib.rs); only the
 # allocation-counting test harness opts in.
@@ -54,3 +62,11 @@ harness = false
 [[bench]]
 name = "resampling"
 harness = false
+
+[[example]]
+name = "gen_reference"
+required-features = ["bigfloat"]
+
+[[example]]
+name = "ulp_report"
+required-features = ["bigfloat"]

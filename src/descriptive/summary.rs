@@ -67,9 +67,10 @@ impl Moments {
     fn of(data: &[f64]) -> Result<Self> {
         // Rejects empty input and NaN.
         let (min, max) = kernels::checked_min_max(data)?;
-        let mean = kernels::checked_mean(data)?;
+        let center = kernels::checked_center(data)?;
+        let mean = center.hi;
         let nf = data.len() as f64;
-        let [s1, s2, s3, s4] = kernels::central_sums(data, mean);
+        let [s1, s2, s3, s4] = kernels::central_sums(data, center);
         Ok(Self {
             count: data.len(),
             mean,

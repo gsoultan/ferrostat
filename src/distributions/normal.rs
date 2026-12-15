@@ -4,9 +4,10 @@ use std::f64::consts::{PI, SQRT_2};
 use std::ops::{Add, Neg, Sub};
 
 use super::{check_len, data_len, finite, is_prob, positive, Continuous, LN_SQRT_2PI};
+use crate::eft::{two_prod, two_sum};
 use crate::error::{invalid, Result};
 use crate::random::Rng;
-use crate::special::{erf, erfc, erfc_inv};
+use crate::special::{erf, erfc_dd, erfc_inv};
 
 /// The normal distribution `N(μ, σ²)`.
 ///
@@ -142,11 +143,13 @@ impl Continuous for Normal {
     }
 
     fn cdf(&self, x: f64) -> f64 {
-        0.5 * erfc(-(x - self.mu) / (self.sigma * SQRT_2))
+        let (t, dt) = self.erfc_arg(x);
+        0.5 * erfc_dd(-t, -dt)
     }
 
     fn sf(&self, x: f64) -> f64 {
-        0.5 * erfc((x - self.mu) / (self.sigma * SQRT_2))
+        let (t, dt) = self.erfc_arg(x);
+        0.5 * erfc_dd(t, dt)
     }
 
     fn ppf(&self, p: f64) -> f64 {
@@ -193,6 +196,29 @@ impl Continuous for Normal {
 
     fn sample(&self, rng: &mut Rng) -> f64 {
         self.mu + self.sigma * rng.standard_normal()
+    }
+}
+
+impl Normal {
+    /// `(x − μ)/(σ√2)` as a double-double `t + dt`. In the tails erfc
+    /// magnifies the argument's relative error by about `2t²`, so the
+    /// rounding of `x − μ`, of `√2` and of the division is carried along
+    /// instead of costing thousands of ulps.
+    fn erfc_arg(&self, x: f64) -> (f64, f64) {
+        /// `√2 − SQRT_2`.
+        const SQRT_2_LO: f64 = -9.667_293_313_452_913e-17;
+        let (n, n_lo) = two_sum(x, -self.mu);
+        let (d, d_err) = two_prod(self.sigma, SQRT_2);
+        let d_lo = d_err + self.sigma * SQRT_2_LO;
+        let t = n / d;
+        if !t.is_finite() || t == 0.0 {
+            return (t, 0.0);
+        }
+        // n + n_lo − t (d + d_lo), with t·d split exactly.
+        let (p, p_lo) = two_prod(t, d);
+        let r = ((n - p) - p_lo) + n_lo - t * d_lo;
+        let dt = r / d;
+        (t, if dt.is_finite() { dt } else { 0.0 })
     }
 }
 

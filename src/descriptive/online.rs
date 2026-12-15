@@ -93,7 +93,8 @@ impl OnlineStats {
         if data.is_empty() {
             return Ok(());
         }
-        let mean = kernels::checked_mean(data)?;
+        let center = kernels::checked_center(data)?;
+        let mean = center.hi;
         if !mean.is_finite() {
             // Infinite values: the incremental updates handle them as
             // `push` always has.
@@ -105,7 +106,7 @@ impl OnlineStats {
             return Ok(());
         }
         let (min, max) = kernels::checked_min_max(data)?;
-        let [s1, s2, s3, s4] = kernels::central_sums(data, mean);
+        let [s1, s2, s3, s4] = kernels::central_sums(data, center);
         let n = data.len() as f64;
         let batch = OnlineStats {
             n: data.len() as u64,

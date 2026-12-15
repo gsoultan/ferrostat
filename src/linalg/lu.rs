@@ -1,6 +1,7 @@
 //! LU decomposition with partial pivoting.
 
 use super::{dot, Matrix};
+use crate::eft::residual;
 use crate::error::{Result, StatError};
 
 /// `P A = L U` with partial (row) pivoting, for general square systems.
@@ -71,16 +72,66 @@ impl Lu {
         Ok(Self { lu, perm, sign })
     }
 
-    /// Solves `A x = b`.
+    /// Solves `A x = b` by forward and back substitution. The result can
+    /// lose digits in proportion to the condition number of `A`; see
+    /// [`Lu::solve_refined`] for a solution accurate to the last bit.
     pub fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
-        let n = self.lu.rows();
-        if b.len() != n {
+        self.check(b.len())?;
+        let mut x: Vec<f64> = self.perm.iter().map(|&p| b[p]).collect();
+        self.substitute(&mut x);
+        Ok(x)
+    }
+
+    /// Solves `A x = b`, where `a` is the matrix this factorization was made
+    /// from, to about half a unit in the last place.
+    ///
+    /// After [`Lu::solve`] the solution is iteratively refined: the residual
+    /// `b − A x` is computed in twice the working precision and a correction
+    /// solved for with the same factors, usually twice. This costs `O(n²)`,
+    /// next to the `O(n³)` of the factorization, and keeps every digit unless
+    /// `A` is singular to working precision. [`Matrix::solve`] does this.
+    pub fn solve_refined(&self, a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
+        let n = self.check(b.len())?;
+        if a.shape() != (n, n) {
             return Err(StatError::DimensionMismatch {
                 expected: n,
-                found: b.len(),
+                found: a.rows(),
             });
         }
         let mut x: Vec<f64> = self.perm.iter().map(|&p| b[p]).collect();
+        self.substitute(&mut x);
+        let mut tmp = vec![0.0; n];
+        super::refine(
+            |i, x| residual(b[i], a.row(i), x),
+            b,
+            &mut x,
+            |d| {
+                for (t, &p) in tmp.iter_mut().zip(&self.perm) {
+                    *t = d[p];
+                }
+                d.copy_from_slice(&tmp);
+                self.substitute(d);
+            },
+        );
+        Ok(x)
+    }
+
+    fn check(&self, len: usize) -> Result<usize> {
+        let n = self.lu.rows();
+        if len == n {
+            Ok(n)
+        } else {
+            Err(StatError::DimensionMismatch {
+                expected: n,
+                found: len,
+            })
+        }
+    }
+
+    /// Overwrites `x` (holding `P b`, the permuted right-hand side) with
+    /// the solution of `L U x = P b`.
+    fn substitute(&self, x: &mut [f64]) {
+        let n = self.lu.rows();
         // Forward substitution with unit-diagonal L.
         for i in 0..n {
             let row = self.lu.row(i);
@@ -91,7 +142,6 @@ impl Lu {
             let row = self.lu.row(i);
             x[i] = (x[i] - dot(&row[i + 1..], &x[i + 1..])) / row[i];
         }
-        Ok(x)
     }
 
     /// The inverse of `A`.
@@ -144,6 +194,42 @@ mod tests {
             .matmul(&inv)
             .unwrap()
             .approx_eq(&Matrix::identity(3), 1e-12));
+    }
+
+    /// The 8×8 Hilbert matrix scaled by lcm(1..15) = 360360, so every
+    /// entry is an exact integer (condition number ≈ 1.5e10). The solution
+    /// of `H x = e₁` is the integer first column of the Hilbert inverse
+    /// over 360360. Plain substitution loses about ten digits; refinement
+    /// recovers them.
+    #[test]
+    fn refinement_recovers_lost_digits() {
+        let n = 8;
+        let h = Matrix::from_vec(
+            n,
+            n,
+            (0..n * n)
+                .map(|k| 360_360.0 / ((k / n + k % n + 1) as f64))
+                .collect(),
+        )
+        .unwrap();
+        let mut e1 = vec![0.0; n];
+        e1[0] = 1.0;
+        let exact = [
+            64.0, -2016.0, 20160.0, -92400.0, 221_760.0, -288_288.0, 192_192.0, -51480.0,
+        ]
+        .map(|v| v / 360_360.0);
+        let lu = Lu::new(&h).unwrap();
+        let worst = |x: &[f64]| {
+            x.iter()
+                .zip(exact)
+                .map(|(a, b)| ((a - b) / b).abs())
+                .fold(0.0, f64::max)
+        };
+        let plain = worst(&lu.solve(&e1).unwrap());
+        let refined = lu.solve_refined(&h, &e1).unwrap();
+        assert!(plain > 1e-10, "plain error {plain}");
+        assert!(worst(&refined) < 4.0 * f64::EPSILON, "{}", worst(&refined));
+        assert_eq!(h.solve(&e1).unwrap(), refined);
     }
 
     #[test]
