@@ -80,7 +80,8 @@ cargo bench                # std-only benchmarks; `cargo bench -- median` filter
 # Regenerate reference values after adding a function (pure Rust, 512-bit):
 cargo run --release --features bigfloat --example gen_reference -- data > tests/reference/data.rs
 cargo run --release --features bigfloat --example gen_reference -- distributions > tests/reference/distributions.rs
-rustfmt --edition 2021 tests/reference/data.rs tests/reference/distributions.rs
+cargo run --release --features bigfloat --example gen_reference -- resampling > tests/reference/resampling.rs
+rustfmt --edition 2021 tests/reference/*.rs
 
 # Measure accuracy in ulps against 512-bit references
 # (sections: special, distributions, descriptive, linalg):

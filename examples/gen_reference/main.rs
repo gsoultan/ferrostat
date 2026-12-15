@@ -7,7 +7,9 @@
 //!     > tests/reference/data.rs
 //! cargo run --release --features bigfloat --example gen_reference -- distributions \
 //!     > tests/reference/distributions.rs
-//! rustfmt --edition 2021 tests/reference/data.rs tests/reference/distributions.rs
+//! cargo run --release --features bigfloat --example gen_reference -- resampling \
+//!     > tests/reference/resampling.rs
+//! rustfmt --edition 2021 tests/reference/*.rs
 //! ```
 //!
 //! Every expected value is computed at 512 bits and rounded once to `f64`,
@@ -30,14 +32,16 @@ mod data;
 mod dist;
 mod inputs;
 mod mp;
+mod resampling;
 
 fn main() {
     let which = std::env::args().nth(1).unwrap_or_default();
     match which.as_str() {
         "data" => data::run(),
         "distributions" => dist::run(),
+        "resampling" => resampling::run(),
         _ => {
-            eprintln!("usage: gen_reference data|distributions");
+            eprintln!("usage: gen_reference data|distributions|resampling");
             std::process::exit(2);
         }
     }

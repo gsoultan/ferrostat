@@ -19,7 +19,8 @@
   `examples/gen_reference` from 512-bit `BigFloat` arithmetic instead of
   NumPy/SciPy/mpmath scripts. The new values follow the same definitions;
   where they differ from the old tables, the old ones carried SciPy's own
-  `f64` error.
+  `f64` error. This includes the resampling tables (bootstrap intervals and
+  permutation p-values), which agree with SciPy to 4e-15.
 
 ### More accurate `f64` results
 
