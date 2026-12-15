@@ -19,6 +19,8 @@ mod gamma_inc;
 
 pub use beta_inc::{beta_inc, beta_inc_inv};
 
+#[allow(unused_imports)] // For distributions that carry an argument's rounding error.
+pub(crate) use erf::erfc_dd;
 pub use erf::{erf, erf_inv, erfc, erfc_inv};
 pub use gamma_inc::{gamma_p, gamma_p_inv, gamma_q, gamma_q_inv};
 
@@ -467,5 +469,16 @@ mod tests {
         assert_eq!(gamma_q(3.0, 1e300).unwrap(), 0.0);
         assert_eq!(gamma_p(3.0, 1e300).unwrap(), 1.0);
         assert_eq!(gamma_q(3.0, f64::MAX).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn erfc_dd_carries_the_low_part() {
+        // erfc(26 + 2⁻⁴⁸) vs erfc(26): the low part moves the result by
+        // about 2·26·2⁻⁴⁸ ≈ 1.8e-13 relative, ~800 ulps.
+        let lo = 2f64.powi(-48);
+        let shifted = erf::erfc_dd(26.0, lo);
+        let ratio = shifted / erfc(26.0);
+        let want = (-(2.0 * 26.0 + 1.0 / 26.0) * lo).exp();
+        assert!((ratio - want).abs() < 1e-15, "{ratio} {want}");
     }
 }

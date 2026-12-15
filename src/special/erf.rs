@@ -252,6 +252,28 @@ pub fn erfc(x: f64) -> f64 {
     }
 }
 
+/// `erfc(x + dx)` for a double-double argument `x + dx` with `|dx|` at most
+/// about an ulp of `x`, to first order in `dx`.
+///
+/// In the far tail erfc's relative condition number is about `2x²`, so the
+/// rounding of a computed argument (say `(μ − t)/(σ√2)`) costs thousands of
+/// ulps unless its low part is carried in here.
+#[allow(dead_code)] // Wired into distributions by the precision work.
+pub(crate) fn erfc_dd(x: f64, dx: f64) -> f64 {
+    let e = erfc(x);
+    if dx == 0.0 || !dx.is_finite() {
+        return e;
+    }
+    if x >= 1.25 && x < 28.0 {
+        // Relative form: d ln erfc / dx = −2/(√π erfcx(x)), no underflow.
+        let (_, _, ln_erfcx_x) = erfc_tail_parts(x);
+        let dlog = -TWO_OVER_SQRT_PI * x / ln_erfcx_x.exp();
+        e * (1.0 + dx * dlog)
+    } else {
+        e - dx * TWO_OVER_SQRT_PI * (-x * x).exp()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Inverses
 // ---------------------------------------------------------------------------
