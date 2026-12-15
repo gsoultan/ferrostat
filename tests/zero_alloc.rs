@@ -196,3 +196,63 @@ fn distributions_and_kde_evaluation_never_allocate() {
     let kde = Kde::new(&data(1000), 0.3, Kernel::Parabolic).unwrap();
     assert_no_alloc!(kde.pdf(0.1) + kde.cdf(0.1), kde.fill(&mut rng, &mut out));
 }
+
+#[test]
+fn hypothesis_tests_never_allocate() {
+    use ferrostat::distributions::{Continuous, Normal};
+    use ferrostat::hypothesis::{self as h, Alternative as A, Method as M, Variances, Workspace};
+    use ferrostat::linalg::Matrix;
+
+    // Streaming tests: no scratch at all, any size.
+    let a = data(100_000);
+    let b: Vec<f64> = data(100_000).iter().map(|v| v + 0.01).collect();
+    let groups: Vec<&[f64]> = a.chunks(1000).collect(); // 100 groups (> stack cache)
+    let counts = [16.0, 18.0, 16.0, 14.0, 12.0, 12.0];
+    assert_no_alloc!(
+        h::ttest_1samp(&a, 0.0, A::TwoSided),
+        h::ttest_ind(&a, &b, Variances::Equal, A::Less),
+        h::ttest_ind(&a, &b, Variances::Unequal, A::Greater),
+        h::ttest_rel(&a, &b, A::TwoSided),
+        h::ttest_1samp(&a, 0.0, A::TwoSided).unwrap().confidence_interval(0.95),
+        h::f_oneway(&groups),
+        h::chisquare(&counts, None, 0),
+    );
+
+    // Rank and KS tests on inputs whose scratch fits on the stack.
+    let x = data(200);
+    let y: Vec<f64> = data(250).iter().map(|v| v * 1.1).collect();
+    let small = data(8);
+    let z = Normal::standard();
+    let table = Matrix::from_rows(&[vec![10.0, 10.0, 20.0], vec![20.0, 20.0, 20.0]]).unwrap();
+    assert_no_alloc!(
+        h::mannwhitneyu(&x, &y, A::TwoSided, M::Auto),
+        h::mannwhitneyu(&small, &x, A::Less, M::Auto), // exact
+        h::wilcoxon(&small, A::TwoSided, M::Auto),
+        h::wilcoxon(&x[..50], A::Greater, M::Auto), // exact, n = 50
+        h::wilcoxon_paired(&x, &y[..200], A::TwoSided, M::Auto),
+        h::ks_1samp(&x, |v| z.cdf(v), A::TwoSided, M::Auto),
+        h::ks_2samp(&x, &y, A::TwoSided, M::Auto),
+        h::shapiro(&x[..300.min(x.len())]),
+        h::chi2_contingency(&table, true),
+        h::kolmogorov_smirnov_sf(100, 0.05),
+        h::smirnov_sf(1000, 0.03),
+    );
+
+    // Large inputs through a warmed-up workspace.
+    let big_x = data(20_000);
+    let big_y: Vec<f64> = data(15_000).iter().map(|v| v + 0.02).collect();
+    let mut ws = Workspace::new();
+    let run = |ws: &mut Workspace| {
+        (
+            h::mannwhitneyu_with(&big_x, &big_y, A::TwoSided, M::Auto, ws),
+            h::mannwhitneyu_with(&small, &big_y[..2000], A::Greater, M::Exact, ws),
+            h::wilcoxon_with(&big_x, A::TwoSided, M::Auto, ws),
+            h::wilcoxon_paired_with(&big_x[..15_000], &big_y, A::Less, M::Auto, ws),
+            h::ks_1samp_with(&big_x, |v| z.cdf(v), A::TwoSided, M::Auto, ws),
+            h::ks_2samp_with(&big_x[..9000], &big_y[..7000], A::TwoSided, M::Auto, ws),
+            h::shapiro_with(&big_x[..5000], ws),
+        )
+    };
+    let _ = run(&mut ws);
+    assert_eq!(allocations(|| run(&mut ws)), 0);
+}

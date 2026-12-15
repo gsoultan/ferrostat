@@ -74,15 +74,18 @@
 
 #![forbid(unsafe_code)]
 
+mod alternative;
 pub mod density;
 pub mod descriptive;
 pub mod distributions;
 mod error;
+pub mod hypothesis;
 pub mod linalg;
 pub mod numeric;
 pub mod random;
 pub mod special;
 
+pub use alternative::Alternative;
 pub use error::{Result, StatError};
 
 /// The most commonly used items, for `use ferrostat::prelude::*`.
