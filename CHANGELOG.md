@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased: resampling
+
+### Added
+
+- `resampling` module, following `scipy.stats.bootstrap` and
+  `scipy.stats.permutation_test`:
+  - `bootstrap`, `bootstrap_two_sample`, `bootstrap_paired`: percentile,
+    basic and BCa intervals, two-sided or one-sided, with the standard
+    error and the bootstrap distribution. The statistic is any closure.
+  - `permutation_test_two_sample`, `permutation_test_paired` (sign flips),
+    `permutation_test_correlation`: exact enumeration when the number of
+    rearrangements fits in `n_resamples`, otherwise random, with SciPy's
+    p-value rules (`(k + 1)/(n + 1)` and a relative tie tolerance).
+  - `jackknife`: bias and standard error.
+  - `Workspace`: reusable buffers; once sized, no call allocates.
+  - `_par` twins of every bootstrap and random permutation test, run on any
+    thread pool through the `Parallel` trait (ferrostat ships only the
+    single-threaded `Serial`). Results are bit-identical to the serial
+    functions at any thread count, and warmed-up calls never allocate.
+- `Rng::stream(key, index)`: an independent generator per numbered task.
+  Resample `i` always uses stream `i`, so results are reproducible and
+  will stay bit-identical when resamples run in parallel.
+- `Alternative` (crate root), shared by resampling and hypothesis tests.
+
 ## Unreleased: performance and robustness pass
 
 ### Breaking changes
