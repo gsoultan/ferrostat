@@ -284,10 +284,18 @@ mod tests {
     #[test]
     fn special_cases_take_the_fast_paths_correctly() {
         // a = ½: P = erf(√x).
-        assert!(close(gamma_p(0.5, 2.0).unwrap(), erf(2.0_f64.sqrt()), 1e-15));
+        assert!(close(
+            gamma_p(0.5, 2.0).unwrap(),
+            erf(2.0_f64.sqrt()),
+            1e-15
+        ));
         // Integer a with x >= a: the finite sum, checked against e^(−x)(1 + x).
         let x = 3.7_f64;
-        assert!(close(gamma_q(2.0, x).unwrap(), (-x).exp() * (1.0 + x), 1e-15));
+        assert!(close(
+            gamma_q(2.0, x).unwrap(),
+            (-x).exp() * (1.0 + x),
+            1e-15
+        ));
         // Half-integer a: Q(3/2, x) = erfc(√x) + 2√(x/π) e^(−x).
         let want = erfc(x.sqrt()) + 2.0 * (x / PI).sqrt() * (-x).exp();
         assert!(close(gamma_q(1.5, x).unwrap(), want, 1e-15));
