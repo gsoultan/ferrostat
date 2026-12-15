@@ -18,7 +18,7 @@ pub struct StudentT {
 impl StudentT {
     /// A t distribution with `df > 0` degrees of freedom.
     pub fn new(df: f64) -> Result<Self> {
-        let df = positive("df", df)?;
+        let df = positive("df must be finite and > 0", df)?;
         let ln_norm = ln_gamma((df + 1.0) / 2.0) - ln_gamma(df / 2.0) - 0.5 * (df * PI).ln();
         Ok(Self { df, ln_norm })
     }

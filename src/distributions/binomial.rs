@@ -17,7 +17,7 @@ impl Binomial {
     /// in `[0, 1]`.
     pub fn new(n: u64, p: f64) -> Result<Self> {
         if !is_prob(p) {
-            return Err(invalid(format!("binomial p must be in [0, 1], got {p}")));
+            return Err(invalid("binomial p must be in [0, 1]"));
         }
         Ok(Self { n, p })
     }

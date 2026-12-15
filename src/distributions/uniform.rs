@@ -14,7 +14,10 @@ pub struct Uniform {
 impl Uniform {
     /// A uniform distribution on `[low, high]` with finite `low < high`.
     pub fn new(low: f64, high: f64) -> Result<Self> {
-        let (low, high) = (finite("low", low)?, finite("high", high)?);
+        let (low, high) = (
+            finite("low must be finite", low)?,
+            finite("high must be finite", high)?,
+        );
         if !(low < high) {
             return Err(invalid("uniform needs low < high"));
         }

@@ -1,5 +1,6 @@
 //! Streaming statistics in constant memory.
 
+use super::kernels;
 use crate::error::{Result, StatError};
 
 /// Mean, variance, skewness, kurtosis, minimum and maximum, updated one
@@ -52,6 +53,7 @@ impl OnlineStats {
     }
 
     /// Adds one value. `NaN` is rejected and leaves the state unchanged.
+    #[inline]
     pub fn push(&mut self, x: f64) -> Result<()> {
         if x.is_nan() {
             return Err(StatError::NaNInput);
@@ -81,14 +83,52 @@ impl OnlineStats {
         Ok(())
     }
 
-    /// Builds an accumulator from a slice.
+    /// Adds every value of a slice as one batch.
+    ///
+    /// Much faster than pushing one value at a time: the batch's moments
+    /// are computed with the vectorized two-pass kernels and then
+    /// [`merge`](Self::merge)d in, which is also more accurate. The update is
+    /// all-or-nothing: if the slice contains `NaN`, nothing is added.
+    pub fn extend_from_slice(&mut self, data: &[f64]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mean = kernels::checked_mean(data)?;
+        if !mean.is_finite() {
+            // Infinite values: the incremental updates handle them as
+            // `push` always has.
+            let mut next = *self;
+            for &x in data {
+                next.push(x)?;
+            }
+            *self = next;
+            return Ok(());
+        }
+        let (min, max) = kernels::checked_min_max(data)?;
+        let [s1, s2, s3, s4] = kernels::central_sums(data, mean);
+        let n = data.len() as f64;
+        let batch = OnlineStats {
+            n: data.len() as u64,
+            mean,
+            m2: s2 - s1 * s1 / n,
+            m3: s3,
+            m4: s4,
+            min,
+            max,
+        };
+        *self = self.merge(&batch);
+        Ok(())
+    }
+
+    /// Builds an accumulator from a slice (see [`extend_from_slice`](Self::extend_from_slice)).
     pub fn from_slice(data: &[f64]) -> Result<Self> {
         let mut s = Self::new();
-        s.extend(data.iter().copied())?;
+        s.extend_from_slice(data)?;
         Ok(s)
     }
 
     /// Combines two accumulators as if all values had been pushed into one.
+    #[must_use]
     pub fn merge(&self, other: &OnlineStats) -> OnlineStats {
         if self.n == 0 {
             return *other;
@@ -253,5 +293,31 @@ mod tests {
         s.push(3.0).unwrap();
         assert!(s.variance().is_nan());
         assert_eq!(s.population_variance(), 0.0);
+        // Batches are all-or-nothing.
+        assert!(s.extend_from_slice(&[1.0, f64::NAN]).is_err());
+        assert_eq!(s.count(), 1);
+    }
+
+    #[test]
+    fn batch_matches_pushes() {
+        let d: Vec<f64> = (0..1003)
+            .map(|i| (i as f64 * 0.7).cos() * 3.0 + 5.0)
+            .collect();
+        let mut pushed = OnlineStats::new();
+        pushed.extend(d.iter().copied()).unwrap();
+        let mut batched = OnlineStats::new();
+        batched.extend_from_slice(&d[..10]).unwrap();
+        batched.extend_from_slice(&d[10..]).unwrap();
+        assert_eq!(pushed.count(), batched.count());
+        for (x, y) in [
+            (pushed.mean(), batched.mean()),
+            (pushed.variance(), batched.variance()),
+            (pushed.skewness(), batched.skewness()),
+            (pushed.kurtosis(), batched.kurtosis()),
+            (pushed.min(), batched.min()),
+            (pushed.max(), batched.max()),
+        ] {
+            assert!((x - y).abs() < 1e-9, "{x} vs {y}");
+        }
     }
 }

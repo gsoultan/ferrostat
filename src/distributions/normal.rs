@@ -3,8 +3,8 @@
 use std::f64::consts::{PI, SQRT_2};
 use std::ops::{Add, Neg, Sub};
 
-use super::{data_len, finite, is_prob, positive, Continuous, LN_SQRT_2PI};
-use crate::error::{check_len, invalid, Result};
+use super::{check_len, data_len, finite, is_prob, positive, Continuous, LN_SQRT_2PI};
+use crate::error::{invalid, Result};
 use crate::random::Rng;
 use crate::special::{erf, erfc, erfc_inv};
 
@@ -35,8 +35,8 @@ impl Normal {
     /// `sigma > 0`.
     pub fn new(mu: f64, sigma: f64) -> Result<Self> {
         Ok(Self {
-            mu: finite("mu", mu)?,
-            sigma: positive("sigma", sigma)?,
+            mu: finite("mu must be finite", mu)?,
+            sigma: positive("sigma must be finite and > 0", sigma)?,
         })
     }
 

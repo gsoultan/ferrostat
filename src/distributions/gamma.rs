@@ -18,14 +18,14 @@ impl Gamma {
     /// A gamma distribution with `shape > 0` and `scale > 0`.
     pub fn new(shape: f64, scale: f64) -> Result<Self> {
         Ok(Self {
-            shape: positive("shape", shape)?,
-            scale: positive("scale", scale)?,
+            shape: positive("shape must be finite and > 0", shape)?,
+            scale: positive("scale must be finite and > 0", scale)?,
         })
     }
 
     /// A gamma distribution with `shape > 0` and `rate = 1 / scale > 0`.
     pub fn with_rate(shape: f64, rate: f64) -> Result<Self> {
-        Self::new(shape, 1.0 / positive("rate", rate)?)
+        Self::new(shape, 1.0 / positive("rate must be finite and > 0", rate)?)
     }
 
     /// The shape `k`.

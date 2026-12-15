@@ -16,7 +16,7 @@ impl ChiSquared {
     /// A χ² distribution with `df > 0` degrees of freedom (not necessarily
     /// an integer).
     pub fn new(df: f64) -> Result<Self> {
-        let df = positive("df", df)?;
+        let df = positive("df must be finite and > 0", df)?;
         Ok(Self {
             df,
             gamma: Gamma::new(df / 2.0, 2.0)?,

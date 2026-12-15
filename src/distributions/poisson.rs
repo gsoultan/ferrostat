@@ -20,7 +20,7 @@ impl Poisson {
     /// A Poisson distribution with mean `lambda > 0`.
     pub fn new(lambda: f64) -> Result<Self> {
         Ok(Self {
-            lambda: positive("lambda", lambda)?,
+            lambda: positive("lambda must be finite and > 0", lambda)?,
         })
     }
 

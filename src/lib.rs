@@ -72,6 +72,8 @@
 //! assert!((online.mean() - summary.mean).abs() < 1e-12);
 //! ```
 
+#![forbid(unsafe_code)]
+
 pub mod density;
 pub mod descriptive;
 pub mod distributions;

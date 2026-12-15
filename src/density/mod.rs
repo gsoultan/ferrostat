@@ -16,8 +16,9 @@
 
 use std::f64::consts::{FRAC_2_PI, PI, SQRT_2};
 
+use crate::distributions::check_len;
 use crate::distributions::normal::std_normal_ppf;
-use crate::error::{check_data, check_len, invalid, Result};
+use crate::error::{check_data, invalid, Result};
 use crate::random::Rng;
 use crate::special::erfc;
 
@@ -201,9 +202,7 @@ impl Kde {
             return Err(invalid("kde data must be finite"));
         }
         if !(h > 0.0) || !h.is_finite() {
-            return Err(invalid(format!(
-                "bandwidth must be finite and > 0, got {h}"
-            )));
+            return Err(invalid("bandwidth must be finite and > 0"));
         }
         let mut data = data.to_vec();
         data.sort_by(f64::total_cmp);

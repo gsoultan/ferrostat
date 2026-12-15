@@ -15,7 +15,7 @@ impl Exponential {
     /// An exponential distribution with `rate > 0`.
     pub fn new(rate: f64) -> Result<Self> {
         Ok(Self {
-            rate: positive("rate", rate)?,
+            rate: positive("rate must be finite and > 0", rate)?,
         })
     }
 

@@ -17,7 +17,10 @@ pub struct Beta {
 impl Beta {
     /// A beta distribution with shapes `a > 0` and `b > 0`.
     pub fn new(a: f64, b: f64) -> Result<Self> {
-        let (a, b) = (positive("a", a)?, positive("b", b)?);
+        let (a, b) = (
+            positive("a must be finite and > 0", a)?,
+            positive("b must be finite and > 0", b)?,
+        );
         Ok(Self {
             a,
             b,

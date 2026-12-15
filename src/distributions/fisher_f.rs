@@ -18,7 +18,10 @@ pub struct FisherF {
 impl FisherF {
     /// An F distribution with `d1 > 0` and `d2 > 0` degrees of freedom.
     pub fn new(d1: f64, d2: f64) -> Result<Self> {
-        let (d1, d2) = (positive("d1", d1)?, positive("d2", d2)?);
+        let (d1, d2) = (
+            positive("d1 must be finite and > 0", d1)?,
+            positive("d2 must be finite and > 0", d2)?,
+        );
         Ok(Self {
             d1,
             d2,

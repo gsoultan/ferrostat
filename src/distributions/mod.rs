@@ -166,21 +166,21 @@ pub(crate) fn is_prob(p: f64) -> bool {
     (0.0..=1.0).contains(&p)
 }
 
-/// Requires a finite, strictly positive parameter.
-pub(crate) fn positive(name: &str, v: f64) -> Result<f64> {
+/// Requires a finite, strictly positive parameter; `msg` is the error.
+pub(crate) fn positive(msg: &'static str, v: f64) -> Result<f64> {
     if v > 0.0 && v.is_finite() {
         Ok(v)
     } else {
-        Err(invalid(format!("{name} must be finite and > 0, got {v}")))
+        Err(invalid(msg))
     }
 }
 
-/// Requires a finite parameter.
-pub(crate) fn finite(name: &str, v: f64) -> Result<f64> {
+/// Requires a finite parameter; `msg` is the error.
+pub(crate) fn finite(msg: &'static str, v: f64) -> Result<f64> {
     if v.is_finite() {
         Ok(v)
     } else {
-        Err(invalid(format!("{name} must be finite, got {v}")))
+        Err(invalid(msg))
     }
 }
 
@@ -294,4 +294,16 @@ pub(crate) fn beta_inc_pair(a: f64, b: f64, x: f64, y: f64) -> (f64, f64) {
         let upper = beta_inc(b, a, y).unwrap_or(f64::NAN);
         (1.0 - upper, upper)
     }
+}
+
+/// Requires NaN-free data with at least `n` values.
+pub(crate) fn check_len(data: &[f64], n: usize) -> Result<()> {
+    crate::error::check_data(data)?;
+    if data.len() < n {
+        return Err(crate::StatError::NotEnoughData {
+            needed: n,
+            got: data.len(),
+        });
+    }
+    Ok(())
 }
