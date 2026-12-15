@@ -256,12 +256,11 @@ impl Rng {
     }
 
     /// `k` distinct indices from `0..n`, in random order (partial
-    /// Fisher–Yates). Fails if `k > n`.
+    /// Fisher–Yates). Fails with [`StatError::NotEnoughData`](crate::StatError::NotEnoughData)
+    /// if `k > n`.
     pub fn sample_indices(&mut self, n: usize, k: usize) -> Result<Vec<usize>> {
         if k > n {
-            return Err(invalid(format!(
-                "cannot sample {k} of {n} without replacement"
-            )));
+            return Err(crate::StatError::NotEnoughData { needed: k, got: n });
         }
         let mut p: Vec<usize> = (0..n).collect();
         for i in 0..k {

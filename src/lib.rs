@@ -59,6 +59,8 @@
 //! assert!((online.mean() - summary.mean).abs() < 1e-12);
 //! ```
 
+#![forbid(unsafe_code)]
+
 pub mod descriptive;
 mod error;
 pub mod linalg;

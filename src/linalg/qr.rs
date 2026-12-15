@@ -18,13 +18,12 @@ pub struct Qr {
 }
 
 impl Qr {
-    /// Factorizes `a`. Requires `rows >= cols`.
+    /// Factorizes `a`. Requires `rows >= cols`; otherwise fails with
+    /// [`StatError::NotEnoughData`] (`needed` = cols, `got` = rows).
     pub fn new(a: &Matrix) -> Result<Self> {
         let (m, n) = a.shape();
         if m < n {
-            return Err(StatError::InvalidParameter(format!(
-                "QR needs rows >= cols, got {m}x{n}"
-            )));
+            return Err(StatError::NotEnoughData { needed: n, got: m });
         }
         if a.as_slice().iter().any(|x| !x.is_finite()) {
             return Err(StatError::NaNInput);
