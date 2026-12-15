@@ -2,8 +2,10 @@
 
 use std::fmt;
 
-use super::{kurtosis_with, mean, pstd_dev, quantiles, skewness_with, std_dev, QuantileMethod};
-use crate::error::{check_data, Result};
+use super::kernels;
+use super::quantile::{quantiles_in_place, QuantileMethod};
+use super::shape::{kurtosis_from, skewness_from};
+use crate::error::Result;
 
 /// Summary statistics returned by [`describe`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,34 +34,85 @@ pub struct Summary {
 
 /// Count, mean, standard deviation, five-number summary, skewness and
 /// kurtosis in one call (like pandas' `describe` plus shape).
+///
+/// Four passes over the data plus partial selection for the quartiles,
+/// `O(n)` expected time overall. Inputs of up to 512 values are handled on
+/// the stack; larger ones use one scratch copy. Use [`describe_in_place`]
+/// to avoid the copy.
 pub fn describe(data: &[f64]) -> Result<Summary> {
-    check_data(data)?;
-    let q = quantiles(data, &[0.0, 0.25, 0.5, 0.75, 1.0], QuantileMethod::Linear)?;
-    let constant = pstd_dev(data)? == 0.0;
-    Ok(Summary {
-        count: data.len(),
-        mean: mean(data)?,
-        std_dev: if data.len() > 1 {
-            std_dev(data)?
-        } else {
-            f64::NAN
-        },
-        min: q[0],
-        q1: q[1],
-        median: q[2],
-        q3: q[3],
-        max: q[4],
-        skewness: if constant {
-            f64::NAN
-        } else {
-            skewness_with(data, true)?
-        },
-        kurtosis: if constant {
-            f64::NAN
-        } else {
-            kurtosis_with(data, true, true)?
-        },
-    })
+    let partial = Moments::of(data)?;
+    kernels::with_scratch(data, |buf| partial.finish(buf))
+}
+
+/// [`describe`] on a buffer the caller owns, reordering it instead of
+/// copying it. Allocation-free. Afterwards `buf` holds the same values in
+/// an unspecified order.
+pub fn describe_in_place(buf: &mut [f64]) -> Result<Summary> {
+    let partial = Moments::of(buf)?;
+    partial.finish(buf)
+}
+
+/// Everything in a [`Summary`] except the quartiles.
+struct Moments {
+    count: usize,
+    mean: f64,
+    ssd: f64,
+    m3: f64,
+    m4: f64,
+    min: f64,
+    max: f64,
+}
+
+impl Moments {
+    fn of(data: &[f64]) -> Result<Self> {
+        // Rejects empty input and NaN.
+        let (min, max) = kernels::checked_min_max(data)?;
+        let mean = kernels::checked_mean(data)?;
+        let nf = data.len() as f64;
+        let [s1, s2, s3, s4] = kernels::central_sums(data, mean);
+        Ok(Self {
+            count: data.len(),
+            mean,
+            ssd: s2 - s1 * s1 / nf,
+            m3: s3 / nf,
+            m4: s4 / nf,
+            min,
+            max,
+        })
+    }
+
+    fn finish(self, buf: &mut [f64]) -> Result<Summary> {
+        let mut q = [0.0; 3];
+        quantiles_in_place(buf, &[0.25, 0.5, 0.75], QuantileMethod::Linear, &mut q)?;
+        let [q1, median, q3] = q;
+        let n = self.count as f64;
+        let m2 = self.ssd / n;
+        let constant = m2 == 0.0;
+        Ok(Summary {
+            count: self.count,
+            mean: self.mean,
+            std_dev: if self.count > 1 {
+                (self.ssd / (n - 1.0)).sqrt()
+            } else {
+                f64::NAN
+            },
+            min: self.min,
+            q1,
+            median,
+            q3,
+            max: self.max,
+            skewness: if constant {
+                f64::NAN
+            } else {
+                skewness_from(n, m2, self.m3, true)?
+            },
+            kurtosis: if constant {
+                f64::NAN
+            } else {
+                kurtosis_from(n, m2, self.m4, true, true)?
+            },
+        })
+    }
 }
 
 impl fmt::Display for Summary {

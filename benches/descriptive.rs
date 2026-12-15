@@ -11,7 +11,9 @@ use ferrostat::random::Rng;
 
 fn data(n: usize, seed: u64) -> Vec<f64> {
     let mut rng = Rng::seed_from_u64(seed);
-    (0..n).map(|_| rng.normal(100.0, 15.0).unwrap_or(0.0)).collect()
+    (0..n)
+        .map(|_| rng.normal(100.0, 15.0).unwrap_or(0.0))
+        .collect()
 }
 
 const SIZES: [usize; 2] = [1_000, 100_000];

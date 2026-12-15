@@ -1,20 +1,26 @@
 //! Frequency tables, histograms and entropy.
 
-use super::{iqr, pstd_dev, sorted};
+use super::{iqr, kernels, pstd_dev};
 use crate::error::{check_data, invalid, Result, StatError};
+
+/// Automatic bin rules may not produce more bins than this (2²⁴). Data with
+/// an enormous range relative to its spread would otherwise ask for an
+/// unbounded allocation; pass [`BinRule::Count`] to choose explicitly.
+pub const MAX_AUTO_BINS: usize = 1 << 24;
 
 /// Each distinct value with its count, in increasing order of value.
 pub fn frequency_table(data: &[f64]) -> Result<Vec<(f64, usize)>> {
     check_data(data)?;
-    let s = sorted(data);
-    let mut table: Vec<(f64, usize)> = Vec::new();
-    for x in s {
-        match table.last_mut() {
-            Some((v, c)) if *v == x => *c += 1,
-            _ => table.push((x, 1)),
+    kernels::with_scratch(data, |buf| {
+        kernels::sort(buf);
+        let mut table: Vec<(f64, usize)> = Vec::new();
+        for group in buf.chunk_by(|a, b| a == b) {
+            if let Some(&v) = group.first() {
+                table.push((v, group.len()));
+            }
         }
-    }
-    Ok(table)
+        Ok(table)
+    })
 }
 
 /// Running totals of `counts`.
@@ -96,20 +102,37 @@ impl Histogram {
         self.counts
             .iter()
             .zip(self.edges.windows(2))
-            .map(|(&c, e)| c as f64 / (total as f64 * (e[1] - e[0])))
+            .map(|(&c, e)| match e {
+                [lo, hi] => c as f64 / (total as f64 * (hi - lo)),
+                _ => f64::NAN,
+            })
             .collect()
     }
+}
+
+/// Allocates a zeroed `Vec` of `len` elements, reporting failure instead of
+/// aborting the process.
+fn try_zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| invalid("too many histogram bins to allocate"))?;
+    v.resize(len, T::default());
+    Ok(v)
 }
 
 /// Bins `data` according to `rule`.
 ///
 /// With [`BinRule::Edges`], values outside the edges are ignored.
+/// Equal-width bins (every rule except `Edges`) are located by arithmetic
+/// in `O(1)` per value; explicit edges by binary search. Fails instead of
+/// aborting if the bins cannot be allocated, and automatic rules are capped
+/// at [`MAX_AUTO_BINS`].
 pub fn histogram(data: &[f64], rule: BinRule) -> Result<Histogram> {
-    check_data(data)?;
-    if data.iter().any(|x| x.is_infinite()) {
+    let (lo, hi) = kernels::checked_min_max(data)?;
+    if lo.is_infinite() || hi.is_infinite() {
         return Err(invalid("histogram data must be finite"));
     }
-    let edges = match rule {
+    let (edges, uniform) = match rule {
         BinRule::Edges(e) => {
             if e.len() < 2 {
                 return Err(StatError::NotEnoughData {
@@ -117,14 +140,14 @@ pub fn histogram(data: &[f64], rule: BinRule) -> Result<Histogram> {
                     got: e.len(),
                 });
             }
-            if e.iter().any(|x| !x.is_finite()) || e.windows(2).any(|w| w[0] >= w[1]) {
+            if e.iter().any(|x| !x.is_finite())
+                || e.windows(2).any(|w| !matches!(w, [a, b] if a < b))
+            {
                 return Err(invalid("bin edges must be finite and strictly increasing"));
             }
-            e
+            (e, false)
         }
         rule => {
-            let lo = data.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let (first, last) = if lo == hi {
                 (lo - 0.5, hi + 0.5)
             } else {
@@ -132,49 +155,82 @@ pub fn histogram(data: &[f64], rule: BinRule) -> Result<Histogram> {
             };
             let n = data.len() as f64;
             let ptp = hi - lo;
-            let width = |w: f64| -> usize {
-                if w > 0.0 {
-                    ((ptp / w).ceil() as usize).max(1)
-                } else {
-                    1
+            let width = |w: f64| -> Result<usize> {
+                if !(w > 0.0) {
+                    return Ok(1);
                 }
+                let bins = (ptp / w).ceil();
+                if !(bins <= MAX_AUTO_BINS as f64) {
+                    return Err(invalid(
+                        "automatic bin rule asks for too many bins; use BinRule::Count",
+                    ));
+                }
+                Ok((bins as usize).max(1))
             };
             let bins = match rule {
                 BinRule::Count(0) => return Err(invalid("bin count must be >= 1")),
                 BinRule::Count(k) => k,
-                BinRule::Sturges => width(ptp / (n.log2() + 1.0)),
+                BinRule::Sturges => width(ptp / (n.log2() + 1.0))?,
                 BinRule::Scott => {
-                    width((24.0 * std::f64::consts::PI.sqrt() / n).cbrt() * pstd_dev(data)?)
+                    width((24.0 * std::f64::consts::PI.sqrt() / n).cbrt() * pstd_dev(data)?)?
                 }
-                BinRule::FreedmanDiaconis => width(2.0 * iqr(data)? / n.cbrt()),
-                BinRule::Edges(_) => unreachable!("handled above"),
+                BinRule::FreedmanDiaconis => width(2.0 * iqr(data)? / n.cbrt())?,
+                // Explicit edges are handled by the outer match.
+                BinRule::Edges(_) => return Err(invalid("unexpected bin rule")),
             };
-            (0..=bins)
-                .map(|i| {
-                    if i == bins {
-                        last
-                    } else {
-                        first + (last - first) * i as f64 / bins as f64
-                    }
-                })
-                .collect()
+            let len = bins
+                .checked_add(1)
+                .ok_or(invalid("too many histogram bins to allocate"))?;
+            let mut edges: Vec<f64> = try_zeroed(len)?;
+            for (i, e) in edges.iter_mut().enumerate() {
+                *e = if i == bins {
+                    last
+                } else {
+                    first + (last - first) * i as f64 / bins as f64
+                };
+            }
+            (edges, true)
         }
     };
     let bins = edges.len() - 1;
-    let (first, last) = (edges[0], edges[bins]);
-    let mut counts = vec![0usize; bins];
+    let mut counts: Vec<usize> = try_zeroed(bins)?;
+    let (Some(&first), Some(&last)) = (edges.first(), edges.last()) else {
+        return Err(StatError::EmptyInput);
+    };
+    let scale = bins as f64 / (last - first);
     for &x in data {
         if x < first || x > last {
             continue;
         }
-        // Binary search on the edges; the last bin is closed on the right.
-        let idx = edges
-            .partition_point(|&e| e <= x)
-            .saturating_sub(1)
-            .min(bins - 1);
-        counts[idx] += 1;
+        let idx = if uniform {
+            bin_uniform(&edges, x, first, scale, bins)
+        } else {
+            // Binary search; the last bin is closed on the right.
+            edges
+                .partition_point(|&e| e <= x)
+                .saturating_sub(1)
+                .min(bins - 1)
+        };
+        if let Some(c) = counts.get_mut(idx) {
+            *c += 1;
+        }
     }
     Ok(Histogram { edges, counts })
+}
+
+/// Bin of `x` among equal-width `edges`: computed directly, then nudged by
+/// at most one bin so the result agrees exactly with comparing against the
+/// stored edges (as the binary search would).
+#[inline]
+fn bin_uniform(edges: &[f64], x: f64, first: f64, scale: f64, bins: usize) -> usize {
+    let guess = ((x - first) * scale) as usize;
+    let mut idx = guess.min(bins - 1);
+    if edges.get(idx).is_some_and(|&e| x < e) {
+        idx = idx.saturating_sub(1);
+    } else if idx + 1 < bins && edges.get(idx + 1).is_some_and(|&e| x >= e) {
+        idx += 1;
+    }
+    idx
 }
 
 #[cfg(test)]

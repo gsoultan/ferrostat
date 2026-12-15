@@ -51,7 +51,11 @@ fn special_functions(c: &mut Criterion) {
     let xs: Vec<f64> = (1..=1000).map(|i| i as f64 * 0.01).collect();
     g.throughput(Throughput::Elements(xs.len() as u64));
     g.bench_function("ln_gamma", |b| {
-        b.iter(|| xs.iter().map(|&x| special::ln_gamma(black_box(x))).sum::<f64>())
+        b.iter(|| {
+            xs.iter()
+                .map(|&x| special::ln_gamma(black_box(x)))
+                .sum::<f64>()
+        })
     });
     g.bench_function("erf", |b| {
         b.iter(|| xs.iter().map(|&x| special::erf(black_box(x))).sum::<f64>())
@@ -88,7 +92,11 @@ fn random(c: &mut Criterion) {
     });
     g.bench_function("standard_gamma", |b| {
         let mut rng = Rng::seed_from_u64(7);
-        b.iter(|| (0..n).map(|_| rng.standard_gamma(2.5).unwrap_or(0.0)).sum::<f64>())
+        b.iter(|| {
+            (0..n)
+                .map(|_| rng.standard_gamma(2.5).unwrap_or(0.0))
+                .sum::<f64>()
+        })
     });
     g.finish();
 }

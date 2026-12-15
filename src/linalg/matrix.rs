@@ -433,6 +433,10 @@ impl IndexMut<(usize, usize)> for Matrix {
 /// Operator forms panic on a shape mismatch, like `std` arithmetic on
 /// mismatched slices. Use [`Matrix::matmul`], [`Matrix::try_add`] and
 /// [`Matrix::try_sub`] for the fallible versions.
+#[allow(
+    clippy::expect_used,
+    reason = "operators cannot return Result; documented panic"
+)]
 impl Mul for &Matrix {
     type Output = Matrix;
     fn mul(self, rhs: &Matrix) -> Matrix {
@@ -440,6 +444,10 @@ impl Mul for &Matrix {
     }
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "operators cannot return Result; documented panic"
+)]
 impl Add for &Matrix {
     type Output = Matrix;
     fn add(self, rhs: &Matrix) -> Matrix {
@@ -447,6 +455,10 @@ impl Add for &Matrix {
     }
 }
 
+#[allow(
+    clippy::expect_used,
+    reason = "operators cannot return Result; documented panic"
+)]
 impl Sub for &Matrix {
     type Output = Matrix;
     fn sub(self, rhs: &Matrix) -> Matrix {

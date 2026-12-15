@@ -7,7 +7,12 @@ use std::fmt;
 /// Library code never panics on bad input: empty data, mismatched
 /// dimensions, invalid parameters and numerical failures are all reported
 /// through one of these variants.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// The type is `Copy` and never allocates, so returning an error is as cheap
+/// as returning a value. It is `#[non_exhaustive]`: match it with a
+/// wildcard arm, since later versions may add variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum StatError {
     /// The input contained no data, or too little data for the computation
     /// (for example a sample variance of one value).
@@ -41,8 +46,9 @@ pub enum StatError {
     SingularMatrix,
     /// A matrix was not symmetric positive-definite where one is required.
     NotPositiveDefinite,
-    /// A parameter was outside its valid domain.
-    InvalidParameter(String),
+    /// A parameter was outside its valid domain. The message is static, so
+    /// building the error never allocates.
+    InvalidParameter(&'static str),
     /// An iterative algorithm did not converge within its iteration limit.
     NoConvergence {
         /// The algorithm that failed.
@@ -88,24 +94,13 @@ impl std::error::Error for StatError {}
 pub type Result<T> = std::result::Result<T, StatError>;
 
 /// Returns `Err(NaNInput)` if any value is NaN, `Err(EmptyInput)` if empty.
+#[inline]
 pub(crate) fn check_data(data: &[f64]) -> Result<()> {
     if data.is_empty() {
         return Err(StatError::EmptyInput);
     }
     if data.iter().any(|x| x.is_nan()) {
         return Err(StatError::NaNInput);
-    }
-    Ok(())
-}
-
-/// Like [`check_data`] but also requires at least `n` values.
-pub(crate) fn check_len(data: &[f64], n: usize) -> Result<()> {
-    check_data(data)?;
-    if data.len() < n {
-        return Err(StatError::NotEnoughData {
-            needed: n,
-            got: data.len(),
-        });
     }
     Ok(())
 }
@@ -122,6 +117,7 @@ pub(crate) fn check_same_len(a: &[f64], b: &[f64]) -> Result<()> {
 }
 
 /// Builds an `InvalidParameter` error.
-pub(crate) fn invalid(msg: impl Into<String>) -> StatError {
-    StatError::InvalidParameter(msg.into())
+#[inline]
+pub(crate) const fn invalid(msg: &'static str) -> StatError {
+    StatError::InvalidParameter(msg)
 }

@@ -33,9 +33,7 @@ impl SymmetricEigen {
             return Err(StatError::NaNInput);
         }
         if !a.is_symmetric(1e-10 * a.max_abs().max(1.0)) {
-            return Err(StatError::InvalidParameter(
-                "matrix is not symmetric".into(),
-            ));
+            return Err(StatError::InvalidParameter("matrix is not symmetric"));
         }
         let mut m = a.clone();
         let mut v = Matrix::identity(n);
