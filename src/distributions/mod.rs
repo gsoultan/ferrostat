@@ -23,6 +23,10 @@
 //! assert!((critical - 2.228138851986274).abs() < 1e-12);
 //! ```
 
+// Evaluated in hot loops: index only through `get`, iterators and
+// pattern matching, so out-of-bounds access cannot panic.
+#![deny(clippy::indexing_slicing)]
+
 mod beta;
 mod binomial;
 mod chi_squared;
@@ -166,7 +170,8 @@ pub(crate) fn is_prob(p: f64) -> bool {
     (0.0..=1.0).contains(&p)
 }
 
-/// Requires a finite, strictly positive parameter; `msg` is the error.
+/// Requires a finite, strictly positive parameter; `msg` is the static
+/// error message (errors never allocate).
 pub(crate) fn positive(msg: &'static str, v: f64) -> Result<f64> {
     if v > 0.0 && v.is_finite() {
         Ok(v)
@@ -175,7 +180,7 @@ pub(crate) fn positive(msg: &'static str, v: f64) -> Result<f64> {
     }
 }
 
-/// Requires a finite parameter; `msg` is the error.
+/// Requires a finite parameter; `msg` is the static error message.
 pub(crate) fn finite(msg: &'static str, v: f64) -> Result<f64> {
     if v.is_finite() {
         Ok(v)

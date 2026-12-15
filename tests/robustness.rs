@@ -14,7 +14,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use ferrostat::density::{self, Kde};
 use ferrostat::descriptive::{self as d, BinRule, PercentileKind, QuantileMethod};
+use ferrostat::distributions::{self as dist, Continuous, Discrete};
 use ferrostat::linalg::{Cholesky, Lu, Matrix, Qr, SymmetricEigen};
 use ferrostat::numeric;
 use ferrostat::random::Rng;
@@ -529,4 +531,168 @@ fn random_never_panics() {
     let _ = rng.sample_indices(0, 0);
     let _ = rng.permutation(0);
     rng.shuffle::<u8>(&mut []);
+}
+
+const EDGE: [f64; 14] = [
+    f64::NAN,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    0.0,
+    -0.0,
+    5e-324,
+    1e-300,
+    0.5,
+    1.0,
+    -1.0,
+    3.0,
+    1e10,
+    1e300,
+    f64::MAX,
+];
+
+fn exercise_continuous(dist: &(impl Continuous + std::fmt::Debug), rng: &mut Rng, sane: bool) {
+    for &x in &EDGE {
+        for v in [x, -x] {
+            let _ = (dist.pdf(v), dist.ln_pdf(v), dist.cdf(v), dist.sf(v));
+            let _ = (dist.ppf(v), dist.isf(v), dist.interval(v));
+        }
+    }
+    // Quantiles are monotone for parameters in a sane range. (Subnormal or
+    // astronomically large shapes only have to return without panicking or
+    // hanging; their accuracy is not promised.)
+    let mut prev = f64::NEG_INFINITY;
+    for p in [0.0, 0.025, 0.5, 0.975, 1.0] {
+        if !sane {
+            break;
+        }
+        let q = dist.ppf(p);
+        if !q.is_nan() {
+            assert!(q >= prev, "{dist:?}: ppf not monotone at {p}");
+            prev = q;
+        }
+    }
+    let _ = (dist.mean(), dist.variance(), dist.std_dev(), dist.median());
+    let _ = (dist.skewness(), dist.kurtosis(), dist.entropy());
+    let mut out = [0.0; 64];
+    dist.fill(rng, &mut out);
+    let _ = dist.samples(rng, 3);
+}
+
+fn exercise_discrete(dist: &(impl Discrete + std::fmt::Debug), rng: &mut Rng) {
+    for k in [0u64, 1, 2, 10, 1000, u64::MAX / 2, u64::MAX] {
+        let _ = (dist.pmf(k), dist.ln_pmf(k), dist.cdf(k), dist.sf(k));
+    }
+    for &p in &EDGE {
+        let _ = (dist.ppf(p), dist.isf(p), dist.ppf(-p), dist.isf(-p));
+    }
+    let _ = (dist.mean(), dist.variance(), dist.std_dev());
+    let _ = (dist.skewness(), dist.kurtosis(), dist.entropy());
+    // Sampling stays bounded even for parameters beyond u64 range.
+    let mut out = [0u64; 64];
+    dist.fill(rng, &mut out);
+}
+
+#[test]
+fn distributions_never_panic() {
+    let mut rng = Rng::seed_from_u64(5);
+    for &a in &EDGE {
+        for &b in &EDGE {
+            for (a, b) in [(a, b), (-a, b), (a, -b)] {
+                let sane = [a, b].iter().all(|v| v.abs() >= 1e-300 && v.abs() <= 1e15);
+                if let Ok(d) = dist::Normal::new(a, b) {
+                    exercise_continuous(&d, &mut rng, sane);
+                }
+                if let Ok(d) = dist::LogNormal::new(a, b) {
+                    exercise_continuous(&d, &mut rng, sane);
+                }
+                if let Ok(d) = dist::Uniform::new(a, b) {
+                    exercise_continuous(&d, &mut rng, sane);
+                }
+                if let Ok(d) = dist::Gamma::new(a, b) {
+                    exercise_continuous(&d, &mut rng, sane);
+                }
+                if let Ok(d) = dist::Gamma::with_rate(a, b) {
+                    exercise_continuous(&d, &mut rng, sane);
+                }
+                if let Ok(d) = dist::Beta::new(a, b) {
+                    exercise_continuous(&d, &mut rng, sane);
+                }
+                if let Ok(d) = dist::FisherF::new(a, b) {
+                    exercise_continuous(&d, &mut rng, sane);
+                }
+            }
+        }
+        for v in [a, -a] {
+            let sane = v.abs() >= 1e-300 && v.abs() <= 1e15;
+            if let Ok(d) = dist::Exponential::new(v) {
+                exercise_continuous(&d, &mut rng, sane);
+            }
+            if let Ok(d) = dist::ChiSquared::new(v) {
+                exercise_continuous(&d, &mut rng, sane);
+            }
+            if let Ok(d) = dist::StudentT::new(v) {
+                exercise_continuous(&d, &mut rng, sane);
+            }
+            if let Ok(d) = dist::Poisson::new(v) {
+                exercise_discrete(&d, &mut rng);
+            }
+            for n in [0u64, 1, 10, 1_000_000, u64::MAX] {
+                if let Ok(d) = dist::Binomial::new(n, v) {
+                    exercise_discrete(&d, &mut rng);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn kde_and_python_parity_never_panic() {
+    let mut rng = Rng::seed_from_u64(17);
+    for &n in &LENGTHS {
+        let x = sample(&mut rng, n);
+        let y = sample(&mut rng, n);
+        let _ = d::linear_regression(&x, &y);
+        let _ = d::linear_regression_through_origin(&x, &y);
+        for cuts in [0usize, 1, 2, 4, 100, 1001] {
+            for method in [d::CutMethod::Exclusive, d::CutMethod::Inclusive] {
+                if let Ok(c) = d::quantile_cuts(&x, cuts, method) {
+                    assert_eq!(c.len(), cuts - 1);
+                }
+            }
+        }
+        let _ = density::scott_bandwidth(&x);
+        let _ = density::silverman_bandwidth(&x);
+        let _ = Kde::gaussian(&x);
+        for name in [
+            "normal",
+            "logistic",
+            "sigmoid",
+            "uniform",
+            "triangular",
+            "parabolic",
+            "quartic",
+            "triweight",
+            "cosine",
+            "nope",
+            "",
+        ] {
+            let Some(kernel) = density::Kernel::from_name(name) else {
+                continue;
+            };
+            for &h in &EDGE {
+                for t in [h, -h] {
+                    let _ = (kernel.pdf(t), kernel.cdf(t), kernel.ppf(t));
+                }
+                if let Ok(kde) = Kde::new(&x, h, kernel) {
+                    for &q in &EDGE {
+                        let _ = (kde.pdf(q), kde.cdf(q), kde.pdf(-q), kde.cdf(-q));
+                    }
+                    let mut out = [0.0; 16];
+                    kde.fill(&mut rng, &mut out);
+                }
+            }
+        }
+    }
+    // Huge cut counts fail cleanly instead of aborting.
+    assert!(d::quantile_cuts(&[1.0, 2.0], usize::MAX, d::CutMethod::Inclusive).is_err());
 }

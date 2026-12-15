@@ -93,6 +93,11 @@ pub fn ln_gamma(x: f64) -> f64 {
     if x == 1.0 || x == 2.0 {
         return 0.0;
     }
+    if x.abs() < 1e-8 {
+        // Γ(x) = 1/x − γ + O(x), so ln|Γ(x)| = −ln|x| − γx + O(x²). Needed
+        // for subnormal x, where π / sin(πx) below would overflow.
+        return -x.abs().ln() - 0.577_215_664_901_532_9 * x;
+    }
     if x < 0.5 {
         // Reflection: ln|Γ(x)| = ln(π / |sin(πx)|) − ln|Γ(1 − x)|.
         return (PI / (PI * x).sin().abs()).ln() - ln_gamma(1.0 - x);
@@ -510,11 +515,13 @@ pub fn beta_inc(a: f64, b: f64, x: f64) -> Result<f64> {
         return Ok(x);
     }
     let ln_front = a * x.ln() + b * (-x).ln_1p() - ln_beta(a, b)?;
-    let front = ln_front.exp();
+    // Divide by a (or b) in log space: for tiny shapes both the prefactor
+    // and the shape can be subnormal, and dividing them directly loses all
+    // precision.
     if x < (a + 1.0) / (a + b + 2.0) {
-        Ok(front * beta_cf(a, b, x)? / a)
+        Ok((ln_front - a.ln()).exp() * beta_cf(a, b, x)?)
     } else {
-        Ok(1.0 - front * beta_cf(b, a, 1.0 - x)? / b)
+        Ok(1.0 - (ln_front - b.ln()).exp() * beta_cf(b, a, 1.0 - x)?)
     }
 }
 
@@ -571,7 +578,10 @@ pub fn beta_inc_inv(a: f64, b: f64, p: f64) -> Result<f64> {
         0.0,
         1.0,
         x0,
-        false,
+        // Geometric bisection toward 0: for small shapes the root can be
+        // astronomically small (Beta(0.001, 0.001) at p = 0.025 is below
+        // the smallest f64), and halving linearly would need over 1000 steps.
+        true,
     )
 }
 
