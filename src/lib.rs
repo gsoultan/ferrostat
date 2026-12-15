@@ -81,6 +81,7 @@ pub mod bigfloat;
 pub mod density;
 pub mod descriptive;
 pub mod distributions;
+mod eft;
 mod error;
 pub mod linalg;
 pub mod numeric;

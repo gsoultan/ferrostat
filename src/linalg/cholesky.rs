@@ -1,6 +1,7 @@
 //! Cholesky decomposition for symmetric positive-definite matrices.
 
 use super::{dot, Matrix};
+use crate::eft::residual;
 use crate::error::{Result, StatError};
 
 /// `A = L Lᵀ` for a symmetric positive-definite `A`.
@@ -47,16 +48,64 @@ impl Cholesky {
         &self.l
     }
 
-    /// Solves `A x = b` by forward then back substitution.
+    /// Solves `A x = b` by forward then back substitution. The result can
+    /// lose digits in proportion to the condition number of `A`; see
+    /// [`Cholesky::solve_refined`] for a solution accurate to the last bit.
     pub fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
-        let n = self.l.rows();
-        if b.len() != n {
+        self.check(b.len())?;
+        let mut x = b.to_vec();
+        self.substitute(&mut x);
+        Ok(x)
+    }
+
+    /// Solves `A x = b`, where `a` is the matrix this factorization was made
+    /// from (only its lower triangle is read), to about half a unit in the
+    /// last place.
+    ///
+    /// After [`Cholesky::solve`] the solution is iteratively refined: the
+    /// residual `b − A x` is computed in twice the working precision and a
+    /// correction solved for with the same factor, usually twice. This costs
+    /// `O(n²)`, next to the `O(n³)` of the factorization, and keeps every
+    /// digit unless `A` is singular to working precision.
+    pub fn solve_refined(&self, a: &Matrix, b: &[f64]) -> Result<Vec<f64>> {
+        let n = self.check(b.len())?;
+        if a.shape() != (n, n) {
             return Err(StatError::DimensionMismatch {
                 expected: n,
-                found: b.len(),
+                found: a.rows(),
             });
         }
-        let mut y = b.to_vec();
+        let mut x = b.to_vec();
+        self.substitute(&mut x);
+        // Row i of the symmetric matrix, gathered from the lower triangle.
+        let ad = a.as_slice();
+        let mut row = vec![0.0; n];
+        let res = |i: usize, x: &[f64]| {
+            row[..=i].copy_from_slice(&ad[i * n..=i * n + i]);
+            for (j, r) in row.iter_mut().enumerate().skip(i + 1) {
+                *r = ad[j * n + i];
+            }
+            residual(b[i], &row, x)
+        };
+        super::refine(res, b, &mut x, |d| self.substitute(d));
+        Ok(x)
+    }
+
+    fn check(&self, len: usize) -> Result<usize> {
+        let n = self.l.rows();
+        if len == n {
+            Ok(n)
+        } else {
+            Err(StatError::DimensionMismatch {
+                expected: n,
+                found: len,
+            })
+        }
+    }
+
+    /// Overwrites `y` (holding `b`) with the solution of `L Lᵀ x = b`.
+    fn substitute(&self, y: &mut [f64]) {
+        let n = self.l.rows();
         // Forward substitution, L y = b.
         for i in 0..n {
             let row = self.l.row(i);
@@ -72,7 +121,6 @@ impl Cholesky {
                 *yk -= lik * xi;
             }
         }
-        Ok(y)
     }
 
     /// The inverse of `A`.
@@ -104,6 +152,44 @@ impl Cholesky {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Same scaled Hilbert system as the LU refinement test, with only the
+    /// lower triangle of `A` filled in.
+    #[test]
+    fn refinement_recovers_lost_digits() {
+        let n = 8;
+        let h = Matrix::from_vec(
+            n,
+            n,
+            (0..n * n)
+                .map(|k| {
+                    let (i, j) = (k / n, k % n);
+                    if j > i {
+                        f64::NAN
+                    } else {
+                        360_360.0 / ((i + j + 1) as f64)
+                    }
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut e1 = vec![0.0; n];
+        e1[0] = 1.0;
+        let exact = [
+            64.0, -2016.0, 20160.0, -92400.0, 221_760.0, -288_288.0, 192_192.0, -51480.0,
+        ]
+        .map(|v| v / 360_360.0);
+        let worst = |x: &[f64]| {
+            x.iter()
+                .zip(exact)
+                .map(|(a, b)| ((a - b) / b).abs())
+                .fold(0.0, f64::max)
+        };
+        let ch = Cholesky::new(&h).unwrap();
+        assert!(worst(&ch.solve(&e1).unwrap()) > 1e-10);
+        let refined = ch.solve_refined(&h, &e1).unwrap();
+        assert!(worst(&refined) < 4.0 * f64::EPSILON, "{}", worst(&refined));
+    }
 
     #[test]
     fn factorizes_spd() {

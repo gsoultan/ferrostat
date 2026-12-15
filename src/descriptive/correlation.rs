@@ -1,7 +1,6 @@
 //! Covariance, correlation and ranks.
 
 use super::kernels;
-use super::mean;
 use crate::error::{check_data, check_same_len, invalid, Result, StatError};
 use crate::linalg::Matrix;
 
@@ -17,18 +16,18 @@ fn check_pair(x: &[f64], y: &[f64]) -> Result<()> {
 /// No allocation.
 pub fn covariance(x: &[f64], y: &[f64]) -> Result<f64> {
     check_pair(x, y)?;
-    let mx = mean(x)?;
-    let my = mean(y)?;
-    let (s, _) = kernels::csum_zip2(x, y, |a, b| (a - mx) * (b - my), |_, _| 0.0);
+    let cx = kernels::checked_center(x)?;
+    let cy = kernels::checked_center(y)?;
+    let [s] = kernels::csum_multi_zip(x, y, |a, b| [cx.dev(a) * cy.dev(b)]);
     Ok(s / (x.len() - 1) as f64)
 }
 
 /// Pearson's correlation coefficient `r`, in `[−1, 1]`. No allocation.
 pub fn pearson(x: &[f64], y: &[f64]) -> Result<f64> {
     check_pair(x, y)?;
-    let mx = mean(x)?;
-    let my = mean(y)?;
-    let [sxx, syy, sxy] = kernels::cross_sums(x, y, mx, my);
+    let cx = kernels::checked_center(x)?;
+    let cy = kernels::checked_center(y)?;
+    let [sxx, syy, sxy] = kernels::cross_sums(x, y, cx, cy);
     if sxx == 0.0 || syy == 0.0 {
         return Err(invalid(
             "correlation is undefined when a series is constant",

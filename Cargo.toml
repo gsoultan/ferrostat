@@ -58,3 +58,7 @@ harness = false
 [[example]]
 name = "gen_reference"
 required-features = ["bigfloat"]
+
+[[example]]
+name = "ulp_report"
+required-features = ["bigfloat"]

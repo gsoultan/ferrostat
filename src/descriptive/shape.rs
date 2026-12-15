@@ -13,18 +13,18 @@ fn order(k: u32) -> Result<i32> {
 /// SciPy's `stats.moment`). No allocation; orders 2 to 4 take one fused
 /// pass after the mean.
 pub fn moment(data: &[f64], k: u32) -> Result<f64> {
-    let m = mean(data)?;
+    let c = kernels::checked_center(data)?;
     let n = data.len() as f64;
     Ok(match k {
         0 => 1.0,
-        1 => kernels::csum_map(data, |x| x - m) / n,
+        1 => kernels::csum_map(data, |x| c.dev(x)) / n,
         2..=4 => {
-            let sums = kernels::central_sums(data, m);
+            let sums = kernels::central_sums(data, c);
             sums.get(k as usize - 1).copied().unwrap_or(f64::NAN) / n
         }
         _ => {
             let e = order(k)?;
-            kernels::csum_map(data, |x| (x - m).powi(e)) / n
+            kernels::csum_map(data, |x| c.dev(x).powi(e)) / n
         }
     })
 }
@@ -39,9 +39,9 @@ pub fn raw_moment(data: &[f64], k: u32) -> Result<f64> {
 /// `(n, m2, m3, m4)`: the count and the population central moments, from
 /// two passes for the mean and one fused pass for the moments.
 fn central_moments(data: &[f64]) -> Result<(f64, f64, f64, f64)> {
-    let m = mean(data)?;
+    let c = kernels::checked_center(data)?;
     let n = data.len() as f64;
-    let [_, s2, s3, s4] = kernels::central_sums(data, m);
+    let [_, s2, s3, s4] = kernels::central_sums(data, c);
     Ok((n, s2 / n, s3 / n, s4 / n))
 }
 
