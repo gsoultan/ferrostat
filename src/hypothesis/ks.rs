@@ -1,7 +1,7 @@
 //! Kolmogorov–Smirnov tests.
 
 use super::kolmogorov::{kolmogn_sf, kolmogorov_sf, smirnov_sf};
-use super::{clamp_p, sort, EXACT_WORK_MAX, Alternative, Method, Scratch, StackScratch, Workspace};
+use super::{clamp_p, sort, Alternative, Method, Scratch, StackScratch, Workspace, EXACT_WORK_MAX};
 use crate::error::{check_data, invalid, Result};
 use crate::special::binomial;
 
@@ -114,7 +114,9 @@ fn one_sample(
             };
             match method {
                 Method::Asymptotic => (d, at, s, kolmogorov_sf(d * nf.sqrt()), Method::Asymptotic),
-                Method::Auto | Method::Exact => (d, at, s, kolmogn_sf(n64, d, scratch), Method::Exact),
+                Method::Auto | Method::Exact => {
+                    (d, at, s, kolmogn_sf(n64, d, scratch), Method::Exact)
+                }
             }
         }
     };
@@ -209,8 +211,12 @@ fn two_sample(
                 (None, Some(&b)) => b,
                 (None, None) => break,
             };
-            i += xs.get(i..).map_or(0, |s| s.iter().take_while(|&&a| a == v).count());
-            j += ys.get(j..).map_or(0, |s| s.iter().take_while(|&&b| b == v).count());
+            i += xs
+                .get(i..)
+                .map_or(0, |s| s.iter().take_while(|&&a| a == v).count());
+            j += ys
+                .get(j..)
+                .map_or(0, |s| s.iter().take_while(|&&b| b == v).count());
             let diff = i as f64 / f1 - j as f64 / f2;
             let int = i as i128 * n2 as i128 - j as i128 * n1 as i128;
             if first || diff > max_s {
@@ -240,7 +246,9 @@ fn two_sample(
         Method::Auto if n1.max(n2) <= KS2_AUTO_EXACT => Method::Exact,
         Method::Auto => Method::Asymptotic,
         Method::Exact if n1g >= i32::MAX as u64 / n2g.max(1) => Method::Asymptotic,
-        Method::Exact if (n1 as u64).saturating_mul(n2 as u64) > EXACT_WORK_MAX => Method::Asymptotic,
+        Method::Exact if (n1 as u64).saturating_mul(n2 as u64) > EXACT_WORK_MAX => {
+            Method::Asymptotic
+        }
         m => m,
     };
     let mut p = f64::NAN;
@@ -290,7 +298,9 @@ fn exact_2samp(
             outer_prob_inside(n1, n2, g, h, scratch)
         }
     } else if n1 == n2 {
-        (0..h).fold(1.0, |p, j| p * (n1 as f64 - j as f64) / (n1 as f64 + j as f64 + 1.0))
+        (0..h).fold(1.0, |p, j| {
+            p * (n1 as f64 - j as f64) / (n1 as f64 + j as f64 + 1.0)
+        })
     } else {
         let paths = count_paths_outside(n1, n2, g, h, scratch)?;
         let all = binomial(n1 + n2, n1);
@@ -367,7 +377,9 @@ fn outer_prob_inside(m: u64, n: u64, g: u64, h: u64, scratch: &mut impl Scratch)
             }
         }
     }
-    a.get((maxj - minj - 1).max(0) as usize).copied().unwrap_or(f64::NAN)
+    a.get((maxj - minj - 1).max(0) as usize)
+        .copied()
+        .unwrap_or(f64::NAN)
 }
 
 /// Number of lattice paths from `(0, 0)` to `(m, n)` that go below the

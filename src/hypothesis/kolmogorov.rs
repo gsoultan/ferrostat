@@ -55,7 +55,9 @@ pub fn smirnov_sf(n: u64, d: f64) -> f64 {
         // The exact sum has ~n terms; for huge n use the corrected
         // exponential approximation exp(−(6nd + 1)² / (18n)), whose
         // relative error is O(1/n) (below 1e-6 here).
-        return (-(6.0 * nf * d + 1.0).powi(2) / (18.0 * nf)).exp().clamp(0.0, 1.0);
+        return (-(6.0 * nf * d + 1.0).powi(2) / (18.0 * nf))
+            .exp()
+            .clamp(0.0, 1.0);
     }
     // P = d · Σ_{j=0}^{⌊n(1−d)⌋} C(n, j) (d + j/n)^{j−1} (1 − d − j/n)^{n−j}
     let jmax = (nf * (1.0 - d)).floor();
@@ -353,10 +355,7 @@ fn pomeranz_j1j2(i: i64, n: i64, ll: i64, ceilf: i64, roundf: i64) -> (i64, i64)
             if ip1div2 == n + 1 {
                 (n - ll - ceilf - 1, n + ll + ceilf - 1)
             } else {
-                (
-                    ip1div2 - 1 - ll - roundf - 1,
-                    ip1div2 + ll - 1 + ceilf - 1,
-                )
+                (ip1div2 - 1 - ll - roundf - 1, ip1div2 + ll - 1 + ceilf - 1)
             }
         } else {
             (ip1div2 - 1 - ll - 1, ip1div2 + ll + roundf - 1)
@@ -456,7 +455,10 @@ fn pomeranz_cdf(n: u64, x: f64, scratch: &mut impl Scratch) -> f64 {
             cur_s = prev_s + j1 - k1;
         }
     }
-    let mut ans = cur.get((ni - cur_s).max(0) as usize).copied().unwrap_or(0.0);
+    let mut ans = cur
+        .get((ni - cur_s).max(0) as usize)
+        .copied()
+        .unwrap_or(0.0);
     for mi in 1..=n {
         if ans.abs() > EP128 {
             ans *= EM128;

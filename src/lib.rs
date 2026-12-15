@@ -28,6 +28,9 @@
 //!   [`Continuous`](distributions::Continuous) and
 //!   [`Discrete`](distributions::Discrete) traits (pdf, cdf, sf, ppf, isf,
 //!   moments, entropy, sampling and fitting).
+//! - [`hypothesis`]: t-tests with confidence intervals, one-way ANOVA,
+//!   χ² tests, Mann–Whitney U, Wilcoxon signed-rank, Kolmogorov–Smirnov and
+//!   Shapiro–Wilk, matching `scipy.stats`.
 //! - [`density`]: kernel density estimation with nine kernels and Scott /
 //!   Silverman bandwidths.
 //!

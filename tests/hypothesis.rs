@@ -82,7 +82,13 @@ fn t_test_edge_cases() {
         Err(StatError::NaNInput)
     );
     assert!(h::ttest_rel(&[1.0, 2.0], &[1.0], Alternative::TwoSided).is_err());
-    assert!(h::ttest_ind(&[1.0, 2.0], &[f64::INFINITY, 1.0], Variances::Unequal, Alternative::Less).is_err());
+    assert!(h::ttest_ind(
+        &[1.0, 2.0],
+        &[f64::INFINITY, 1.0],
+        Variances::Unequal,
+        Alternative::Less
+    )
+    .is_err());
     let r = h::ttest_1samp(&[1.0, 2.0, 4.0], 0.0, Alternative::TwoSided).unwrap();
     assert!(r.confidence_interval(1.0).is_err());
     assert!(r.confidence_interval(f64::NAN).is_err());
@@ -92,12 +98,20 @@ fn t_test_edge_cases() {
 fn anova() {
     for (i, c) in ANOVA.iter().enumerate() {
         let r = h::f_oneway(c.groups).unwrap();
-        close(&format!("anova {i} F"), r.statistic, c.statistic, 1e-12, 0.0);
+        close(
+            &format!("anova {i} F"),
+            r.statistic,
+            c.statistic,
+            1e-12,
+            0.0,
+        );
         close(&format!("anova {i} p"), r.p_value, c.p, 1e-11, 1e-15);
         assert_eq!((r.df_between, r.df_within), c.df);
     }
     // Works with owned groups too, and with more groups than the cache.
-    let many: Vec<Vec<f64>> = (0..100).map(|g| vec![g as f64 % 7.0, 1.0, 2.0 + g as f64 / 50.0]).collect();
+    let many: Vec<Vec<f64>> = (0..100)
+        .map(|g| vec![g as f64 % 7.0, 1.0, 2.0 + g as f64 / 50.0])
+        .collect();
     let r = h::f_oneway(&many).unwrap();
     let refs: Vec<&[f64]> = many.iter().map(Vec::as_slice).collect();
     assert_eq!(r, h::f_oneway(&refs).unwrap());
@@ -110,7 +124,13 @@ fn anova() {
 fn chisquare() {
     for (i, c) in CHISQUARE.iter().enumerate() {
         let r = h::chisquare(c.obs, c.exp, c.ddof).unwrap();
-        close(&format!("chisquare {i} stat"), r.statistic, c.statistic, 1e-12, 1e-14);
+        close(
+            &format!("chisquare {i} stat"),
+            r.statistic,
+            c.statistic,
+            1e-12,
+            1e-14,
+        );
         close(&format!("chisquare {i} p"), r.p_value, c.p, 1e-11, 1e-15);
         assert_eq!(r.df, c.df);
     }
@@ -127,10 +147,19 @@ fn contingency() {
     for (i, c) in CONTINGENCY.iter().enumerate() {
         let t = Matrix::from_vec(c.rows, c.cols, c.table.to_vec()).unwrap();
         let r = h::chi2_contingency(&t, c.correction).unwrap();
-        close(&format!("contingency {i} stat"), r.statistic, c.statistic, 1e-12, 1e-14);
+        close(
+            &format!("contingency {i} stat"),
+            r.statistic,
+            c.statistic,
+            1e-12,
+            1e-14,
+        );
         close(&format!("contingency {i} p"), r.p_value, c.p, 1e-11, 1e-15);
         assert_eq!(r.df, c.df);
-        assert_eq!(r, h::chi2_contingency_with(&t, c.correction, &mut ws).unwrap());
+        assert_eq!(
+            r,
+            h::chi2_contingency_with(&t, c.correction, &mut ws).unwrap()
+        );
         let e = h::expected_freq(&t).unwrap();
         for (k, (&g, &w)) in e.as_slice().iter().zip(c.expected).enumerate() {
             close(&format!("contingency {i} expected {k}"), g, w, 1e-14, 0.0);
@@ -153,10 +182,19 @@ fn mann_whitney() {
     let mut ws = Workspace::new();
     for (i, c) in MWU.iter().enumerate() {
         let r = h::mannwhitneyu(c.x, c.y, c.alt, c.method).unwrap();
-        let w = format!("mwu {i} ({:?} {:?}, n={} {})", c.alt, c.method, c.x.len(), c.y.len());
+        let w = format!(
+            "mwu {i} ({:?} {:?}, n={} {})",
+            c.alt,
+            c.method,
+            c.x.len(),
+            c.y.len()
+        );
         assert_eq!(r.statistic, c.statistic, "{w} U");
         close(&format!("{w} p"), r.p_value, c.p, 1e-11, 1e-15);
-        same(r, h::mannwhitneyu_with(c.x, c.y, c.alt, c.method, &mut ws).unwrap());
+        same(
+            r,
+            h::mannwhitneyu_with(c.x, c.y, c.alt, c.method, &mut ws).unwrap(),
+        );
     }
 }
 
@@ -170,7 +208,10 @@ fn mann_whitney_exact_distribution() {
             if mask.count_ones() as usize != m {
                 continue;
             }
-            let r1: usize = (0..total).filter(|b| mask & (1 << b) != 0).map(|b| b + 1).sum();
+            let r1: usize = (0..total)
+                .filter(|b| mask & (1 << b) != 0)
+                .map(|b| b + 1)
+                .sum();
             counts[r1 - m * (m + 1) / 2] += 1;
         }
         let all: u64 = counts.iter().sum();
@@ -188,7 +229,13 @@ fn mann_whitney_exact_distribution() {
             let r = h::mannwhitneyu(&x, &y, Alternative::Greater, Method::Exact).unwrap();
             assert_eq!(r.statistic, u as f64);
             let want = counts[u..].iter().sum::<u64>() as f64 / all as f64;
-            close(&format!("mwu sf m={m} n={n} u={u}"), r.p_value, want, 1e-14, 0.0);
+            close(
+                &format!("mwu sf m={m} n={n} u={u}"),
+                r.p_value,
+                want,
+                1e-14,
+                0.0,
+            );
         }
     }
 }
@@ -215,7 +262,13 @@ fn wilcoxon() {
     assert!(h::wilcoxon(&[0.0, 0.0], Alternative::TwoSided, Method::Auto).is_err());
     assert!(h::wilcoxon_paired(&[1.0], &[1.0, 2.0], Alternative::TwoSided, Method::Auto).is_err());
     assert!(h::wilcoxon(&[1.0, f64::INFINITY], Alternative::Less, Method::Auto).is_ok());
-    assert!(h::wilcoxon_paired(&[f64::INFINITY], &[f64::INFINITY], Alternative::Less, Method::Auto).is_err());
+    assert!(h::wilcoxon_paired(
+        &[f64::INFINITY],
+        &[f64::INFINITY],
+        Alternative::Less,
+        Method::Auto
+    )
+    .is_err());
 }
 
 #[test]
@@ -229,7 +282,10 @@ fn ks_one_sample() {
         close(&format!("{w} p"), r.p_value, c.p, 1e-10, 1e-14);
         assert_eq!(r.location, c.location, "{w} location");
         assert_eq!(r.sign, c.sign, "{w} sign");
-        assert_eq!(r, h::ks_1samp_with(c.x, |x| z.cdf(x), c.alt, c.method, &mut ws).unwrap());
+        assert_eq!(
+            r,
+            h::ks_1samp_with(c.x, |x| z.cdf(x), c.alt, c.method, &mut ws).unwrap()
+        );
     }
     assert!(h::ks_1samp(&[0.5], |_| 2.0, Alternative::TwoSided, Method::Auto).is_err());
     assert!(h::ks_1samp(&[0.5], |_| f64::NAN, Alternative::TwoSided, Method::Auto).is_err());
@@ -239,26 +295,53 @@ fn ks_one_sample() {
 fn ks_two_sample() {
     let mut ws = Workspace::new();
     for (i, c) in KS_2SAMP_CASES.iter().enumerate() {
-        let w = format!("ks2 {i} ({:?} {:?}, n={} {})", c.alt, c.method, c.x.len(), c.y.len());
+        let w = format!(
+            "ks2 {i} ({:?} {:?}, n={} {})",
+            c.alt,
+            c.method,
+            c.x.len(),
+            c.y.len()
+        );
         let r = h::ks_2samp(c.x, c.y, c.alt, c.method).unwrap();
         close(&format!("{w} D"), r.statistic, c.statistic, 1e-12, 1e-16);
         close(&format!("{w} p"), r.p_value, c.p, 1e-10, 1e-14);
         assert_eq!(r.location, c.location, "{w} location");
         assert_eq!(r.sign, c.sign, "{w} sign");
-        assert_eq!(r, h::ks_2samp_with(c.x, c.y, c.alt, c.method, &mut ws).unwrap());
+        assert_eq!(
+            r,
+            h::ks_2samp_with(c.x, c.y, c.alt, c.method, &mut ws).unwrap()
+        );
     }
 }
 
 #[test]
 fn ks_null_distributions() {
     for &(n, d, want) in KSTWO_SF {
-        close(&format!("kstwo.sf({d}, {n})"), h::kolmogorov_smirnov_sf(n, d), want, 1e-10, 1e-15);
+        close(
+            &format!("kstwo.sf({d}, {n})"),
+            h::kolmogorov_smirnov_sf(n, d),
+            want,
+            1e-10,
+            1e-15,
+        );
     }
     for &(n, d, want) in SMIRNOV_SF {
-        close(&format!("smirnov({n}, {d})"), h::smirnov_sf(n, d), want, 1e-12, 1e-300);
+        close(
+            &format!("smirnov({n}, {d})"),
+            h::smirnov_sf(n, d),
+            want,
+            1e-12,
+            1e-300,
+        );
     }
     for &(z, want) in KOLMOGOROV_SF {
-        close(&format!("kolmogorov({z})"), h::kolmogorov_sf(z), want, 1e-13, 1e-300);
+        close(
+            &format!("kolmogorov({z})"),
+            h::kolmogorov_sf(z),
+            want,
+            1e-13,
+            1e-300,
+        );
     }
     assert!(h::smirnov_sf(0, 0.5).is_nan());
     assert!(h::kolmogorov_smirnov_sf(10, f64::NAN).is_nan());

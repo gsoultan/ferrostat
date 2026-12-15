@@ -213,7 +213,9 @@ fn hypothesis_tests_never_allocate() {
         h::ttest_ind(&a, &b, Variances::Equal, A::Less),
         h::ttest_ind(&a, &b, Variances::Unequal, A::Greater),
         h::ttest_rel(&a, &b, A::TwoSided),
-        h::ttest_1samp(&a, 0.0, A::TwoSided).unwrap().confidence_interval(0.95),
+        h::ttest_1samp(&a, 0.0, A::TwoSided)
+            .unwrap()
+            .confidence_interval(0.95),
         h::f_oneway(&groups),
         h::chisquare(&counts, None, 0),
     );

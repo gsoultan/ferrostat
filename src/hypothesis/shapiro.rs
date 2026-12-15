@@ -91,12 +91,21 @@ fn swilk(data: &[f64], scratch: &mut impl Scratch) -> Result<Shapiro> {
     let mnm1 = -m.get(1).copied().unwrap_or(0.0);
     let cn = mn / mtm.sqrt();
     let cnm1 = mnm1 / mtm.sqrt();
-    let w_an = cn + poly(&[0.0, 0.221157, -0.147981, -2.071190, 4.434685, -2.706056], u);
-    let w_anm1 = cnm1 + poly(&[0.0, 0.042981, -0.293762, -1.752461, 5.682633, -3.582633], u);
+    let w_an = cn
+        + poly(
+            &[0.0, 0.221157, -0.147981, -2.071190, 4.434685, -2.706056],
+            u,
+        );
+    let w_anm1 = cnm1
+        + poly(
+            &[0.0, 0.042981, -0.293762, -1.752461, 5.682633, -3.582633],
+            u,
+        );
     let phi = if n <= 5 {
         (mtm - 2.0 * mn * mn) / (1.0 - 2.0 * w_an * w_an)
     } else {
-        (mtm - 2.0 * mn * mn - 2.0 * mnm1 * mnm1) / (1.0 - 2.0 * w_an * w_an - 2.0 * w_anm1 * w_anm1)
+        (mtm - 2.0 * mn * mn - 2.0 * mnm1 * mnm1)
+            / (1.0 - 2.0 * w_an * w_an - 2.0 * w_anm1 * w_anm1)
     };
     let inv_sqrt_phi = 1.0 / phi.sqrt();
     let mut num = 0.0;

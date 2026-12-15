@@ -173,7 +173,11 @@ pub fn chi2_contingency_with(
     contingency(table, correction, ws)
 }
 
-fn contingency(table: &Matrix, correction: bool, scratch: &mut impl Scratch) -> Result<ChiSquareTest> {
+fn contingency(
+    table: &Matrix,
+    correction: bool,
+    scratch: &mut impl Scratch,
+) -> Result<ChiSquareTest> {
     let total = table_total(table)?;
     let (r, c) = table.shape();
     let col = scratch.slice(c);

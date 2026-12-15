@@ -708,7 +708,11 @@ fn hypothesis_tests_never_panic() {
     let mut rng = Rng::seed_from_u64(0x7E57_5EED);
     let mut ws = Workspace::new();
     let normal = dist::Normal::standard();
-    let alts = [Alternative::TwoSided, Alternative::Less, Alternative::Greater];
+    let alts = [
+        Alternative::TwoSided,
+        Alternative::Less,
+        Alternative::Greater,
+    ];
     let methods = [Method::Auto, Method::Exact, Method::Asymptotic];
     let mut case = 0usize;
     for _round in 0..6 {
@@ -780,14 +784,36 @@ fn hypothesis_tests_never_panic() {
     }
     // Null distributions over hostile arguments.
     for n in [0u64, 1, 2, 3, 140, 141, 100_000, 100_001, u64::MAX] {
-        for d in [f64::NAN, -1.0, 0.0, 1e-300, 0.5 / (n.max(1) as f64), 0.01, 0.3, 0.5, 1.0, 2.0, f64::INFINITY] {
+        for d in [
+            f64::NAN,
+            -1.0,
+            0.0,
+            1e-300,
+            0.5 / (n.max(1) as f64),
+            0.01,
+            0.3,
+            0.5,
+            1.0,
+            2.0,
+            f64::INFINITY,
+        ] {
             let p = h::kolmogorov_smirnov_sf(n, d);
             assert!(valid_p(p), "kstwo.sf({d}, {n}) = {p}");
             let p = h::smirnov_sf(n, d);
             assert!(valid_p(p), "smirnov({n}, {d}) = {p}");
         }
     }
-    for z in [f64::NAN, f64::NEG_INFINITY, -1.0, 0.0, 1e-300, 0.5, 1.0, 10.0, f64::INFINITY] {
+    for z in [
+        f64::NAN,
+        f64::NEG_INFINITY,
+        -1.0,
+        0.0,
+        1e-300,
+        0.5,
+        1.0,
+        10.0,
+        f64::INFINITY,
+    ] {
         assert!(valid_p(h::kolmogorov_sf(z)));
     }
 }

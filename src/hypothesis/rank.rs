@@ -1,6 +1,9 @@
 //! Rank tests: Mann–Whitney U and the Wilcoxon signed-rank test.
 
-use super::{clamp_p, EXACT_WORK_MAX, norm_sf, sort, symmetric_p, Alternative, Method, Scratch, StackScratch, Workspace};
+use super::{
+    clamp_p, norm_sf, sort, symmetric_p, Alternative, Method, Scratch, StackScratch, Workspace,
+    EXACT_WORK_MAX,
+};
 use crate::error::{check_same_len, Result, StatError};
 
 /// The result of a rank test.
@@ -93,8 +96,12 @@ fn rank_sum(xs: &[f64], ys: &[f64]) -> (f64, f64) {
             (None, Some(&b)) => b,
             (None, None) => break,
         };
-        let cx = xs.get(i..).map_or(0, |s| s.iter().take_while(|&&a| a == v).count());
-        let cy = ys.get(j..).map_or(0, |s| s.iter().take_while(|&&b| b == v).count());
+        let cx = xs
+            .get(i..)
+            .map_or(0, |s| s.iter().take_while(|&&a| a == v).count());
+        let cy = ys
+            .get(j..)
+            .map_or(0, |s| s.iter().take_while(|&&b| b == v).count());
         i += cx;
         j += cy;
         let t = (cx + cy) as f64;
@@ -139,11 +146,12 @@ fn mwu(
     };
     // SciPy truncates a tied (half-integer) U to an integer.
     let k = u.max(0.0).floor() as u64;
-    let method = if method == Method::Exact && mwu_exact_work(k, n1 as u64, n2 as u64) > EXACT_WORK_MAX {
-        Method::Asymptotic
-    } else {
-        method
-    };
+    let method =
+        if method == Method::Exact && mwu_exact_work(k, n1 as u64, n2 as u64) > EXACT_WORK_MAX {
+            Method::Asymptotic
+        } else {
+            method
+        };
     if method == Method::Exact {
         let p = mwu_sf(k, n1 as u64, n2 as u64, scratch) * factor;
         return Ok(RankTest {
@@ -224,26 +232,38 @@ fn mwu_cdf_small(kmax: u64, m: u64, n: u64, scratch: &mut impl Scratch) -> f64 {
     if let Some(c0) = c.first_mut() {
         *c0 = 1.0;
     }
+    let len = c.len();
     for i in 1..=m {
         let up = usize::try_from(n + i).unwrap_or(usize::MAX);
         let down = usize::try_from(i).unwrap_or(usize::MAX);
-        // × (1 − q^{n+i}): descending so each read is of the old value.
-        if up <= kmax {
-            for d in (up..=kmax).rev() {
-                let lower = c.get(d - up).copied().unwrap_or(0.0);
-                if let Some(v) = c.get_mut(d) {
-                    *v -= lower;
+        // × (1 − q^{n+i}): descending blocks [lo, top) read old values
+        // from [lo − up, top − up), entirely below the block.
+        let mut top = len;
+        while top > up {
+            let lo = top.saturating_sub(up).max(up);
+            let (left, right) = c.split_at_mut(lo);
+            if let (Some(dst), Some(src)) = (right.get_mut(..top - lo), left.get(lo - up..top - up))
+            {
+                for (d, &v) in dst.iter_mut().zip(src) {
+                    *d -= v;
                 }
             }
+            top = lo;
         }
-        // ÷ (1 − q^i): ascending prefix sums with stride i.
-        if down <= kmax {
-            for d in down..=kmax {
-                let lower = c.get(d - down).copied().unwrap_or(0.0);
-                if let Some(v) = c.get_mut(d) {
-                    *v += lower;
+        // ÷ (1 − q^i): prefix sums with stride i, in ascending blocks
+        // [lo, lo + i) that read the already-updated block below.
+        let mut lo = down;
+        while lo < len {
+            let hi = (lo + down).min(len);
+            let (left, right) = c.split_at_mut(lo);
+            if let (Some(dst), Some(src)) =
+                (right.get_mut(..hi - lo), left.get(lo - down..hi - down))
+            {
+                for (d, &v) in dst.iter_mut().zip(src) {
+                    *d += v;
                 }
             }
+            lo = hi;
         }
         let scale = i as f64 / (n + i) as f64;
         for v in c.iter_mut() {
@@ -310,7 +330,12 @@ pub fn wilcoxon_paired(
     alternative: Alternative,
     method: Method,
 ) -> Result<RankTest> {
-    signed_rank(Diffs::Two(x, y), alternative, method, &mut StackScratch::new())
+    signed_rank(
+        Diffs::Two(x, y),
+        alternative,
+        method,
+        &mut StackScratch::new(),
+    )
 }
 
 /// [`wilcoxon_paired`] using `ws` for scratch.
@@ -416,7 +441,9 @@ fn signed_rank(
     }
     let how = match method {
         Method::Asymptotic => How::Normal,
-        Method::Exact if (n as u64).saturating_mul((n as u64 * (n as u64 + 1)) / 4 + 1) > EXACT_WORK_MAX => {
+        Method::Exact
+            if (n as u64).saturating_mul((n as u64 * (n as u64 + 1)) / 4 + 1) > EXACT_WORK_MAX =>
+        {
             How::Normal
         }
         Method::Exact => How::Exact,
@@ -429,9 +456,13 @@ fn signed_rank(
         How::Exact => {
             let n = n as u64;
             let tot = (n * (n + 1) / 2) as i64;
-            let lower = signed_rank_cdf(n, r_plus.ceil() as i64, scratch);
-            // P(T >= k) = P(T <= total − k)
-            let upper = signed_rank_cdf(n, tot - r_plus.floor() as i64, scratch);
+            // P(T <= ⌈T⁺⌉) and P(T >= ⌊T⁺⌋) = P(T <= total − ⌊T⁺⌋)
+            let (lower, upper) = signed_rank_cdf2(
+                n,
+                r_plus.ceil() as i64,
+                tot - r_plus.floor() as i64,
+                scratch,
+            );
             let p = match alt {
                 Alternative::Less => lower,
                 Alternative::Greater => upper,
@@ -457,7 +488,11 @@ fn signed_rank(
                 statistic,
                 p_value: symmetric_p(z, alt, norm_sf),
                 method: Method::Asymptotic,
-                z: if alt == Alternative::TwoSided { -z.abs() } else { z },
+                z: if alt == Alternative::TwoSided {
+                    -z.abs()
+                } else {
+                    z
+                },
             });
         }
     };
@@ -472,23 +507,58 @@ fn signed_rank(
 /// Tail coefficients kept on the stack: `n(n+1)/4 + 1` for `n = 50`.
 const SIGNED_RANK_STACK: usize = 640;
 
-/// `P(T⁺ <= k)` for the signed-rank statistic of `n` untied values, exact.
-/// Builds the subset-sum distribution of `{1, …, n}` up to the smaller
-/// tail, as probabilities (each step halves), so it is exact in binary
-/// floating point for any `n`.
-fn signed_rank_cdf(n: u64, k: i64, scratch: &mut impl Scratch) -> f64 {
+/// How a CDF query is answered from the small tail of the distribution.
+#[derive(Clone, Copy)]
+enum Tail {
+    /// The probability is this constant.
+    Const(f64),
+    /// `P(T <= j)` with `j` on the small side.
+    Lower(usize),
+    /// `1 − P(T <= j)` with `j` on the small side.
+    Complement(usize),
+}
+
+impl Tail {
+    /// Maps `P(T <= k)` to a query on the smaller tail, using the symmetry
+    /// `P(T <= k) = 1 − P(T <= total − k − 1)`.
+    fn of(k: i64, total: i64) -> Self {
+        if k < 0 {
+            Tail::Const(0.0)
+        } else if k >= total {
+            Tail::Const(1.0)
+        } else if 2 * k <= total {
+            Tail::Lower(k as usize)
+        } else {
+            Tail::Complement((total - k - 1) as usize)
+        }
+    }
+
+    fn index(self) -> Option<usize> {
+        match self {
+            Tail::Const(_) => None,
+            Tail::Lower(j) | Tail::Complement(j) => Some(j),
+        }
+    }
+
+    fn eval(self, pmf: &[f64]) -> f64 {
+        let head = |j: usize| pmf.iter().take(j + 1).sum::<f64>();
+        match self {
+            Tail::Const(c) => c,
+            Tail::Lower(j) => head(j).clamp(0.0, 1.0),
+            Tail::Complement(j) => (1.0 - head(j)).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// `(P(T⁺ <= a), P(T⁺ <= b))` for the signed-rank statistic of `n` untied
+/// values, exact. Builds the subset-sum distribution of `{1, …, n}` once,
+/// only up to the larger small-tail index the two queries need.
+fn signed_rank_cdf2(n: u64, a: i64, b: i64, scratch: &mut impl Scratch) -> (f64, f64) {
     let total = (n * (n + 1) / 2) as i64;
-    if k < 0 {
-        return 0.0;
-    }
-    if k >= total {
-        return 1.0;
-    }
-    if 2 * k > total {
-        // P(T <= k) = 1 − P(T >= k + 1) = 1 − P(T <= total − k − 1)
-        return 1.0 - signed_rank_cdf(n, total - k - 1, scratch);
-    }
-    let kmax = k as usize;
+    let (ta, tb) = (Tail::of(a, total), Tail::of(b, total));
+    let Some(kmax) = ta.index().max(tb.index()) else {
+        return (ta.eval(&[]), tb.eval(&[]));
+    };
     // Up to n = 50 (the automatic exact limit) the tail fits on the stack.
     let mut local = [0.0f64; SIGNED_RANK_STACK];
     let c = if kmax < SIGNED_RANK_STACK {
@@ -496,25 +566,50 @@ fn signed_rank_cdf(n: u64, k: i64, scratch: &mut impl Scratch) -> f64 {
     } else {
         scratch.slice(kmax + 1)
     };
+    signed_rank_pmf(n, c);
+    (ta.eval(c), tb.eval(c))
+}
+
+/// Fills `c` with `P(T⁺ = d)` for `d < c.len()`.
+///
+/// Counts subsets of `{1, …, i}` by sum, adding one value at a time:
+/// `c ← c + q^i·c`. The counts are integers (exact in `f64` up to 2⁵³ and
+/// correctly rounded beyond), scaled by `2⁻ⁿ` at the end; past `n = 1000`
+/// each step halves instead, so nothing overflows.
+fn signed_rank_pmf(n: u64, c: &mut [f64]) {
     c.fill(0.0);
     if let Some(c0) = c.first_mut() {
         *c0 = 1.0;
     }
+    let len = c.len();
+    let halve = n > 1000;
     for i in 1..=n as usize {
-        // c ← (c + q^i c) / 2, descending so reads see old values.
-        if i <= kmax {
-            for d in (i..=kmax).rev() {
-                let lower = c.get(d - i).copied().unwrap_or(0.0);
-                if let Some(v) = c.get_mut(d) {
-                    *v = 0.5 * (*v + lower);
+        // Descending blocks [lo, top) read from [lo − i, top − i), which
+        // lies entirely below the block and is not yet updated: each block
+        // is a straight vectorizable add.
+        let mut top = len;
+        while top > i {
+            let lo = top.saturating_sub(i).max(i);
+            let (left, right) = c.split_at_mut(lo);
+            if let (Some(dst), Some(src)) = (right.get_mut(..top - lo), left.get(lo - i..top - i)) {
+                for (d, &v) in dst.iter_mut().zip(src) {
+                    *d += v;
                 }
             }
+            top = lo;
         }
-        for v in c.iter_mut().take(i.min(kmax + 1)) {
-            *v *= 0.5;
+        if halve {
+            for v in c.iter_mut() {
+                *v *= 0.5;
+            }
         }
     }
-    c.iter().sum::<f64>().clamp(0.0, 1.0)
+    if !halve {
+        let scale = 0.5f64.powi(n as i32);
+        for v in c.iter_mut() {
+            *v *= scale;
+        }
+    }
 }
 
 /// Enumerates all `2ⁿ` sign assignments of the (doubled) ranks and returns

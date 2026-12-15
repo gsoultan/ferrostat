@@ -63,9 +63,7 @@ mod ttest;
 
 pub use crate::alternative::Alternative;
 pub use anova::{f_oneway, Anova};
-pub use chi2::{
-    chi2_contingency, chi2_contingency_with, chisquare, expected_freq, ChiSquareTest,
-};
+pub use chi2::{chi2_contingency, chi2_contingency_with, chisquare, expected_freq, ChiSquareTest};
 pub use kolmogorov::{kolmogorov_sf, kolmogorov_smirnov_sf, smirnov_sf};
 pub use ks::{ks_1samp, ks_1samp_with, ks_2samp, ks_2samp_with, KsTest};
 pub use rank::{
