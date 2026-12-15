@@ -258,3 +258,70 @@ fn hypothesis_tests_never_allocate() {
     let _ = run(&mut ws);
     assert_eq!(allocations(|| run(&mut ws)), 0);
 }
+
+#[test]
+fn more_hypothesis_tests_never_allocate() {
+    use ferrostat::hypothesis::{self as h, Alternative as A, Workspace};
+
+    // Moment tests, Bartlett, Fisher and the binomial test: no scratch.
+    let a = data(50_000);
+    let g3 = [&a[..20_000], &a[20_000..35_000], &a[35_000..]];
+    assert_no_alloc!(
+        h::skewtest(&a, A::TwoSided),
+        h::kurtosistest(&a, A::Less),
+        h::normaltest(&a),
+        h::jarque_bera(&a),
+        h::bartlett(&g3),
+        h::fisher_exact([[8, 2], [1, 5]], A::TwoSided),
+        h::fisher_exact([[5230, 1100], [2100, 6110]], A::Less),
+        h::odds_ratio([[8, 2], [1, 5]], h::OddsRatioKind::Conditional)
+            .unwrap()
+            .confidence_interval(0.95, A::TwoSided),
+        h::binomtest(682, 925, 0.75, A::TwoSided)
+            .unwrap()
+            .proportion_ci(0.95, h::ProportionCi::Exact),
+    );
+
+    // Small inputs: scratch on the stack.
+    let x = data(120);
+    let y: Vec<f64> = data(90).iter().map(|v| v * 1.3).collect();
+    let fa: Vec<usize> = (0..120).map(|i| i % 3).collect();
+    let fb: Vec<usize> = (0..120).map(|i| (i / 3) % 4).collect();
+    let mut out = [0.0; 120];
+    let ps: Vec<f64> = x.iter().map(|v| v.abs().min(1.0)).collect();
+    assert_no_alloc!(
+        h::kruskal(&[&x[..], &y[..]]),
+        h::friedmanchisquare(&[&x[..30], &y[..30], &x[60..90]]),
+        h::levene(&[&x[..], &y[..]], h::Center::Median),
+        h::fligner(&[&x[..100], &y[..]], h::Center::Trimmed(0.1)),
+        h::anderson(&x, h::AndersonDist::Logistic),
+        h::anderson(&y, h::AndersonDist::GumbelL),
+        h::anova_twoway(&x, &fa, &fb, true, h::SumSquares::TypeII),
+        h::adjust_pvalues(&ps, h::PAdjust::BenjaminiYekutieli, &mut out),
+    );
+
+    // Large inputs through a warmed-up workspace.
+    let big = data(30_000);
+    let bfa: Vec<usize> = (0..30_000).map(|i| i % 7).collect();
+    let bfb: Vec<usize> = (0..30_000).map(|i| (i / 7) % 40).collect();
+    let bps: Vec<f64> = big.iter().map(|v| v.abs().min(1.0)).collect();
+    let mut bout = vec![0.0; 30_000];
+    let mut ws = Workspace::new();
+    let mut run = |ws: &mut Workspace| {
+        let groups = [&big[..10_000], &big[10_000..25_000], &big[25_000..]];
+        (
+            h::kruskal_with(&groups, ws),
+            h::friedmanchisquare_with(
+                &[&big[..9000], &big[9000..18_000], &big[18_000..27_000]],
+                ws,
+            ),
+            h::levene_with(&groups, h::Center::Median, ws),
+            h::fligner_with(&groups, h::Center::Median, ws),
+            h::anderson_with(&big, h::AndersonDist::GumbelR, ws),
+            h::anova_twoway_with(&big, &bfa, &bfb, true, h::SumSquares::TypeI, ws),
+            h::adjust_pvalues_with(&bps, h::PAdjust::Holm, &mut bout, ws),
+        )
+    };
+    let _ = run(&mut ws);
+    assert_eq!(allocations(|| run(&mut ws)), 0);
+}

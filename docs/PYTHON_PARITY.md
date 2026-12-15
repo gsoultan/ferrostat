@@ -55,18 +55,19 @@ where a closed form or a short Newton solve exists.
 |---|---|
 | `ttest_1samp`, `ttest_ind` (Student, Welch), `ttest_rel`, with `confidence_interval()` | ✅ `hypothesis::ttest_*` (this PR) |
 | `f_oneway` | ✅ `hypothesis::f_oneway` (this PR) |
-| Two-way ANOVA (statsmodels `anova_lm`) | ⬜ |
+| Two-way ANOVA (statsmodels `anova_lm`, Type I and II, with or without interaction, unbalanced) | ✅ `hypothesis::anova_twoway`; Type III ⬜ |
 | `mannwhitneyu` (exact / asymptotic, tie and continuity corrections) | ✅ `hypothesis::mannwhitneyu` (this PR) |
 | `wilcoxon` (one-sample and paired, exact / enumerated / asymptotic, `zero_method="wilcox"`) | ✅ `hypothesis::wilcoxon`, `wilcoxon_paired` (this PR); `pratt`/`zsplit` ⬜ |
-| `kruskal`, `friedmanchisquare`, sign test | ⬜ |
+| `kruskal`, `friedmanchisquare`, sign test | ✅ `hypothesis::kruskal`, `friedmanchisquare`; the sign test is `binomtest(k, n, 0.5)` |
 | `chisquare` (with `f_exp`, `ddof`), `chi2_contingency` (Pearson, Yates), `contingency.expected_freq` | ✅ `hypothesis::chisquare`, `chi2_contingency`, `expected_freq` (this PR); `lambda_` ⬜ |
-| `fisher_exact`, `binomtest`, McNemar | ⬜ |
+| `fisher_exact` (2×2), `contingency.odds_ratio` (conditional and sample, with intervals), `binomtest` with `proportion_ci` (exact, Wilson, Wilson-cc) | ✅ `hypothesis::fisher_exact`, `odds_ratio`, `binomtest`; r×c Fisher and McNemar ⬜ |
 | `shapiro` | ✅ `hypothesis::shapiro` (this PR) |
 | `ks_1samp` / `kstest`, `ks_2samp` (exact and asymptotic, location and sign) | ✅ `hypothesis::ks_1samp`, `ks_2samp` (this PR) |
 | `kstwo`, `ksone`, `kstwobign` survival functions | ✅ `kolmogorov_smirnov_sf`, `smirnov_sf`, `kolmogorov_sf` (this PR) |
-| `anderson`, `jarque_bera`, `normaltest` | ⬜ |
-| `levene`, `bartlett`, `fligner` | ⬜ |
-| `false_discovery_control`, Bonferroni/Holm (statsmodels `multipletests`), `tukey_hsd` | ⬜ |
+| `anderson` (`norm`, `expon`, `logistic`, `gumbel_r`, `gumbel_l`; `method="interpolate"`), `jarque_bera`, `normaltest`, `skewtest`, `kurtosistest` | ✅ `hypothesis::anderson`, `jarque_bera`, `normaltest`, `skewtest`, `kurtosistest`; `weibull_min` and Monte Carlo p-values ⬜ |
+| `levene`, `bartlett`, `fligner` (median, mean and trimmed centers) | ✅ `hypothesis::levene`, `bartlett`, `fligner` |
+| `false_discovery_control` (BH, BY), Bonferroni/Holm (statsmodels `multipletests`) | ✅ `hypothesis::adjust_pvalues` |
+| `tukey_hsd` | ⬜ needs the studentized range distribution |
 | `pearsonr`/`spearmanr`/`kendalltau` with p-values | 🟡 coefficients done, p-values need t / normal (now available) |
 | Effect sizes and power (statsmodels `stats.power`) | ⬜ |
 

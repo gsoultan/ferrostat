@@ -113,7 +113,9 @@ pub fn anova_twoway_with(
 fn levels(f: &[usize], n: usize) -> Result<usize> {
     let max = f.iter().copied().max().unwrap_or(0);
     if max >= n {
-        return Err(invalid("factor levels must be 0, 1, ..., with each level used"));
+        return Err(invalid(
+            "factor levels must be 0, 1, ..., with each level used",
+        ));
     }
     Ok(max + 1)
 }
@@ -165,12 +167,17 @@ fn twoway(
     mean.fill(0.0);
     corr.fill(0.0);
     let cell = |i: usize, j: usize| i * lb + j;
+    // Work with `y − y₀`: sums of squares are shift-invariant, and data with
+    // a large common offset (say 10⁶ ± 0.01) then lose no digits to the
+    // rounding of cell means; the subtraction is exact for values within a
+    // factor 2 of `y₀`.
+    let pivot = y.first().copied().unwrap_or(0.0);
     // Pass 1: cell sums.
     for ((&v, &i), &j) in y.iter().zip(a).zip(b) {
         let c = cell(i, j);
         if let (Some(k), Some(s)) = (count.get_mut(c), mean.get_mut(c)) {
             *k += 1.0;
-            *s += v;
+            *s += v - pivot;
         }
     }
     for (s, &k) in mean.iter_mut().zip(count.iter()) {
@@ -182,7 +189,7 @@ fn twoway(
     for ((&v, &i), &j) in y.iter().zip(a).zip(b) {
         let c = cell(i, j);
         if let (Some(m), Some(d)) = (mean.get(c), corr.get_mut(c)) {
-            *d += v - m;
+            *d += (v - pivot) - m;
         }
     }
     for ((m, d), &k) in mean.iter_mut().zip(corr.iter_mut()).zip(count.iter()) {
@@ -193,7 +200,7 @@ fn twoway(
     }
     let mut ss_within = 0.0;
     for ((&v, &i), &j) in y.iter().zip(a).zip(b) {
-        let d = v - mean.get(cell(i, j)).copied().unwrap_or(0.0);
+        let d = (v - pivot) - mean.get(cell(i, j)).copied().unwrap_or(0.0);
         ss_within += d * d;
     }
     // Marginal counts and (weighted) marginal means.
@@ -219,12 +226,12 @@ fn twoway(
         }
     }
     if na.iter().chain(nb.iter()).any(|&k| k == 0.0) {
-        return Err(invalid("factor levels must be 0, 1, ..., with each level used"));
+        return Err(invalid(
+            "factor levels must be 0, 1, ..., with each level used",
+        ));
     }
     if interaction && empty_cells {
-        return Err(invalid(
-            "a model with interaction needs data in every cell",
-        ));
+        return Err(invalid("a model with interaction needs data in every cell"));
     }
     for (s, &k) in ma.iter_mut().zip(na.iter()) {
         *s /= k;
@@ -249,11 +256,7 @@ fn twoway(
         let idx = if swap { cell(c, r) } else { cell(r, c) };
         mean.get(idx).copied().unwrap_or(0.0)
     };
-    let (n_r, m_r, n_c): (&[f64], &[f64], &[f64]) = if swap {
-        (nb, mb, na)
-    } else {
-        (na, ma, nb)
-    };
+    let (n_r, m_r, n_c): (&[f64], &[f64], &[f64]) = if swap { (nb, mb, na) } else { (na, ma, nb) };
     for j in 1..lc {
         for k in 1..=j {
             let mut v = if j == k {
@@ -383,7 +386,8 @@ fn cholesky_solve(c: &mut [f64], q: usize, rhs: &mut [f64]) -> Result<()> {
         for i in j + 1..q {
             let mut v = c.get(at(i, j)).copied().unwrap_or(0.0);
             for k in 0..j {
-                v -= c.get(at(i, k)).copied().unwrap_or(0.0) * c.get(at(j, k)).copied().unwrap_or(0.0);
+                v -= c.get(at(i, k)).copied().unwrap_or(0.0)
+                    * c.get(at(j, k)).copied().unwrap_or(0.0);
             }
             if let Some(e) = c.get_mut(at(i, j)) {
                 *e = v / d;

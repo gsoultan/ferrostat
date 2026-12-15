@@ -243,7 +243,7 @@ fn levene_impl<G: AsRef<[f64]>>(
 /// `Σ nⱼ (āⱼ − ā)² / s²ₐ`, referred to χ² with `k − 1` degrees of
 /// freedom. `NaN` if every deviation is the same.
 ///
-/// Scratch: `N + k + max nⱼ` values; up to 512 live on the stack, see
+/// Scratch: `2N + k + max nⱼ` values; up to 512 live on the stack, see
 /// [`fligner_with`]. `O(N log N)`.
 ///
 /// ```
@@ -276,15 +276,21 @@ fn fligner_impl<G: AsRef<[f64]>>(
 ) -> Result<ChiSquareTest> {
     let (total, max) = check_groups(groups, 1)?;
     let k = groups.len();
-    let buf = scratch.slice(total + k + max);
+    let buf = scratch.slice(2 * total + k + max);
     let (pooled, rest) = buf.split_at_mut(total);
+    let (scores, rest) = rest.split_at_mut(total);
     let (centers, tmp) = rest.split_at_mut(k);
     let mut at = 0;
     for (c, g) in centers.iter_mut().zip(groups) {
         let g = g.as_ref();
         *c = center_of(g, center, tmp)?;
         let cc = *c;
-        for (dst, &v) in pooled.get_mut(at..at + g.len()).unwrap_or_default().iter_mut().zip(g) {
+        for (dst, &v) in pooled
+            .get_mut(at..at + g.len())
+            .unwrap_or_default()
+            .iter_mut()
+            .zip(g)
+        {
             *dst = (v - cc).abs();
         }
         at += g.len();
@@ -292,23 +298,24 @@ fn fligner_impl<G: AsRef<[f64]>>(
     sort(pooled);
     let pooled = &*pooled;
     let nf = total as f64;
-    let score = |rank: f64| std_normal_ppf(rank / (2.0 * (nf + 1.0)) + 0.5);
-    // Mean and variance of the scores, by tie group of the sorted pool.
-    let (mut sum, mut i) = (0.0, 0usize);
+    // One normal quantile per tie group: scores[i] is the score of the
+    // value at sorted position i.
+    let mut i = 0usize;
     while let Some(&v) = pooled.get(i) {
-        let t = pooled.get(i..).unwrap_or_default().iter().take_while(|&&s| s == v).count();
-        sum += t as f64 * score((2 * i + t + 1) as f64 / 2.0);
+        let t = pooled
+            .get(i..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|&&s| s == v)
+            .count();
+        let rank = (2 * i + t + 1) as f64 / 2.0;
+        let a = std_normal_ppf(rank / (2.0 * (nf + 1.0)) + 0.5);
+        scores.get_mut(i..i + t).unwrap_or_default().fill(a);
         i += t;
     }
-    let abar = sum / nf;
-    let (mut ss, mut i) = (0.0, 0usize);
-    while let Some(&v) = pooled.get(i) {
-        let t = pooled.get(i..).unwrap_or_default().iter().take_while(|&&s| s == v).count();
-        let d = score((2 * i + t + 1) as f64 / 2.0) - abar;
-        ss += t as f64 * d * d;
-        i += t;
-    }
-    let var = ss / (nf - 1.0);
+    let scores = &*scores;
+    let abar = scores.iter().sum::<f64>() / nf;
+    let var = scores.iter().map(|&a| (a - abar) * (a - abar)).sum::<f64>() / (nf - 1.0);
     let mut between = 0.0;
     for (&c, g) in centers.iter().zip(groups) {
         let g = g.as_ref();
@@ -316,9 +323,8 @@ fn fligner_impl<G: AsRef<[f64]>>(
             .iter()
             .map(|&v| {
                 let d = (v - c).abs();
-                let below = pooled.partition_point(|&s| s < d);
-                let through = pooled.partition_point(|&s| s <= d);
-                score((below + through + 1) as f64 / 2.0)
+                let first = pooled.partition_point(|&s| s < d);
+                scores.get(first).copied().unwrap_or(0.0)
             })
             .sum();
         let m = s / g.len() as f64 - abar;

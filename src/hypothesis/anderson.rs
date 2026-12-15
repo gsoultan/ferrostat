@@ -220,8 +220,14 @@ fn interp(x: f64, xs: &[f64], ys: &[f64]) -> f64 {
     }
     for ((w0, w1), (v0, v1)) in xs.windows(2).zip(ys.windows(2)).map(|(a, b)| {
         (
-            (a.first().copied().unwrap_or(0.0), a.get(1).copied().unwrap_or(0.0)),
-            (b.first().copied().unwrap_or(0.0), b.get(1).copied().unwrap_or(0.0)),
+            (
+                a.first().copied().unwrap_or(0.0),
+                a.get(1).copied().unwrap_or(0.0),
+            ),
+            (
+                b.first().copied().unwrap_or(0.0),
+                b.get(1).copied().unwrap_or(0.0),
+            ),
         )
     }) {
         if x <= w1 {

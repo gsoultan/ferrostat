@@ -104,8 +104,89 @@ fn nonparametric(b: &mut Bencher) {
     });
 }
 
+fn more_tests(b: &mut Bencher) {
+    b.group("hypothesis");
+    let mut ws = Workspace::new();
+    for n in [100usize, 10_000] {
+        let x = normal(n, 8, 0.0);
+        let el = n as u64;
+        let groups: Vec<&[f64]> = x.chunks(n / 4).collect();
+        b.run(&format!("kruskal_4groups/{n}"), el, || {
+            h::kruskal_with(black_box(&groups), &mut ws)
+        });
+        let blocks: Vec<&[f64]> = x.chunks(n / 5).collect();
+        b.run(&format!("friedman_5x{}", n / 5), el, || {
+            h::friedmanchisquare_with(black_box(&blocks), &mut ws)
+        });
+        b.run(&format!("bartlett_4groups/{n}"), el, || {
+            h::bartlett(black_box(&groups))
+        });
+        b.run(&format!("levene_median_4groups/{n}"), el, || {
+            h::levene_with(black_box(&groups), h::Center::Median, &mut ws)
+        });
+        b.run(&format!("fligner_4groups/{n}"), el, || {
+            h::fligner_with(black_box(&groups), h::Center::Median, &mut ws)
+        });
+        for (name, d) in [
+            ("normal", h::AndersonDist::Normal),
+            ("logistic", h::AndersonDist::Logistic),
+            ("gumbel_r", h::AndersonDist::GumbelR),
+        ] {
+            b.run(&format!("anderson_{name}/{n}"), el, || {
+                h::anderson_with(black_box(&x), d, &mut ws)
+            });
+        }
+        b.run(&format!("normaltest/{n}"), el, || {
+            h::normaltest(black_box(&x))
+        });
+        b.run(&format!("jarque_bera/{n}"), el, || {
+            h::jarque_bera(black_box(&x))
+        });
+        let fa: Vec<usize> = (0..n).map(|i| i % 3).collect();
+        let fb: Vec<usize> = (0..n).map(|i| (i * 7 / 3) % 4).collect();
+        b.run(&format!("anova_twoway_3x4/{n}"), el, || {
+            h::anova_twoway_with(
+                black_box(&x),
+                &fa,
+                &fb,
+                true,
+                h::SumSquares::TypeII,
+                &mut ws,
+            )
+        });
+        let ps: Vec<f64> = x.iter().map(|v| v.abs().min(1.0)).collect();
+        let mut out = vec![0.0; n];
+        b.run(&format!("adjust_bh/{n}"), el, || {
+            h::adjust_pvalues_with(
+                black_box(&ps),
+                h::PAdjust::BenjaminiHochberg,
+                &mut out,
+                &mut ws,
+            )
+        });
+    }
+    for t in [
+        [[8u64, 2], [1, 5]],
+        [[523, 1], [2, 611]],
+        [[5230, 1100], [2100, 6110]],
+    ] {
+        let total: u64 = t.iter().flatten().sum();
+        b.run(&format!("fisher_exact/N={total}"), 0, || {
+            h::fisher_exact(black_box(t), A::TwoSided)
+        });
+        b.run(&format!("odds_ratio_ci/N={total}"), 0, || {
+            h::odds_ratio(black_box(t), h::OddsRatioKind::Conditional)
+                .and_then(|o| o.confidence_interval(0.95, A::TwoSided))
+        });
+    }
+    b.run("binomtest/n=925", 0, || {
+        h::binomtest(black_box(682), 925, 0.75, A::TwoSided)
+    });
+}
+
 fn main() {
     let mut b = Bencher::from_args();
     parametric(&mut b);
     nonparametric(&mut b);
+    more_tests(&mut b);
 }

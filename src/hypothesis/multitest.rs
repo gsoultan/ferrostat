@@ -89,7 +89,7 @@ fn adjust(ps: &[f64], method: PAdjust, out: &mut [f64], scratch: &mut impl Scrat
         *o = i as f64;
     }
     let p_at = |i: f64| ps.get(i as usize).copied().unwrap_or(0.0);
-    order.sort_by(|&a, &b| p_at(a).total_cmp(&p_at(b)).then(a.total_cmp(&b)));
+    order.sort_unstable_by(|&a, &b| p_at(a).total_cmp(&p_at(b)).then(a.total_cmp(&b)));
     match method {
         PAdjust::Holm => {
             // Step down: max over j <= i of (m − j) p₍ⱼ₎ (0-based).

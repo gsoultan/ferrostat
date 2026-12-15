@@ -817,3 +817,134 @@ fn hypothesis_tests_never_panic() {
         assert!(valid_p(h::kolmogorov_sf(z)));
     }
 }
+
+#[test]
+fn more_hypothesis_tests_never_panic() {
+    use ferrostat::hypothesis::{self as h, Alternative, Workspace};
+    let mut rng = Rng::seed_from_u64(0xF15E_4E8A);
+    let mut ws = Workspace::new();
+    let alts = [
+        Alternative::TwoSided,
+        Alternative::Less,
+        Alternative::Greater,
+    ];
+    let centers = [
+        h::Center::Median,
+        h::Center::Mean,
+        h::Center::Trimmed(0.1),
+        h::Center::Trimmed(f64::NAN),
+        h::Center::Trimmed(0.7),
+    ];
+    let dists = [
+        h::AndersonDist::Normal,
+        h::AndersonDist::Exponential,
+        h::AndersonDist::Logistic,
+        h::AndersonDist::GumbelR,
+        h::AndersonDist::GumbelL,
+    ];
+    let mut case = 0usize;
+    for _round in 0..4 {
+        for &n in &LENGTHS {
+            case += 1;
+            let x = sample(&mut rng, n);
+            let y = sample(&mut rng, n / 2 + 1);
+            let z = sample(&mut rng, n);
+            let groups = [&x[..], &y[..], &z[..]];
+            let check = |what: &str, r: ferrostat::Result<h::ChiSquareTest>| {
+                if let Ok(r) = r {
+                    assert!(valid_p(r.p_value), "case {case} {what}: {r:?}");
+                }
+            };
+            check("kruskal", h::kruskal(&groups));
+            assert_eq!(
+                format!("{:?}", h::kruskal(&groups)),
+                format!("{:?}", h::kruskal_with(&groups, &mut ws)),
+                "case {case}"
+            );
+            check("friedman", h::friedmanchisquare(&[&x[..], &z[..], &x[..]]));
+            check("bartlett", h::bartlett(&groups));
+            for c in centers {
+                if let Ok(r) = h::levene_with(&groups, c, &mut ws) {
+                    assert!(valid_p(r.p_value), "case {case}: {r:?}");
+                }
+                check("fligner", h::fligner_with(&groups, c, &mut ws));
+            }
+            for d in dists {
+                if let Ok(r) = h::anderson_with(&x, d, &mut ws) {
+                    assert!(valid_p(r.p_value), "case {case} {d:?}: {r:?}");
+                }
+            }
+            check("normaltest", h::normaltest(&x));
+            check("jarque_bera", h::jarque_bera(&x));
+            for alt in alts {
+                for r in [h::skewtest(&x, alt), h::kurtosistest(&x, alt)]
+                    .into_iter()
+                    .flatten()
+                {
+                    assert!(valid_p(r.p_value), "case {case}: {r:?}");
+                }
+            }
+            // Factors from the data's bit patterns: arbitrary, often hostile.
+            let fa: Vec<usize> = x.iter().map(|v| (v.to_bits() % 3) as usize).collect();
+            let fb: Vec<usize> = x.iter().map(|v| (v.to_bits() >> 7) as usize % 4).collect();
+            for inter in [true, false] {
+                for ss in [h::SumSquares::TypeI, h::SumSquares::TypeII] {
+                    if let Ok(r) = h::anova_twoway_with(&x, &fa, &fb, inter, ss, &mut ws) {
+                        assert!(valid_p(r.factor_a.p_value), "case {case}: {r:?}");
+                    }
+                }
+            }
+            let ps: Vec<f64> = x.iter().map(|v| v.abs().min(1.0)).collect();
+            let mut out = vec![0.0; ps.len()];
+            for m in [
+                h::PAdjust::Bonferroni,
+                h::PAdjust::Holm,
+                h::PAdjust::BenjaminiHochberg,
+                h::PAdjust::BenjaminiYekutieli,
+            ] {
+                if h::adjust_pvalues_with(&ps, m, &mut out, &mut ws).is_ok() {
+                    assert!(out.iter().all(|&p| valid_p(p)), "case {case}");
+                }
+            }
+        }
+    }
+    // Counts and probabilities at the edges.
+    let counts = [0u64, 1, 2, 7, 1000, 1 << 40, u64::MAX / 4, u64::MAX];
+    for &a in &counts {
+        for &b in &counts[..5] {
+            for &c in &counts[..4] {
+                for alt in alts {
+                    let t = [[a, b], [c, a % 5]];
+                    if let Ok(r) = h::fisher_exact(t, alt) {
+                        assert!(valid_p(r.p_value), "{t:?}: {r:?}");
+                    }
+                    if a < 1 << 20 {
+                        if let Ok(o) = h::odds_ratio(t, h::OddsRatioKind::Conditional) {
+                            if let Ok((lo, hi)) = o.confidence_interval(0.95, alt) {
+                                assert!(lo <= hi || lo.is_nan() || hi.is_nan(), "{t:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for n in [1u64, 2, 10, 1000, 1 << 30] {
+        for k in [0u64, 1, n / 2, n - 1, n] {
+            for p in [0.0, 1e-300, 0.3, 0.5, 1.0 - 1e-16, 1.0] {
+                for alt in alts {
+                    if let Ok(r) = h::binomtest(k, n, p, alt) {
+                        assert!(valid_p(r.p_value), "{k} {n} {p}: {r:?}");
+                        for m in [
+                            h::ProportionCi::Exact,
+                            h::ProportionCi::Wilson,
+                            h::ProportionCi::WilsonCc,
+                        ] {
+                            let _ = r.proportion_ci(0.95, m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

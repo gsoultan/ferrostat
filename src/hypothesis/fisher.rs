@@ -233,7 +233,8 @@ impl Hyper {
 
     /// `ln` of the unnormalised weight `C(r1, x) C(total − r1, c1 − x) ωˣ`.
     fn ln_weight(&self, x: u64) -> f64 {
-        ln_binomial(self.r1, x) + ln_binomial(self.total - self.r1, self.c1 - x)
+        ln_binomial(self.r1, x)
+            + ln_binomial(self.total - self.r1, self.c1 - x)
             + x as f64 * self.omega.ln()
     }
 
@@ -456,7 +457,11 @@ fn other_side(h: &Hyper, m: u64, up: bool, cut: &impl Fn(Scaled) -> bool) -> Opt
         }
     };
     let first = crate::distributions::first_true(lo, hi, pred);
-    Some(if up { first } else { first.saturating_sub(1).max(lo) })
+    Some(if up {
+        first
+    } else {
+        first.saturating_sub(1).max(lo)
+    })
 }
 
 // ---------------------------------------------------------------------------

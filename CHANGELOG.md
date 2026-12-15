@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased: more hypothesis tests
+
+### New tests (`hypothesis`)
+
+| Test | Function | SciPy / statsmodels |
+|---|---|---|
+| Two-way ANOVA, Type I and II, with or without interaction, unbalanced | `anova_twoway` | `anova_lm(ols("y ~ C(a) * C(b)"))` |
+| Kruskal–Wallis H | `kruskal` | `kruskal` |
+| Friedman | `friedmanchisquare` | `friedmanchisquare` |
+| Fisher's exact test (2×2) | `fisher_exact` | `fisher_exact` |
+| Conditional and sample odds ratio, exact and Woolf intervals | `odds_ratio`, `OddsRatio::confidence_interval` | `contingency.odds_ratio` |
+| Exact binomial test, Clopper–Pearson / Wilson intervals | `binomtest`, `BinomTest::proportion_ci` | `binomtest` |
+| Anderson–Darling (normal, exponential, logistic, Gumbel) | `anderson` | `anderson(method="interpolate")` |
+| D'Agostino skewness, kurtosis and omnibus tests; Jarque–Bera | `skewtest`, `kurtosistest`, `normaltest`, `jarque_bera` | same |
+| Bartlett, Levene / Brown–Forsythe, Fligner–Killeen | `bartlett`, `levene`, `fligner` | same |
+| Bonferroni, Holm, Benjamini–Hochberg, Benjamini–Yekutieli | `adjust_pvalues` | `false_discovery_control`, `multipletests` |
+
+- Exact Fisher and conditional odds-ratio probabilities are built from term
+  ratios around the mode with a separate binary exponent, so p-values far
+  below `1e-300` keep their relative precision; no `ln Γ` differences on
+  tables up to millions of counts.
+- Kruskal–Wallis and Friedman compute `Σ nᵢ(R̄ᵢ − R̄)²` instead of SciPy's
+  `Σ Rᵢ²/nᵢ − 3(N+1)`, which cancels when the groups barely differ.
+- Two-way ANOVA sums of squares are distances between nested fits on
+  cell means (never differences of residual sums), on data shifted by its
+  first value: a design at `10⁶ ± 0.01` keeps 12+ digits where statsmodels
+  keeps about 7.
+- The logistic and Gumbel fits for Anderson–Darling are solved to machine
+  precision (SciPy stops its logistic fit at `1e-5`).
+- Every new test has a `*_with(…, &mut Workspace)` form where it needs
+  scratch, and none allocates once the workspace has grown.
+
+### Tests
+
+- `tests/hypothesis_extra.rs` checks all of the above against 512-bit
+  references from a new `gen_reference` mode, `hypothesis_extra`
+  (pure Rust, no Python); hostile-input and zero-allocation tests cover
+  every new function.
+
 ## Unreleased: high precision
 
 ### Arbitrary precision (`bigfloat` feature, off by default, pure std)

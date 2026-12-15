@@ -13,13 +13,25 @@
 //! | Kolmogorov–Smirnov, one sample | [`ks_1samp`] | `ks_1samp` / `kstest` |
 //! | Kolmogorov–Smirnov, two samples | [`ks_2samp`] | `ks_2samp` |
 //! | Shapiro–Wilk | [`shapiro`] | `shapiro` |
+//! | Two-way ANOVA (Type I / II) | [`anova_twoway`] | statsmodels `anova_lm` |
+//! | Kruskal–Wallis H | [`kruskal`] | `kruskal` |
+//! | Friedman | [`friedmanchisquare`] | `friedmanchisquare` |
+//! | Fisher's exact (2×2) | [`fisher_exact`] | `fisher_exact` |
+//! | Odds ratio (conditional, sample) with intervals | [`odds_ratio`] | `contingency.odds_ratio` |
+//! | Exact binomial, proportion intervals | [`binomtest`] | `binomtest` |
+//! | Anderson–Darling | [`anderson`] | `anderson(method="interpolate")` |
+//! | D'Agostino skewness / kurtosis / omnibus | [`skewtest`], [`kurtosistest`], [`normaltest`] | same |
+//! | Jarque–Bera | [`jarque_bera`] | `jarque_bera` |
+//! | Bartlett, Levene (Brown–Forsythe), Fligner–Killeen | [`bartlett`], [`levene`], [`fligner`] | same |
+//! | Bonferroni, Holm, Benjamini–Hochberg / –Yekutieli | [`adjust_pvalues`] | `false_discovery_control`, `multipletests` |
 //!
 //! Every test returns its statistic and p-value; the t-tests also give the
 //! estimate, its standard error and a confidence interval. Tests with a
 //! direction take an [`Alternative`], and the rank and KS tests take a
 //! [`Method`] that picks an exact or asymptotic p-value with SciPy's
 //! `"auto"` rules by default. The results match SciPy to about 1e-12 (see
-//! `tests/hypothesis.rs`).
+//! `tests/hypothesis.rs`); the tests added later are checked against
+//! 512-bit references instead (`tests/hypothesis_extra.rs`).
 //!
 //! ## Performance
 //!
@@ -58,8 +70,8 @@ mod anova;
 mod binom;
 mod chi2;
 mod fisher;
-mod kruskal;
 mod kolmogorov;
+mod kruskal;
 mod ks;
 mod multitest;
 mod normality;
@@ -85,9 +97,9 @@ pub use rank::{
     wilcoxon_with, RankTest,
 };
 pub use shapiro::{shapiro, shapiro_with, Shapiro};
-pub use variance::{bartlett, fligner, fligner_with, levene, levene_with, Center, FTest};
-pub use twoway::{anova_twoway, anova_twoway_with, AnovaRow, SumSquares, TwoWayAnova};
 pub use ttest::{ttest_1samp, ttest_ind, ttest_rel, TTest, Variances};
+pub use twoway::{anova_twoway, anova_twoway_with, AnovaRow, SumSquares, TwoWayAnova};
+pub use variance::{bartlett, fligner, fligner_with, levene, levene_with, Center, FTest};
 
 use crate::special::erfc;
 
