@@ -20,9 +20,9 @@ A **pure Rust** statistics and machine learning library for Rust applications:
 - **Builders for configuration**, then `fit`, then `predict`/`transform` (traits `Fit`, `Predict`, `Transform`).
 - **Rich results.** Tests and models return result structs (statistic, p-value, degrees of freedom, confidence interval) that implement `Display`, not bare floats.
 - **Reproducible randomness.** The crate has its own seedable RNG; anything random takes it explicitly.
-- **Zero dependencies by default.** Optional cargo features, off by default:
-  - `serde`: save and load trained models.
-  - `rayon`: multi-core training for forests, k-NN and cross-validation.
+- **Zero dependencies, always.** No third-party crates: not as dependencies, optional features, dev-dependencies, tests or benchmarks. Everything needed is built on `std`:
+  - Saving and loading trained models uses a small versioned format of our own.
+  - Multi-core training for forests, k-NN and cross-validation uses `std::thread::scope`, behind a `parallel` cargo feature that is off by default.
 - **Trustworthy numbers.** Every function is checked against reference values in the test suite.
 
 ## Usage sketch
@@ -106,7 +106,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 ### 4. Confidence intervals and resampling (v0.2)
 
 - [ ] Confidence intervals for a mean, a difference of means, a proportion (Wilson, Clopper-Pearson) and a variance.
-- [ ] Bootstrap (percentile and BCa), permutation tests, jackknife.
+- [x] Bootstrap (percentile, basic and BCa), permutation tests, jackknife.
 
 ### 5. Regression and statistical models (v0.4)
 
@@ -129,7 +129,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [ ] Preprocessing: scalers, one-hot encoding, train/test split.
 - [ ] Model selection: k-fold and stratified cross-validation, grid search.
 - [ ] Metrics: confusion matrix, precision, recall, F1, ROC-AUC, log-loss, MSE, MAE, R².
-- [ ] `serde` save/load and `rayon` parallelism features.
+- [ ] Model save/load in our own format, and `std::thread::scope` parallelism behind a `parallel` feature.
 
 ### 8. Numerical foundation (v0.1, public)
 

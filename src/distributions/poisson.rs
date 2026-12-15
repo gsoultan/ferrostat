@@ -118,15 +118,23 @@ impl Discrete for Poisson {
 /// recursion of Ahrens and Dieter: the `m`-th arrival time of a unit-rate
 /// Poisson process is `Gamma(m)`. Small means use Knuth's product method.
 fn sample_poisson(rng: &mut Rng, mut lambda: f64) -> u64 {
-    let mut acc = 0;
+    if lambda > 1e15 {
+        // Far beyond where the recursion's integer counts stay exact (and,
+        // above 2⁶⁴, where it would never shrink λ). The normal limit is
+        // exact to well under one unit in the last place here: the skewness
+        // is 1/√λ < 3·10⁻⁸. The cast saturates at u64::MAX.
+        let x = lambda + lambda.sqrt() * rng.standard_normal();
+        return x.max(0.0).round() as u64;
+    }
+    let mut acc: u64 = 0;
     while lambda > 30.0 {
         let m = (lambda * 7.0 / 8.0).floor() as u64;
         let g = rng.standard_gamma(m as f64).unwrap_or(lambda);
         if g > lambda {
             // Exactly m − 1 of the earlier arrivals fall uniformly in [0, g).
-            return acc + sample_binomial(rng, m - 1, lambda / g);
+            return acc.saturating_add(sample_binomial(rng, m.saturating_sub(1), lambda / g));
         }
-        acc += m;
+        acc = acc.saturating_add(m);
         lambda -= g;
     }
     let limit = (-lambda).exp();
@@ -136,5 +144,5 @@ fn sample_poisson(rng: &mut Rng, mut lambda: f64) -> u64 {
         prod *= rng.next_f64();
         k += 1;
     }
-    acc + k
+    acc.saturating_add(k)
 }

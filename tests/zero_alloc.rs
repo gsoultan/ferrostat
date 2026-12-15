@@ -153,3 +153,46 @@ fn errors_special_functions_and_rng_never_allocate() {
         rng.normal(0.0, 1.0),
     );
 }
+
+#[test]
+fn distributions_and_kde_evaluation_never_allocate() {
+    use ferrostat::density::{Kde, Kernel};
+    use ferrostat::distributions::{
+        Beta, Binomial, ChiSquared, Continuous, Discrete, Exponential, FisherF, Gamma, LogNormal,
+        Normal, Poisson, StudentT, Uniform,
+    };
+    let normal = Normal::new(1.0, 2.0).unwrap();
+    let lognormal = LogNormal::new(0.0, 1.0).unwrap();
+    let t = StudentT::new(5.0).unwrap();
+    let chi2 = ChiSquared::new(3.0).unwrap();
+    let f = FisherF::new(4.0, 7.0).unwrap();
+    let g = Gamma::new(2.5, 1.5).unwrap();
+    let b = Beta::new(2.0, 5.0).unwrap();
+    let e = Exponential::new(0.5).unwrap();
+    let u = Uniform::new(-1.0, 3.0).unwrap();
+    let pois = Poisson::new(4.5).unwrap();
+    let binom = Binomial::new(40, 0.3).unwrap();
+    let mut rng = Rng::seed_from_u64(9);
+    let mut out = [0.0; 256];
+    let mut counts = [0u64; 256];
+    assert_no_alloc!(
+        normal.pdf(0.3) + normal.cdf(0.3) + normal.ppf(0.9) + normal.isf(0.01),
+        lognormal.cdf(2.0) + lognormal.ppf(0.5),
+        t.cdf(1.5) + t.ppf(0.975),
+        chi2.cdf(2.0) + chi2.ppf(0.95),
+        f.sf(2.0) + f.ppf(0.95),
+        g.cdf(1.0) + g.ppf(0.3),
+        b.cdf(0.2) + b.ppf(0.7),
+        e.cdf(1.0) + u.ppf(0.25),
+        pois.pmf(3) + pois.cdf(6) + pois.ppf(0.9),
+        binom.pmf(12) + binom.cdf(15) + binom.ppf(0.5),
+        normal.fill(&mut rng, &mut out),
+        g.fill(&mut rng, &mut out),
+        pois.fill(&mut rng, &mut counts),
+        binom.fill(&mut rng, &mut counts),
+    );
+    // Building a KDE copies the data once; evaluating and sampling never
+    // allocate.
+    let kde = Kde::new(&data(1000), 0.3, Kernel::Parabolic).unwrap();
+    assert_no_alloc!(kde.pdf(0.1) + kde.cdf(0.1), kde.fill(&mut rng, &mut out));
+}

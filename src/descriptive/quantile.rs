@@ -529,38 +529,50 @@ pub fn quantile_cuts(data: &[f64], n: usize, method: CutMethod) -> Result<Vec<f6
         return Err(invalid("quantile_cuts needs n >= 1"));
     }
     check_data(data)?;
-    let mut s = data.to_vec();
-    s.sort_unstable_by(f64::total_cmp);
-    let ld = s.len();
-    // Every index below is in bounds by construction; `get` keeps the
-    // library free of panicking paths regardless.
-    let at = |k: usize| s.get(k).copied().unwrap_or(f64::NAN);
-    if ld == 1 {
-        return Ok(vec![at(0); n - 1]);
-    }
-    let nf = n as f64;
-    let mut out = Vec::with_capacity(n - 1);
-    match method {
-        CutMethod::Inclusive => {
-            let m = ld - 1;
-            for i in 1..n {
-                // j < m because i < n, so j + 1 is in bounds.
-                let (j, delta) = ((i * m) / n, ((i * m) % n) as f64);
-                out.push((at(j) * (nf - delta) + at(j + 1) * delta) / nf);
+    let cuts = n - 1;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cuts)
+        .map_err(|_| invalid("quantile_cuts: n is too large to allocate"))?;
+    kernels::with_scratch(data, |s| -> Result<()> {
+        kernels::sort(s);
+        let ld = s.len();
+        let at = |i: u128| -> f64 {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| s.get(i).copied())
+                .unwrap_or(f64::NAN)
+        };
+        if ld == 1 {
+            out.resize(cuts, at(0));
+            return Ok(());
+        }
+        let nf = n as f64;
+        // Exact integer arithmetic as Python does, in u128/i128 so that no
+        // product can overflow.
+        let n_u = n as u128;
+        match method {
+            CutMethod::Inclusive => {
+                let m = (ld - 1) as u128;
+                for i in 1..n_u {
+                    // j < m because i < n, so j + 1 is in bounds.
+                    let (j, delta) = ((i * m) / n_u, ((i * m) % n_u) as f64);
+                    out.push((at(j) * (nf - delta) + at(j + 1) * delta) / nf);
+                }
+            }
+            CutMethod::Exclusive => {
+                let m = (ld + 1) as i128;
+                let n_i = n as i128;
+                for i in 1..n_i {
+                    // Python's clamping, which extrapolates beyond the data
+                    // at the extremes.
+                    let j = (i * m / n_i).clamp(1, ld as i128 - 1);
+                    let delta = (i * m - j * n_i) as f64;
+                    let j = j as u128;
+                    out.push((at(j - 1) * (nf - delta) + at(j) * delta) / nf);
+                }
             }
         }
-        CutMethod::Exclusive => {
-            let m = (ld + 1) as i128;
-            let n_i = n as i128;
-            for i in 1..n as i128 {
-                // Python's exact integer arithmetic, including its clamping
-                // (which extrapolates beyond the data at the extremes).
-                let j = (i * m / n_i).clamp(1, ld as i128 - 1);
-                let delta = (i * m - j * n_i) as f64;
-                let j = j as usize;
-                out.push((at(j - 1) * (nf - delta) + at(j) * delta) / nf);
-            }
-        }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
