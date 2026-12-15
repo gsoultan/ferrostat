@@ -74,7 +74,7 @@ where a closed form or a short Newton solve exists.
 
 | scipy.stats | Status |
 |---|---|
-| `bootstrap` (percentile, BCa), `permutation_test`, jackknife | ⬜ |
+| `bootstrap` (percentile, basic, BCa; one, two-sample and paired), `permutation_test` (independent, samples, pairings), jackknife | ✅ `resampling` |
 | Intervals for mean, proportion (Wilson, Clopper–Pearson), variance | ⬜ |
 
 ### Descriptive extras

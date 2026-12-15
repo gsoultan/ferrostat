@@ -50,3 +50,7 @@ harness = false
 [[bench]]
 name = "hypothesis"
 harness = false
+
+[[bench]]
+name = "resampling"
+harness = false

@@ -106,7 +106,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 ### 4. Confidence intervals and resampling (v0.2)
 
 - [ ] Confidence intervals for a mean, a difference of means, a proportion (Wilson, Clopper-Pearson) and a variance.
-- [ ] Bootstrap (percentile and BCa), permutation tests, jackknife.
+- [x] Bootstrap (percentile, basic and BCa), permutation tests, jackknife.
 
 ### 5. Regression and statistical models (v0.4)
 
