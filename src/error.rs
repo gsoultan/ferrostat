@@ -105,6 +105,18 @@ pub(crate) fn check_data(data: &[f64]) -> Result<()> {
     Ok(())
 }
 
+/// Like [`check_data`] but also requires at least `n` values.
+pub(crate) fn check_len(data: &[f64], n: usize) -> Result<()> {
+    check_data(data)?;
+    if data.len() < n {
+        return Err(StatError::NotEnoughData {
+            needed: n,
+            got: data.len(),
+        });
+    }
+    Ok(())
+}
+
 /// Requires two slices of equal length.
 pub(crate) fn check_same_len(a: &[f64], b: &[f64]) -> Result<()> {
     if a.len() != b.len() {

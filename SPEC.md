@@ -88,8 +88,10 @@ ferrostat/
 
 Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`, `isf`, `mean`, `variance`, `skewness`, `kurtosis`, `entropy`, `sample`, and `fit` from data (maximum likelihood or method of moments).
 
-- [ ] Continuous: Normal, LogNormal, Uniform, Exponential, Gamma, Beta, χ², Student-t, F, Cauchy, Laplace, Logistic, Weibull, Pareto, Gumbel, Rayleigh, Triangular, Multivariate Normal.
-- [ ] Discrete: Bernoulli, Binomial, Poisson, Geometric, Negative Binomial, Hypergeometric, Discrete Uniform, Categorical, Multinomial.
+- [x] Continuous, first batch: Normal (with Python `NormalDist` parity), LogNormal, Uniform, Exponential, Gamma, Beta, χ², Student-t, F.
+- [ ] Continuous, rest: Cauchy, Laplace, Logistic, Weibull, Pareto, Gumbel, Rayleigh, Triangular, Multivariate Normal.
+- [x] Discrete, first batch: Binomial, Poisson.
+- [ ] Discrete, rest: Bernoulli, Geometric, Negative Binomial, Hypergeometric, Discrete Uniform, Categorical, Multinomial.
 
 ### 3. Hypothesis testing (v0.3)
 
@@ -118,7 +120,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [ ] Moving averages, EMA, differencing.
 - [ ] ACF, PACF, Ljung-Box test.
 - [ ] Seasonal decomposition, AR, ARIMA.
-- [ ] Kernel density estimation with automatic bandwidth selection.
+- [x] Kernel density estimation (univariate, nine kernels as in Python's `statistics.kde`) with Scott and Silverman bandwidths.
 
 ### 7. Machine learning (v0.6+)
 

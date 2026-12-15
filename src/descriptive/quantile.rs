@@ -505,3 +505,74 @@ mod tests {
         );
     }
 }
+
+/// How [`quantile_cuts`] places its cut points, matching the `method`
+/// argument of Python's `statistics.quantiles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CutMethod {
+    /// Treats the data as a sample from a larger population, so cut points
+    /// can fall outside the observed range (`method='exclusive'`, the
+    /// Python default; close to R type 6).
+    #[default]
+    Exclusive,
+    /// Treats the data as the whole population, so the minimum and
+    /// maximum are the 0th and 100th percentiles (`method='inclusive'`;
+    /// R type 7).
+    Inclusive,
+}
+
+/// Divides `data` into `n` groups of equal probability and returns the
+/// `n − 1` cut points, exactly as Python's `statistics.quantiles(data, n=n,
+/// method=...)` does. `n = 4` gives quartiles, `n = 100` percentiles.
+pub fn quantile_cuts(data: &[f64], n: usize, method: CutMethod) -> Result<Vec<f64>> {
+    if n < 1 {
+        return Err(invalid("quantile_cuts needs n >= 1"));
+    }
+    check_data(data)?;
+    let cuts = n - 1;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cuts)
+        .map_err(|_| invalid("quantile_cuts: n is too large to allocate"))?;
+    kernels::with_scratch(data, |s| -> Result<()> {
+        kernels::sort(s);
+        let ld = s.len();
+        let at = |i: u128| -> f64 {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| s.get(i).copied())
+                .unwrap_or(f64::NAN)
+        };
+        if ld == 1 {
+            out.resize(cuts, at(0));
+            return Ok(());
+        }
+        let nf = n as f64;
+        // Exact integer arithmetic as Python does, in u128/i128 so that no
+        // product can overflow.
+        let n_u = n as u128;
+        match method {
+            CutMethod::Inclusive => {
+                let m = (ld - 1) as u128;
+                for i in 1..n_u {
+                    // j < m because i < n, so j + 1 is in bounds.
+                    let (j, delta) = ((i * m) / n_u, ((i * m) % n_u) as f64);
+                    out.push((at(j) * (nf - delta) + at(j + 1) * delta) / nf);
+                }
+            }
+            CutMethod::Exclusive => {
+                let m = (ld + 1) as i128;
+                let n_i = n as i128;
+                for i in 1..n_i {
+                    // Python's clamping, which extrapolates beyond the data
+                    // at the extremes.
+                    let j = (i * m / n_i).clamp(1, ld as i128 - 1);
+                    let delta = (i * m - j * n_i) as f64;
+                    let j = j as u128;
+                    out.push((at(j - 1) * (nf - delta) + at(j) * delta) / nf);
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
