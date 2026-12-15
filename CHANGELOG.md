@@ -28,6 +28,7 @@
 | `variance`, `std_dev`, `Moments`, `OnlineStats::extend_from_slice` | 404 ulp | 0.7 ulp |
 | `covariance` | 8e9 ulp | 1.8 ulp |
 | `pearson` / `correlation` | 3e11 ulp | 1.2 ulp |
+| `Normal::cdf` / `sf` far tail | 2 000 ulp | 2.1 ulp |
 | `Matrix::solve` (random 80×80) | 11 600 ulp | 0.5 ulp |
 | `Matrix::solve` (condition ≈ 1e8) | 1.5e7 ulp | 0.5 ulp |
 
