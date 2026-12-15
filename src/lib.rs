@@ -28,6 +28,9 @@
 //!   [`Continuous`](distributions::Continuous) and
 //!   [`Discrete`](distributions::Discrete) traits (pdf, cdf, sf, ppf, isf,
 //!   moments, entropy, sampling and fitting).
+//! - [`hypothesis`]: t-tests with confidence intervals, one-way ANOVA,
+//!   χ² tests, Mann–Whitney U, Wilcoxon signed-rank, Kolmogorov–Smirnov and
+//!   Shapiro–Wilk, matching `scipy.stats`.
 //! - [`density`]: kernel density estimation with nine kernels and Scott /
 //!   Silverman bandwidths.
 //! - [`resampling`]: bootstrap confidence intervals (percentile, basic,
@@ -83,6 +86,7 @@ pub mod density;
 pub mod descriptive;
 pub mod distributions;
 mod error;
+pub mod hypothesis;
 pub mod linalg;
 pub mod numeric;
 pub mod random;

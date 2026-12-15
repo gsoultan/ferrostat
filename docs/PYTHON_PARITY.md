@@ -53,11 +53,18 @@ where a closed form or a short Newton solve exists.
 
 | scipy.stats | Status |
 |---|---|
-| `ttest_1samp`, `ttest_ind` (Student, Welch), `ttest_rel` | ⬜ |
-| `f_oneway`, two-way ANOVA (statsmodels `anova_lm`) | ⬜ |
-| `mannwhitneyu`, `wilcoxon`, `kruskal`, `friedmanchisquare`, sign test | ⬜ |
-| `chisquare`, `chi2_contingency`, `fisher_exact`, `binomtest`, McNemar | ⬜ |
-| `shapiro`, `anderson`, `kstest`/`ks_2samp`, `jarque_bera`, `normaltest` | ⬜ |
+| `ttest_1samp`, `ttest_ind` (Student, Welch), `ttest_rel`, with `confidence_interval()` | ✅ `hypothesis::ttest_*` (this PR) |
+| `f_oneway` | ✅ `hypothesis::f_oneway` (this PR) |
+| Two-way ANOVA (statsmodels `anova_lm`) | ⬜ |
+| `mannwhitneyu` (exact / asymptotic, tie and continuity corrections) | ✅ `hypothesis::mannwhitneyu` (this PR) |
+| `wilcoxon` (one-sample and paired, exact / enumerated / asymptotic, `zero_method="wilcox"`) | ✅ `hypothesis::wilcoxon`, `wilcoxon_paired` (this PR); `pratt`/`zsplit` ⬜ |
+| `kruskal`, `friedmanchisquare`, sign test | ⬜ |
+| `chisquare` (with `f_exp`, `ddof`), `chi2_contingency` (Pearson, Yates), `contingency.expected_freq` | ✅ `hypothesis::chisquare`, `chi2_contingency`, `expected_freq` (this PR); `lambda_` ⬜ |
+| `fisher_exact`, `binomtest`, McNemar | ⬜ |
+| `shapiro` | ✅ `hypothesis::shapiro` (this PR) |
+| `ks_1samp` / `kstest`, `ks_2samp` (exact and asymptotic, location and sign) | ✅ `hypothesis::ks_1samp`, `ks_2samp` (this PR) |
+| `kstwo`, `ksone`, `kstwobign` survival functions | ✅ `kolmogorov_smirnov_sf`, `smirnov_sf`, `kolmogorov_sf` (this PR) |
+| `anderson`, `jarque_bera`, `normaltest` | ⬜ |
 | `levene`, `bartlett`, `fligner` | ⬜ |
 | `false_discovery_control`, Bonferroni/Holm (statsmodels `multipletests`), `tukey_hsd` | ⬜ |
 | `pearsonr`/`spearmanr`/`kendalltau` with p-values | 🟡 coefficients done, p-values need t / normal (now available) |

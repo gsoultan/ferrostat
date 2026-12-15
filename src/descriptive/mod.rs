@@ -30,7 +30,7 @@
 mod central;
 mod correlation;
 mod frequency;
-mod kernels;
+pub(crate) mod kernels;
 mod online;
 mod quantile;
 mod shape;

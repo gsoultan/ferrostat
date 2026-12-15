@@ -696,3 +696,124 @@ fn kde_and_python_parity_never_panic() {
     // Huge cut counts fail cleanly instead of aborting.
     assert!(d::quantile_cuts(&[1.0, 2.0], usize::MAX, d::CutMethod::Inclusive).is_err());
 }
+
+/// A p-value must be `NaN` or inside `[0, 1]`.
+fn valid_p(p: f64) -> bool {
+    p.is_nan() || (0.0..=1.0).contains(&p)
+}
+
+#[test]
+fn hypothesis_tests_never_panic() {
+    use ferrostat::hypothesis::{self as h, Alternative, Method, Variances, Workspace};
+    let mut rng = Rng::seed_from_u64(0x7E57_5EED);
+    let mut ws = Workspace::new();
+    let normal = dist::Normal::standard();
+    let alts = [
+        Alternative::TwoSided,
+        Alternative::Less,
+        Alternative::Greater,
+    ];
+    let methods = [Method::Auto, Method::Exact, Method::Asymptotic];
+    let mut case = 0usize;
+    for _round in 0..6 {
+        for &n in &LENGTHS {
+            case += 1;
+            let x = sample(&mut rng, n);
+            let m = n.saturating_sub(rng.below(3).unwrap() as usize);
+            let y = sample(&mut rng, m);
+            let ys = &y[..m.min(n)];
+            for alt in alts {
+                if let Ok(r) = h::ttest_1samp(&x, 0.5, alt) {
+                    assert!(valid_p(r.p_value), "case {case}: {r:?}");
+                    let _ = r.confidence_interval(0.95);
+                    let _ = r.confidence_interval(1e-300);
+                }
+                for v in [Variances::Equal, Variances::Unequal] {
+                    if let Ok(r) = h::ttest_ind(&x, &y, v, alt) {
+                        assert!(valid_p(r.p_value), "case {case}: {r:?}");
+                    }
+                }
+                if let Ok(r) = h::ttest_rel(&x, ys, alt) {
+                    assert!(valid_p(r.p_value), "case {case}: {r:?}");
+                }
+                for method in methods {
+                    // Forced exact distributions on the largest inputs run up
+                    // to the work cap, which is slow in debug builds.
+                    if method == Method::Exact && n > 100 {
+                        continue;
+                    }
+                    let r1 = h::mannwhitneyu(&x, &y, alt, method);
+                    let r2 = h::mannwhitneyu_with(&x, &y, alt, method, &mut ws);
+                    assert_eq!(format!("{r1:?}"), format!("{r2:?}"), "case {case}");
+                    if let Ok(r) = r1 {
+                        assert!(valid_p(r.p_value), "case {case}: {r:?}");
+                    }
+                    if let Ok(r) = h::wilcoxon(&x, alt, method) {
+                        assert!(valid_p(r.p_value), "case {case}: {r:?}");
+                    }
+                    let _ = h::wilcoxon_paired_with(&x, ys, alt, method, &mut ws);
+                    if let Ok(r) = h::ks_2samp(&x, &y, alt, method) {
+                        assert!(valid_p(r.p_value), "case {case}: {r:?}");
+                        assert!((0.0..=1.0).contains(&r.statistic), "case {case}: {r:?}");
+                    }
+                    if let Ok(r) = h::ks_1samp(&x, |v| normal.cdf(v), alt, method) {
+                        assert!(valid_p(r.p_value), "case {case}: {r:?}");
+                    }
+                    // A CDF that misbehaves must give an error, not a panic.
+                    let _ = h::ks_1samp(&x, |v| v, alt, method);
+                }
+            }
+            let _ = h::f_oneway(&[&x[..], &y[..]]);
+            let _ = h::f_oneway(&[&x[..], &y[..], &x[..n / 2]]);
+            let w: Vec<f64> = x.iter().map(|v| v.abs()).collect();
+            let _ = h::chisquare(&w, None, 0);
+            let _ = h::chisquare(&w, Some(&w), 1);
+            if let Ok(r) = h::shapiro(&x) {
+                assert!(valid_p(r.p_value), "case {case}: {r:?}");
+            }
+            if n > 0 {
+                let rows = 1 + n % 4;
+                let cols = n / rows;
+                if cols > 0 {
+                    let t = Matrix::from_vec(rows, cols, w[..rows * cols].to_vec()).unwrap();
+                    let _ = h::chi2_contingency(&t, true);
+                    let _ = h::expected_freq(&t);
+                }
+            }
+        }
+    }
+    // Null distributions over hostile arguments.
+    for n in [0u64, 1, 2, 3, 140, 141, 100_000, 100_001, u64::MAX] {
+        for d in [
+            f64::NAN,
+            -1.0,
+            0.0,
+            1e-300,
+            0.5 / (n.max(1) as f64),
+            0.01,
+            0.3,
+            0.5,
+            1.0,
+            2.0,
+            f64::INFINITY,
+        ] {
+            let p = h::kolmogorov_smirnov_sf(n, d);
+            assert!(valid_p(p), "kstwo.sf({d}, {n}) = {p}");
+            let p = h::smirnov_sf(n, d);
+            assert!(valid_p(p), "smirnov({n}, {d}) = {p}");
+        }
+    }
+    for z in [
+        f64::NAN,
+        f64::NEG_INFINITY,
+        -1.0,
+        0.0,
+        1e-300,
+        0.5,
+        1.0,
+        10.0,
+        f64::INFINITY,
+    ] {
+        assert!(valid_p(h::kolmogorov_sf(z)));
+    }
+}

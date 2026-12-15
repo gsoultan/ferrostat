@@ -38,6 +38,7 @@ let p = ferrostat::special::gamma_p(2.5, 1.0)?; // regularized incomplete gamma
 | `random` | Seedable xoshiro256** (seeded by splitmix64), uniform, normal, exponential, gamma and beta sampling, shuffle, sampling without replacement, weighted choice, `jump` for parallel streams |
 | `special` | gamma, ln-gamma, digamma, beta, ln-beta, regularized incomplete gamma and beta and their inverses, erf, erfc and their inverses, factorials, binomial coefficients |
 | `numeric` | Root finding (bisection, Brent, Newton), adaptive Gauss–Legendre integration (finite and infinite ranges), minimization (Brent, Nelder–Mead, BFGS, Newton), numerical gradient and Hessian |
+| `hypothesis` | t-tests (one-sample, Student, Welch, paired) with confidence intervals, one-way ANOVA, χ² goodness of fit and independence, Mann–Whitney U, Wilcoxon signed-rank, Kolmogorov–Smirnov (one and two sample) and Shapiro–Wilk, matching `scipy.stats` including its exact p-values; reusable `Workspace` for zero allocation |
 | `descriptive` | Arithmetic, geometric, harmonic, weighted and trimmed means; median (low, high, grouped); mode and multimode; variance, standard deviation, range, IQR, MAD, CV, SEM; all 9 quantile definitions and percentile rank; moments, skewness and kurtosis (biased and unbiased); z-scores; covariance, Pearson, Spearman and Kendall τ-b; covariance and correlation matrices; frequency tables, histograms (Sturges, Scott, Freedman–Diaconis), entropy; `describe`; `OnlineStats` |
 
 ## Design rules
@@ -60,4 +61,5 @@ cargo bench                # std-only benchmarks; `cargo bench -- median` filter
 # Regenerate reference values after adding a function (needs Python):
 pip install numpy scipy mpmath
 python3 scripts/gen_reference.py > tests/reference/data.rs
+python3 scripts/gen_hypothesis.py > tests/reference/hypothesis.rs
 ```
