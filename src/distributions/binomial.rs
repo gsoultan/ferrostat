@@ -137,6 +137,13 @@ impl Discrete for Binomial {
         (1.0 - 6.0 * self.p * (1.0 - self.p)) / self.variance()
     }
     fn entropy(&self) -> f64 {
+        let var = self.variance();
+        if var > 1e9 {
+            // Normal limit, ½ ln(2πe·npq); the error is O(1/(npq)) < 1e-9.
+            // Summing the mass directly would take ~80σ > 2.5 million
+            // terms, and over 10¹¹ for n near u64::MAX.
+            return 0.5 * (2.0 * std::f64::consts::PI * std::f64::consts::E * var).ln();
+        }
         // The mass outside mean ± 40σ (+40) is far below rounding error.
         let (m, s) = (self.mean(), self.std_dev());
         let lo = (m - 40.0 * s - 40.0).max(0.0) as u64;
@@ -184,7 +191,8 @@ pub(crate) fn sample_binomial(rng: &mut Rng, n: u64, p: f64) -> u64 {
     let mut acc = 0;
     while n as f64 * p.min(1.0 - p) > 30.0 {
         let a = 1 + n / 2;
-        let b = n + 1 - a;
+        // a <= n here, so this cannot overflow even for n = u64::MAX.
+        let b = n - a + 1;
         let y = rng.beta(a as f64, b as f64).unwrap_or(0.5);
         if y >= p {
             // The a − 1 uniforms below the a-th are uniform on [0, y).
