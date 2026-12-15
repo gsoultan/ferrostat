@@ -97,4 +97,4 @@
 - `tests/zero_alloc.rs` uses a counting allocator to prove the hot paths make
   no heap allocations, including distribution pdf/cdf/ppf, sampling into a
   buffer, and KDE evaluation.
-- Criterion benchmarks in `benches/` (`cargo bench`).
+- Benchmarks in `benches/` (`cargo bench`), using a small std-only harness so the crate has no third-party dependencies at all.
