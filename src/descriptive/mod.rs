@@ -42,16 +42,16 @@ pub use central::{
     median_low, median_sorted, mode, multimode, sum, trimmed_mean, weighted_mean,
 };
 pub use correlation::{
-    correlation, correlation_matrix, covariance, covariance_matrix, kendall_tau, pearson, rank,
-    rank_into, spearman,
+    correlation, correlation_matrix, covariance, covariance_matrix, kendall_tau, linear_regression,
+    linear_regression_through_origin, pearson, rank, rank_into, spearman, LinearFit,
 };
 pub use frequency::{
     cumulative_frequency, entropy, frequency_table, histogram, BinRule, Histogram, MAX_AUTO_BINS,
 };
 pub use online::OnlineStats;
 pub use quantile::{
-    percentile_rank, quantile, quantile_in_place, quantile_sorted, quantile_with, quantiles,
-    quantiles_in_place, quantiles_sorted, PercentileKind, QuantileMethod,
+    percentile_rank, quantile, quantile_cuts, quantile_in_place, quantile_sorted, quantile_with,
+    quantiles, quantiles_in_place, quantiles_sorted, CutMethod, PercentileKind, QuantileMethod,
 };
 pub use shape::{
     kurtosis, kurtosis_with, moment, raw_moment, skewness, skewness_with, zscores, zscores_into,
