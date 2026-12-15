@@ -49,6 +49,19 @@
 - `mean` of data containing `inf` now returns `±inf` (or NaN for
   `inf − inf`) instead of always NaN.
 - `Matrix::from_vec` checks `rows * cols` for overflow.
+- Distributions and KDE (merged from the Python-parity work), found by the
+  new hostile-input tests:
+  - `Poisson` sampling no longer loops forever for `λ` above 2⁶⁴; means
+    above 10¹⁵ use the normal limit.
+  - `Binomial::entropy` no longer sums ~10¹¹ terms for huge `n`; variances
+    above 10⁹ use the normal limit.
+  - `Binomial` sampling no longer overflows (`n + 1`) for `n = u64::MAX`.
+  - `Beta` quantiles for small shapes (e.g. `Beta(0.001, 0.001)`) returned
+    NaN because the root lay below the smallest `f64`; they now converge.
+  - `ln_gamma` and `beta_inc` keep precision for subnormal arguments.
+- `quantile_cuts` works on a scratch copy without unchecked indexing and
+  fails cleanly if the requested number of cuts cannot be allocated.
+- Distribution parameter errors use static messages (no allocation).
 
 ### Safety and tooling
 
@@ -56,9 +69,12 @@
   code; the `descriptive` module also denies unchecked indexing. The only
   panics left are the documented ones that mirror `std`: `Matrix` indexing
   and the `+ - *` operators (use `get`, `try_add`, `try_sub`, `matmul`).
-- `tests/robustness.rs` feeds every public function seeded adversarial input
+- `distributions` and `density` also deny unchecked indexing.
+- `tests/robustness.rs` feeds every public function (including all
+  distributions and KDE kernels) seeded adversarial input
   (NaN, ±∞, −0.0, subnormals, values near `f64::MAX`, heavy ties, lengths
   around the stack threshold) and checks invariants.
 - `tests/zero_alloc.rs` uses a counting allocator to prove the hot paths make
-  no heap allocations.
-- Criterion benchmarks in `benches/` (`cargo bench`).
+  no heap allocations, including distribution pdf/cdf/ppf, sampling into a
+  buffer, and KDE evaluation.
+- Benchmarks in `benches/` (`cargo bench`), using a small std-only harness so the crate has no third-party dependencies at all.

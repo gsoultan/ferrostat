@@ -14,6 +14,10 @@
 //! assert!((kde.pdf(2.5) - 0.06193585517784234).abs() < 1e-15);
 //! ```
 
+// Evaluated in hot loops: index only through `get`, iterators and
+// pattern matching, so out-of-bounds access cannot panic.
+#![deny(clippy::indexing_slicing)]
+
 use std::f64::consts::{FRAC_2_PI, PI, SQRT_2};
 
 use crate::distributions::check_len;
@@ -249,7 +253,10 @@ impl Kde {
         }
         let (lo, hi) = self.window(x);
         let k = self.kernel;
-        let s: f64 = self.data[lo..hi]
+        let s: f64 = self
+            .data
+            .get(lo..hi)
+            .unwrap_or_default()
             .iter()
             .map(|&d| k.raw_pdf((x - d) / self.h))
             .sum();
@@ -266,7 +273,10 @@ impl Kde {
         let k = self.kernel;
         // Points below the window contribute 1 each, points above 0.
         let s: f64 = lo as f64
-            + self.data[lo..hi]
+            + self
+                .data
+                .get(lo..hi)
+                .unwrap_or_default()
                 .iter()
                 .map(|&d| k.raw_cdf((x - d) / self.h))
                 .sum::<f64>();
@@ -277,7 +287,8 @@ impl Kde {
     /// random data point plus `h` times a kernel draw.
     pub fn sample(&self, rng: &mut Rng) -> f64 {
         let i = rng.index(self.data.len()).unwrap_or(0);
-        self.data[i] + self.h * self.kernel.ppf(rng.next_f64())
+        let point = self.data.get(i).copied().unwrap_or(f64::NAN);
+        point + self.h * self.kernel.ppf(rng.next_f64())
     }
 
     /// Fills `out` with draws, without allocating.
