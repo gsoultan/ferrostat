@@ -264,7 +264,7 @@ pub(crate) fn erfc_dd(x: f64, dx: f64) -> f64 {
     if dx == 0.0 || !dx.is_finite() {
         return e;
     }
-    if x >= 1.25 && x < 28.0 {
+    if (1.25..28.0).contains(&x) {
         // Relative form: d ln erfc / dx = −2/(√π erfcx(x)), no underflow.
         let (_, _, ln_erfcx_x) = erfc_tail_parts(x);
         let dlog = -TWO_OVER_SQRT_PI * x / ln_erfcx_x.exp();
