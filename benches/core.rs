@@ -66,6 +66,41 @@ fn special_functions(b: &mut Bencher) {
             .map(|&x| special::beta_inc(2.0, 3.0, black_box(x / 10.0)).unwrap_or(0.0))
             .sum::<f64>()
     });
+    // Both signs, across every branch of erf/erfc.
+    let zs: Vec<f64> = (0..1000).map(|i| i as f64 * 0.01 - 5.0).collect();
+    let ez = zs.len() as u64;
+    b.run("erfc_signed", ez, || {
+        zs.iter().map(|&x| special::erfc(black_box(x))).sum::<f64>()
+    });
+    // Large shape: chi-square tests with many degrees of freedom.
+    b.run("gamma_p_a50", e, || {
+        xs.iter()
+            .map(|&x| special::gamma_p(50.0, black_box(x * 10.0)).unwrap_or(0.0))
+            .sum::<f64>()
+    });
+    // The Student-t shape (ν/2, ½).
+    b.run("beta_inc_t_test", e, || {
+        xs.iter()
+            .map(|&x| special::beta_inc(5.0, 0.5, black_box(x / 10.0)).unwrap_or(0.0))
+            .sum::<f64>()
+    });
+    let ps: Vec<f64> = (1..1000).map(|i| i as f64 * 0.001).collect();
+    let ep = ps.len() as u64;
+    b.run("erf_inv", ep, || {
+        ps.iter()
+            .map(|&p| special::erf_inv(black_box(2.0 * p - 1.0)).unwrap_or(0.0))
+            .sum::<f64>()
+    });
+    b.run("gamma_p_inv", ep, || {
+        ps.iter()
+            .map(|&p| special::gamma_p_inv(2.5, black_box(p)).unwrap_or(0.0))
+            .sum::<f64>()
+    });
+    b.run("beta_inc_inv", ep, || {
+        ps.iter()
+            .map(|&p| special::beta_inc_inv(2.0, 3.0, black_box(p)).unwrap_or(0.0))
+            .sum::<f64>()
+    });
 }
 
 fn random(b: &mut Bencher) {
