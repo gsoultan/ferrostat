@@ -33,6 +33,10 @@
 //!   Shapiro–Wilk, matching `scipy.stats`.
 //! - [`density`]: kernel density estimation with nine kernels and Scott /
 //!   Silverman bandwidths.
+//! - [`resampling`]: bootstrap confidence intervals (percentile, basic,
+//!   BCa), permutation tests (two-sample, paired, correlation) and the
+//!   jackknife, allocation-free with a reusable workspace and reproducible
+//!   per-resample random streams.
 //!
 //! Together with [`descriptive`] this covers everything in Python's
 //! `statistics` module (`NormalDist` is
@@ -53,9 +57,11 @@
 //!   the application already has.
 //! - **Reproducible randomness.** Anything random takes an explicit
 //!   [`Rng`](random::Rng), so the same seed gives the same result.
-//! - **Checked against references.** The test suite compares results with
-//!   SciPy and NumPy values (see `scripts/gen_reference.py`). Python is
-//!   only a test oracle; it never ships with the crate.
+//! - **Checked against exact references.** The test suite compares results
+//!   with values computed at 512 bits by ferrostat's own arbitrary-precision
+//!   arithmetic (the `bigfloat` feature) and rounded once to `f64`. The
+//!   generator is pure Rust (`examples/gen_reference`); no Python or other
+//!   tool is involved.
 //!
 //! ## Example
 //!
@@ -78,14 +84,18 @@
 #![forbid(unsafe_code)]
 
 mod alternative;
+#[cfg(feature = "bigfloat")]
+pub mod bigfloat;
 pub mod density;
 pub mod descriptive;
 pub mod distributions;
+mod eft;
 mod error;
 pub mod hypothesis;
 pub mod linalg;
 pub mod numeric;
 pub mod random;
+pub mod resampling;
 pub mod special;
 
 pub use alternative::Alternative;

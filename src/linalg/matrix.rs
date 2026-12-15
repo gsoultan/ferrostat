@@ -403,9 +403,12 @@ impl Matrix {
         m
     }
 
-    /// Solves `self * x = b` for square `self` using LU with partial pivoting.
+    /// Solves `self * x = b` for square `self` using LU with partial
+    /// pivoting and iterative refinement ([`super::Lu::solve_refined`]), so
+    /// `x` is accurate to about half a unit in the last place unless `self`
+    /// is singular to working precision.
     pub fn solve(&self, b: &[f64]) -> Result<Vec<f64>> {
-        super::Lu::new(self)?.solve(b)
+        super::Lu::new(self)?.solve_refined(self, b)
     }
 
     /// The inverse, via LU decomposition.

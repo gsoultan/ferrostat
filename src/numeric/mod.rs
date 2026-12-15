@@ -22,6 +22,7 @@ use crate::error::{Result, StatError};
 /// When `scale_free` is true and the bracket starts at zero, bisection
 /// shrinks the upper end geometrically, which finds roots spanning many
 /// orders of magnitude quickly.
+#[allow(dead_code)] // The special functions now use dedicated Halley solvers.
 pub(crate) fn invert_monotone<F>(
     mut f: F,
     target: f64,
