@@ -17,6 +17,13 @@ pub enum SumSquares {
     /// adjusted for both (statsmodels `anova_lm(typ=2)`, R's `car::Anova`).
     #[default]
     TypeII,
+    /// Each term adjusted for every other term, interaction included, with
+    /// sum-to-zero contrasts (statsmodels `anova_lm(typ=3)` on
+    /// `C(a, Sum) * C(b, Sum)`, R's `car::Anova(type = 3)` with
+    /// `contr.sum`). With interaction, a main effect tests the unweighted
+    /// marginal means (Yates' weighted squares of means); without it, this
+    /// is Type II.
+    TypeIII,
 }
 
 /// One line of an ANOVA table.
@@ -62,7 +69,7 @@ const CELLS_MAX: usize = 1 << 22;
 /// design must be connected (otherwise the main effects are not
 /// estimable and the result is [`StatError::SingularMatrix`]). There must
 /// be residual degrees of freedom left. Unbalanced designs are fine; `ss`
-/// picks Type I or Type II sums of squares.
+/// picks Type I, II or III sums of squares.
 ///
 /// The sums of squares are computed as squared distances between nested
 /// least-squares fits on the cell means, never as differences of residual
@@ -70,7 +77,7 @@ const CELLS_MAX: usize = 1 << 22;
 /// The additive fit solves a `(L − 1)²` system for the factor with fewer
 /// levels `L`.
 ///
-/// Scratch: `3·cells + 3·(La + Lb) + (L − 1)²` values; up to 512 live on the
+/// Scratch: `3·cells + 5·(La + Lb) + (L − 1)²` values; up to 512 live on the
 /// stack, see [`anova_twoway_with`]. Models without interaction allow up to
 /// `2²²` cells.
 ///
@@ -152,7 +159,7 @@ fn twoway(
     }
     // Eliminate the factor with more levels; solve for the other's effects.
     let q = la.min(lb) - 1;
-    let len = 3 * cells + 3 * (la + lb) + q * q;
+    let len = 3 * cells + 5 * (la + lb) + q * q;
     let buf = scratch.slice(len);
     let (count, rest) = buf.split_at_mut(cells);
     let (mean, rest) = rest.split_at_mut(cells);
@@ -161,6 +168,10 @@ fn twoway(
     let (ma, rest) = rest.split_at_mut(la);
     let (nb, rest) = rest.split_at_mut(lb);
     let (mb, rest) = rest.split_at_mut(lb);
+    let (ua, rest) = rest.split_at_mut(la);
+    let (wa, rest) = rest.split_at_mut(la);
+    let (ub, rest) = rest.split_at_mut(lb);
+    let (wb, rest) = rest.split_at_mut(lb);
     let (beta, rest) = rest.split_at_mut(la.max(lb));
     let (_, chol) = rest.split_at_mut(la + lb - la.max(lb));
     count.fill(0.0);
@@ -311,9 +322,36 @@ fn twoway(
     for (&m, &k) in ma.iter().zip(na.iter()) {
         ss_a_seq += k * (m - grand) * (m - grand);
     }
-    let ss_a = match ss {
-        SumSquares::TypeI => ss_a_seq,
-        SumSquares::TypeII => ss_a_adj,
+    let (ss_a, ss_b) = match ss {
+        SumSquares::TypeI => (ss_a_seq, ss_b_adj),
+        SumSquares::TypeIII if interaction => {
+            // Unweighted marginal means ūᵢ = Σⱼ ȳᵢⱼ / Lb with weights
+            // wᵢ = 1 / Σⱼ (1/nᵢⱼ); SS = Lb² Σᵢ wᵢ (ūᵢ − ū_w)².
+            ua.fill(0.0);
+            wa.fill(0.0);
+            ub.fill(0.0);
+            wb.fill(0.0);
+            for i in 0..la {
+                for j in 0..lb {
+                    let c = cell(i, j);
+                    let m = mean.get(c).copied().unwrap_or(0.0);
+                    let h = 1.0 / count.get(c).copied().unwrap_or(1.0);
+                    if let (Some(u), Some(w)) = (ua.get_mut(i), wa.get_mut(i)) {
+                        *u += m;
+                        *w += h;
+                    }
+                    if let (Some(u), Some(w)) = (ub.get_mut(j), wb.get_mut(j)) {
+                        *u += m;
+                        *w += h;
+                    }
+                }
+            }
+            (
+                weighted_squares_of_means(ua, wa, lb as f64),
+                weighted_squares_of_means(ub, wb, la as f64),
+            )
+        }
+        SumSquares::TypeII | SumSquares::TypeIII => (ss_a_adj, ss_b_adj),
     };
     let (df_a, df_b) = ((la - 1) as f64, (lb - 1) as f64);
     let (ss_resid, df_resid, ab) = if interaction {
@@ -347,7 +385,7 @@ fn twoway(
     };
     Ok(TwoWayAnova {
         factor_a: row(ss_a, df_a)?,
-        factor_b: row(ss_b_adj, df_b)?,
+        factor_b: row(ss_b, df_b)?,
         interaction: match ab {
             Some((s, df)) => Some(row(s, df)?),
             None => None,
@@ -360,6 +398,25 @@ fn twoway(
             p_value: f64::NAN,
         },
     })
+}
+
+/// `L² Σᵢ wᵢ (ūᵢ − ū_w)²` for the cell-mean sums `sums` (each over `L`
+/// cells) and the `Σ 1/n` in `inv_w`, which are overwritten.
+fn weighted_squares_of_means(sums: &mut [f64], inv_w: &mut [f64], l: f64) -> f64 {
+    let (mut sw, mut swu) = (0.0, 0.0);
+    for (u, w) in sums.iter_mut().zip(inv_w.iter_mut()) {
+        *u /= l;
+        *w = 1.0 / *w;
+        sw += *w;
+        swu += *w * *u;
+    }
+    let center = swu / sw;
+    l * l
+        * sums
+            .iter()
+            .zip(inv_w.iter())
+            .map(|(&u, &w)| w * (u - center) * (u - center))
+            .sum::<f64>()
 }
 
 /// Solves `C x = rhs` in place for the symmetric positive-definite `q × q`

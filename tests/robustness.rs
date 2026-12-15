@@ -888,7 +888,11 @@ fn more_hypothesis_tests_never_panic() {
             let fa: Vec<usize> = x.iter().map(|v| (v.to_bits() % 3) as usize).collect();
             let fb: Vec<usize> = x.iter().map(|v| (v.to_bits() >> 7) as usize % 4).collect();
             for inter in [true, false] {
-                for ss in [h::SumSquares::TypeI, h::SumSquares::TypeII] {
+                for ss in [
+                    h::SumSquares::TypeI,
+                    h::SumSquares::TypeII,
+                    h::SumSquares::TypeIII,
+                ] {
                     if let Ok(r) = h::anova_twoway_with(&x, &fa, &fb, inter, ss, &mut ws) {
                         assert!(valid_p(r.factor_a.p_value), "case {case}: {r:?}");
                     }
@@ -945,6 +949,104 @@ fn more_hypothesis_tests_never_panic() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn tukey_mcnemar_fisher_rxc_never_panic() {
+    use ferrostat::distributions::StudentizedRange;
+    use ferrostat::hypothesis::{self as h, Workspace};
+    let mut rng = Rng::seed_from_u64(0x70C3_4A11);
+    let mut ws = Workspace::new();
+    let blank = h::TukeyPair {
+        i: 0,
+        j: 0,
+        mean_difference: 0.0,
+        std_err: 0.0,
+        statistic: 0.0,
+        df: 0.0,
+        p_value: 0.0,
+        k: 0,
+    };
+    // Tukey on hostile groups (p-values cost milliseconds, so fewer rounds).
+    for &n in &[0usize, 1, 2, 3, 7, 31, 100] {
+        let x = sample(&mut rng, n);
+        let y = sample(&mut rng, n / 2 + 1);
+        let z = sample(&mut rng, n + 3);
+        let mut out = [blank; 3];
+        for equal_var in [true, false] {
+            if let Ok(m) =
+                h::tukey_hsd_with(&[&x[..], &y[..], &z[..]], equal_var, &mut out, &mut ws)
+            {
+                for r in &out[..m] {
+                    assert!(valid_p(r.p_value), "{n}: {r:?}");
+                }
+            }
+        }
+    }
+    // The distribution at extreme arguments and parameters.
+    let qs = [
+        0.0,
+        -1.0,
+        5e-324,
+        1e-300,
+        1e-8,
+        0.5,
+        3.0,
+        40.0,
+        1e8,
+        1e300,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    for (k, df) in [
+        (2.0, 1.0),
+        (3.0, 1e12),
+        (2.5, 7.5),
+        (200.0, 3.0),
+        (5.0, f64::INFINITY),
+    ] {
+        let d = StudentizedRange::new(k, df).unwrap();
+        for &q in &qs {
+            let (c, s) = d.cdf_sf(q);
+            assert!(valid_p(c) && valid_p(s), "{k} {df} {q}: {c} {s}");
+            let p = d.pdf(q);
+            assert!(p.is_nan() || p >= 0.0, "{k} {df} {q}: pdf {p}");
+        }
+        for p in [0.0, 1e-300, 1e-10, 0.5, 0.999, 1.0, -0.1, f64::NAN] {
+            let q = d.ppf(p);
+            assert!(q.is_nan() || q >= 0.0, "{k} {df} ppf({p}) = {q}");
+        }
+    }
+    // McNemar and r×c Fisher at the edges.
+    let counts = [0u64, 1, 2, 7, 1000, 1 << 40, u64::MAX / 2, u64::MAX];
+    for &b in &counts {
+        for &c in &counts {
+            for m in [
+                h::McNemarMethod::Exact,
+                h::McNemarMethod::ChiSquare,
+                h::McNemarMethod::ChiSquareCorrected,
+            ] {
+                if let Ok(r) = h::mcnemar([[3, b], [c, 4]], m) {
+                    assert!(valid_p(r.p_value), "{b} {c}: {r:?}");
+                }
+            }
+        }
+    }
+    for _ in 0..300 {
+        let rows = 1 + rng.below(4).unwrap() as usize;
+        let cols = 1 + rng.below(4).unwrap() as usize;
+        let t: Vec<u64> = (0..rows * cols)
+            .map(|_| match rng.below(10).unwrap() {
+                0 => 0,
+                1 => 1 << 45,
+                2 => u64::MAX / 3,
+                _ => rng.below(6).unwrap(),
+            })
+            .collect();
+        if let Ok(r) = h::fisher_exact_rxc_with(&t, cols, &mut ws) {
+            assert!(valid_p(r.p_value) && valid_p(r.statistic), "{t:?}: {r:?}");
         }
     }
 }

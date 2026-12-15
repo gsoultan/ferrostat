@@ -325,3 +325,63 @@ fn more_hypothesis_tests_never_allocate() {
     let _ = run(&mut ws);
     assert_eq!(allocations(|| run(&mut ws)), 0);
 }
+
+#[test]
+fn tukey_mcnemar_fisher_rxc_type3_never_allocate() {
+    use ferrostat::distributions::StudentizedRange;
+    use ferrostat::hypothesis::{self as h, Workspace};
+
+    let d = StudentizedRange::new(4.0, 12.0).unwrap();
+    let inf = StudentizedRange::new(3.0, f64::INFINITY).unwrap();
+    assert_no_alloc!(
+        d.cdf_sf(3.1),
+        d.pdf(2.0),
+        d.isf(0.05),
+        inf.sf(4.0),
+        h::mcnemar([[794, 86], [150, 570]], h::McNemarMethod::Exact),
+        h::mcnemar(
+            [[794, 86], [150, 570]],
+            h::McNemarMethod::ChiSquareCorrected
+        ),
+        h::fisher_exact_rxc(&[3, 1, 0, 1, 2, 4, 0, 3, 2], 3),
+    );
+
+    let blank = h::TukeyPair {
+        i: 0,
+        j: 0,
+        mean_difference: 0.0,
+        std_err: 0.0,
+        statistic: 0.0,
+        df: 0.0,
+        p_value: 0.0,
+        k: 0,
+    };
+    let x = data(120);
+    let fa: Vec<usize> = (0..120).map(|i| i % 3).collect();
+    let fb: Vec<usize> = (0..120).map(|i| (i / 3) % 4).collect();
+    let mut pairs = [blank; 6];
+    assert_no_alloc!(
+        h::tukey_hsd(
+            &[&x[..30], &x[30..70], &x[70..100], &x[100..]],
+            true,
+            &mut pairs
+        ),
+        h::tukey_hsd(&[&x[..30], &x[30..70], &x[70..]], false, &mut pairs),
+        h::anova_twoway(&x, &fa, &fb, true, h::SumSquares::TypeIII),
+    );
+
+    // Through a warmed-up workspace; Fisher's factorial table here is past
+    // the stack buffer.
+    let table = [300u64, 2, 1, 290];
+    let mut ws = Workspace::new();
+    let mut run = |ws: &mut Workspace| {
+        (
+            h::tukey_hsd_with(&[&x[..40], &x[40..]], false, &mut pairs, ws),
+            h::fisher_exact_rxc_with(&table, 2, ws),
+            h::fisher_exact_rxc_with(&[1 << 40, 0, 0, 1], 2, ws),
+            h::anova_twoway_with(&x, &fa, &fb, false, h::SumSquares::TypeIII, ws),
+        )
+    };
+    let _ = run(&mut ws);
+    assert_eq!(allocations(|| run(&mut ws)), 0);
+}

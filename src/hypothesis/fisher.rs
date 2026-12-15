@@ -146,7 +146,7 @@ impl Scaled {
 }
 
 /// Splits `x > 0` (finite) into `m · 2^e` with `m` in `[0.5, 1)`.
-fn frexp(x: f64) -> (f64, i32) {
+pub(super) fn frexp(x: f64) -> (f64, i32) {
     let bits = x.to_bits();
     let exp = ((bits >> 52) & 0x7ff) as i32;
     if exp == 0 {
@@ -159,7 +159,7 @@ fn frexp(x: f64) -> (f64, i32) {
 }
 
 /// `x · 2^e`, correct across the subnormal range.
-fn ldexp(mut x: f64, e: i64) -> f64 {
+pub(super) fn ldexp(mut x: f64, e: i64) -> f64 {
     let mut e = e.clamp(-3000, 3000) as i32;
     while e > 1000 {
         x *= 2f64.powi(1000);

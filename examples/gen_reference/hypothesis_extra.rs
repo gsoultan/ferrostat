@@ -69,11 +69,11 @@ fn groups_lit(gs: &[Vec<f64>]) -> String {
 // High-precision helpers
 // ---------------------------------------------------------------------------
 
-fn chi2_sf(x: F, df: f64) -> F {
+pub(crate) fn chi2_sf(x: F, df: f64) -> F {
     sp::gamma_q(f(df / 2.0), x.mul_2exp(-1)).unwrap()
 }
 
-fn f_sf(x: F, d1: f64, d2: f64) -> F {
+pub(crate) fn f_sf(x: F, d1: f64, d2: f64) -> F {
     let t = f(d2) / (f(d2) + f(d1) * x);
     sp::beta_inc(f(d2 / 2.0), f(d1 / 2.0), t).unwrap()
 }
@@ -375,7 +375,7 @@ fn fit_gumbel_r(y: &[f64], s0: f64) -> (F, F) {
 
 /// Residual sum of squares of a least-squares fit with an intercept and the
 /// given dummy columns (row-major `n × p`).
-fn rss(y: &[f64], cols: &[Vec<F>]) -> F {
+pub(crate) fn rss(y: &[f64], cols: &[Vec<F>]) -> F {
     let n = y.len();
     let p = cols.len() + 1;
     let x = |i: usize, j: usize| if j == 0 { F::ONE } else { cols[j - 1][i] };

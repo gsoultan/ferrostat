@@ -6,7 +6,10 @@
 
 | Test | Function | SciPy / statsmodels |
 |---|---|---|
-| Two-way ANOVA, Type I and II, with or without interaction, unbalanced | `anova_twoway` | `anova_lm(ols("y ~ C(a) * C(b)"))` |
+| Two-way ANOVA, Type I, II and III, with or without interaction, unbalanced | `anova_twoway` | `anova_lm(ols("y ~ C(a) * C(b)"))`; Type III with `C(a, Sum) * C(b, Sum)` |
+| Tukey HSD, Games–Howell, simultaneous intervals | `tukey_hsd`, `TukeyPair::confidence_interval` | `tukey_hsd` |
+| McNemar (exact binomial, χ², corrected χ²) | `mcnemar` | statsmodels `mcnemar` |
+| Fisher's exact test for r×c tables (Freeman–Halton) | `fisher_exact_rxc` | `fisher_exact(table, method=PermutationMethod())` |
 | Kruskal–Wallis H | `kruskal` | `kruskal` |
 | Friedman | `friedmanchisquare` | `friedmanchisquare` |
 | Fisher's exact test (2×2) | `fisher_exact` | `fisher_exact` |
@@ -29,6 +32,18 @@
   keeps about 7.
 - The logistic and Gumbel fits for Anderson–Darling are solved to machine
   precision (SciPy stops its logistic fit at `1e-5`).
+- New distribution `distributions::StudentizedRange` (cdf, sf, pdf, ppf,
+  isf) for Tukey's test. Both integrals use the trapezoidal rule with step
+  halving, which converges exponentially for these analytic integrands; the
+  upper tail is integrated directly in a form that does not cancel, so
+  `sf(40; 4, 60) = 1.3e-35` is right where SciPy returns `2e-15`. One
+  p-value takes 2–5 ms (SciPy: 4–20 ms), a quantile about 40 ms.
+- `fisher_exact_rxc` enumerates every table with the observed margins
+  depth-first, carrying `Π 1/nᵢⱼ!` as an exactly scaled mantissa and
+  exponent and summing with compensation: results match exact rational
+  arithmetic to the last digit, at about 30 ns per table.
+- Type III sums of squares use Yates' weighted squares of means, again
+  free of residual-sum differences.
 - Every new test has a `*_with(…, &mut Workspace)` form where it needs
   scratch, and none allocates once the workspace has grown.
 
@@ -38,6 +53,11 @@
   references from a new `gen_reference` mode, `hypothesis_extra`
   (pure Rust, no Python); hostile-input and zero-allocation tests cover
   every new function.
+- `tests/hypothesis_more.rs` does the same for the studentized range,
+  Tukey HSD, McNemar, r×c Fisher and Type III, from the `hypothesis_more`
+  mode. Its studentized-range values are nested 24-point Gauss–Legendre
+  integrals at 128 bits (a different method from the library's), and
+  rerunning with every panel halved (`REFINE=1`) gives identical tables.
 
 ## Unreleased: high precision
 
