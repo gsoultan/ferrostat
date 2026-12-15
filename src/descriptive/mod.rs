@@ -22,15 +22,16 @@ pub use central::{
     multimode, sum, trimmed_mean, weighted_mean,
 };
 pub use correlation::{
-    correlation, correlation_matrix, covariance, covariance_matrix, kendall_tau, pearson, rank,
-    spearman,
+    correlation, correlation_matrix, covariance, covariance_matrix, kendall_tau, linear_regression,
+    linear_regression_through_origin, pearson, rank, spearman, LinearFit,
 };
 pub use frequency::{
     cumulative_frequency, entropy, frequency_table, histogram, BinRule, Histogram,
 };
 pub use online::OnlineStats;
 pub use quantile::{
-    percentile_rank, quantile, quantile_with, quantiles, PercentileKind, QuantileMethod,
+    percentile_rank, quantile, quantile_cuts, quantile_with, quantiles, CutMethod, PercentileKind,
+    QuantileMethod,
 };
 pub use shape::{kurtosis, kurtosis_with, moment, raw_moment, skewness, skewness_with, zscores};
 pub use spread::{
