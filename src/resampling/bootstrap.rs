@@ -1,5 +1,6 @@
 //! Bootstrap confidence intervals and the jackknife.
 
+use super::parallel::{fill_blocks, Parallel, PARALLEL_MIN_WORK};
 use super::{grow, leave_one_out, nan_statistic, Workspace};
 use crate::descriptive::{quantiles_in_place, QuantileMethod};
 use crate::error::{check_data, check_same_len, invalid, Result, StatError};
@@ -112,7 +113,16 @@ pub fn bootstrap<F>(
 where
     F: FnMut(&mut [f64]) -> f64,
 {
-    run(data, &[], Design::One, |a, _| statistic(a), config, rng, ws)
+    run(
+        data,
+        &[],
+        Design::One,
+        |a, _| statistic(a),
+        config,
+        rng,
+        ws,
+        None,
+    )
 }
 
 /// A bootstrap confidence interval for a statistic of two independent
@@ -142,7 +152,7 @@ pub fn bootstrap_two_sample<F>(
 where
     F: FnMut(&mut [f64], &mut [f64]) -> f64,
 {
-    run(x, y, Design::Independent, statistic, config, rng, ws)
+    run(x, y, Design::Independent, statistic, config, rng, ws, None)
 }
 
 /// A bootstrap confidence interval for a statistic of paired samples:
@@ -159,7 +169,7 @@ pub fn bootstrap_paired<F>(
 where
     F: FnMut(&mut [f64], &mut [f64]) -> f64,
 {
-    run(x, y, Design::Paired, statistic, config, rng, ws)
+    run(x, y, Design::Paired, statistic, config, rng, ws, None)
 }
 
 /// The jackknife: the statistic on each leave-one-out subsample, giving
@@ -224,6 +234,7 @@ fn check_config(config: &BootstrapConfig) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run<F>(
     x: &[f64],
     y: &[f64],
@@ -232,6 +243,7 @@ fn run<F>(
     config: &BootstrapConfig,
     rng: &mut Rng,
     ws: &mut Workspace,
+    exec: Option<&dyn ParFill>,
 ) -> Result<BootstrapResult>
 where
     F: FnMut(&mut [f64], &mut [f64]) -> f64,
@@ -272,7 +284,12 @@ where
     ws.jack_len = 0;
 
     let Workspace {
-        a, b, dist, jack, ..
+        a,
+        b,
+        dist,
+        jack,
+        par,
+        ..
     } = ws;
     let a = a.get_mut(..nx).ok_or(StatError::EmptyInput)?;
     let b = b.get_mut(..ny).ok_or(StatError::EmptyInput)?;
@@ -286,14 +303,9 @@ where
     }
 
     let key = rng.next_u64();
-    for (i, slot) in dist.iter_mut().enumerate() {
-        let mut r = Rng::stream(key, i as u64);
-        draw(design, x, y, a, b, &mut r);
-        let v = stat(a, b);
-        if v.is_nan() {
-            return Err(nan_statistic());
-        }
-        *slot = v;
+    match exec {
+        Some(exec) => exec.fill(design, x, y, key, dist, par)?,
+        None => boot_block(design, x, y, key, 0, dist, a, b, &mut stat)?,
     }
 
     let standard_error = std_dev_ddof1(dist);
@@ -342,6 +354,176 @@ where
         high,
         standard_error,
     })
+}
+
+/// Bootstrap values for resamples `start..start + out.len()`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn boot_block<F>(
+    design: Design,
+    x: &[f64],
+    y: &[f64],
+    key: u64,
+    start: usize,
+    out: &mut [f64],
+    a: &mut [f64],
+    b: &mut [f64],
+    stat: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut [f64], &mut [f64]) -> f64,
+{
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut r = Rng::stream(key, (start + i) as u64);
+        draw(design, x, y, a, b, &mut r);
+        let v = stat(a, b);
+        if v.is_nan() {
+            return Err(nan_statistic());
+        }
+        *slot = v;
+    }
+    Ok(())
+}
+
+/// Fills the bootstrap distribution in parallel.
+trait ParFill {
+    fn fill(
+        &self,
+        design: Design,
+        x: &[f64],
+        y: &[f64],
+        key: u64,
+        dist: &mut [f64],
+        slots: &mut Vec<std::sync::Mutex<super::parallel::Slot>>,
+    ) -> Result<()>;
+}
+
+struct ParBoot<'a, F> {
+    exec: &'a dyn Parallel,
+    stat: &'a F,
+}
+
+impl<F> ParFill for ParBoot<'_, F>
+where
+    F: Fn(&mut [f64], &mut [f64]) -> f64 + Sync,
+{
+    fn fill(
+        &self,
+        design: Design,
+        x: &[f64],
+        y: &[f64],
+        key: u64,
+        dist: &mut [f64],
+        slots: &mut Vec<std::sync::Mutex<super::parallel::Slot>>,
+    ) -> Result<()> {
+        let (nx, ny) = (x.len(), y.len());
+        let kernel = |start: usize, out: &mut [f64], scratch: &mut [f64]| {
+            let (a, b) = scratch.split_at_mut(nx);
+            let b = b.get_mut(..ny).ok_or(StatError::EmptyInput)?;
+            boot_block(design, x, y, key, start, out, a, b, &mut |p, q| {
+                (self.stat)(p, q)
+            })
+        };
+        fill_blocks(self.exec, slots, nx + ny, dist, &kernel)
+    }
+}
+
+/// Whether a job is big enough to spread over threads.
+fn worth_parallel(exec: &dyn Parallel, n_resamples: usize, n: usize) -> bool {
+    exec.max_threads() > 1 && n_resamples.saturating_mul(n) >= PARALLEL_MIN_WORK
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_par<F>(
+    x: &[f64],
+    y: &[f64],
+    design: Design,
+    statistic: &F,
+    config: &BootstrapConfig,
+    rng: &mut Rng,
+    ws: &mut Workspace,
+    exec: &dyn Parallel,
+) -> Result<BootstrapResult>
+where
+    F: Fn(&mut [f64], &mut [f64]) -> f64 + Sync,
+{
+    let size = x.len() + if design == Design::One { 0 } else { y.len() };
+    let par = ParBoot {
+        exec,
+        stat: statistic,
+    };
+    let fill: Option<&dyn ParFill> = if worth_parallel(exec, config.n_resamples, size) {
+        Some(&par)
+    } else {
+        None
+    };
+    run(x, y, design, |a, b| statistic(a, b), config, rng, ws, fill)
+}
+
+/// [`bootstrap`] with the resamples spread over the threads of `exec`.
+///
+/// The result is bit-identical to [`bootstrap`] with the same seed, for any
+/// thread count: resample `i` always draws from its own stream. Jobs below
+/// [`PARALLEL_MIN_WORK`] drawn values run on the calling thread. After the
+/// first call of a given size and thread count, calls never allocate.
+///
+/// ```
+/// use ferrostat::random::Rng;
+/// use ferrostat::resampling::{bootstrap, bootstrap_par, BootstrapConfig, Serial, Workspace};
+///
+/// let data: Vec<f64> = (0..50).map(|i| (i as f64).sqrt()).collect();
+/// let mean = |s: &mut [f64]| s.iter().sum::<f64>() / s.len() as f64;
+/// let cfg = BootstrapConfig::default();
+/// let mut ws = Workspace::new();
+/// let par = bootstrap_par(&data, mean, &cfg, &mut Rng::seed_from_u64(1), &mut ws, &Serial).unwrap();
+/// let one = bootstrap(&data, mean, &cfg, &mut Rng::seed_from_u64(1), &mut ws).unwrap();
+/// assert_eq!(par, one);
+/// ```
+pub fn bootstrap_par<F>(
+    data: &[f64],
+    statistic: F,
+    config: &BootstrapConfig,
+    rng: &mut Rng,
+    ws: &mut Workspace,
+    exec: &dyn Parallel,
+) -> Result<BootstrapResult>
+where
+    F: Fn(&mut [f64]) -> f64 + Sync,
+{
+    let stat = |a: &mut [f64], _: &mut [f64]| statistic(a);
+    run_par(data, &[], Design::One, &stat, config, rng, ws, exec)
+}
+
+/// [`bootstrap_two_sample`] on several threads; see [`bootstrap_par`].
+pub fn bootstrap_two_sample_par<F>(
+    x: &[f64],
+    y: &[f64],
+    statistic: F,
+    config: &BootstrapConfig,
+    rng: &mut Rng,
+    ws: &mut Workspace,
+    exec: &dyn Parallel,
+) -> Result<BootstrapResult>
+where
+    F: Fn(&mut [f64], &mut [f64]) -> f64 + Sync,
+{
+    run_par(x, y, Design::Independent, &statistic, config, rng, ws, exec)
+}
+
+/// [`bootstrap_paired`] on several threads; see [`bootstrap_par`].
+pub fn bootstrap_paired_par<F>(
+    x: &[f64],
+    y: &[f64],
+    statistic: F,
+    config: &BootstrapConfig,
+    rng: &mut Rng,
+    ws: &mut Workspace,
+    exec: &dyn Parallel,
+) -> Result<BootstrapResult>
+where
+    F: Fn(&mut [f64], &mut [f64]) -> f64 + Sync,
+{
+    run_par(x, y, Design::Paired, &statistic, config, rng, ws, exec)
 }
 
 /// Fills the resample buffers from `x` (and `y`) with replacement.

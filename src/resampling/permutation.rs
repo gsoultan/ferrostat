@@ -1,5 +1,6 @@
 //! Permutation tests.
 
+use super::parallel::{fill_blocks, Parallel, PARALLEL_MIN_WORK};
 use super::{grow, nan_statistic, Workspace};
 use crate::error::{check_data, check_same_len, invalid, Result, StatError};
 use crate::random::Rng;
@@ -66,10 +67,26 @@ pub struct PermutationResult {
 pub fn permutation_test_two_sample<F>(
     x: &[f64],
     y: &[f64],
+    statistic: F,
+    config: &PermutationConfig,
+    rng: &mut Rng,
+    ws: &mut Workspace,
+) -> Result<PermutationResult>
+where
+    F: FnMut(&mut [f64], &mut [f64]) -> f64,
+{
+    two_sample_impl(x, y, statistic, config, rng, ws, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn two_sample_impl<F>(
+    x: &[f64],
+    y: &[f64],
     mut statistic: F,
     config: &PermutationConfig,
     rng: &mut Rng,
     ws: &mut Workspace,
+    par: Option<&dyn RandomFill>,
 ) -> Result<PermutationResult>
 where
     F: FnMut(&mut [f64], &mut [f64]) -> f64,
@@ -109,12 +126,9 @@ where
         }
     } else {
         let key = rng.next_u64();
-        for (i, slot) in dist.iter_mut().enumerate() {
-            let mut r = Rng::stream(key, i as u64);
-            load_pool(pool, x, y);
-            partial_shuffle(pool, nx, &mut r);
-            let (px, py) = pool.split_at_mut(nx);
-            *slot = checked(statistic(px, py))?;
+        match par {
+            Some(p) => p.fill(Kind::TwoSample, x, y, key, dist, &mut ws.par)?,
+            None => two_sample_block(x, y, key, 0, dist, pool, &mut statistic)?,
         }
     }
     ws.dist_len = null_size;
@@ -133,10 +147,26 @@ where
 pub fn permutation_test_paired<F>(
     x: &[f64],
     y: &[f64],
+    statistic: F,
+    config: &PermutationConfig,
+    rng: &mut Rng,
+    ws: &mut Workspace,
+) -> Result<PermutationResult>
+where
+    F: FnMut(&mut [f64], &mut [f64]) -> f64,
+{
+    paired_impl(x, y, statistic, config, rng, ws, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paired_impl<F>(
+    x: &[f64],
+    y: &[f64],
     mut statistic: F,
     config: &PermutationConfig,
     rng: &mut Rng,
     ws: &mut Workspace,
+    par: Option<&dyn RandomFill>,
 ) -> Result<PermutationResult>
 where
     F: FnMut(&mut [f64], &mut [f64]) -> f64,
@@ -154,7 +184,13 @@ where
     grow(&mut ws.b, n);
     grow(&mut ws.dist, null_size);
     ws.dist_len = 0;
-    let Workspace { a, b, dist, .. } = &mut *ws;
+    let Workspace {
+        a,
+        b,
+        dist,
+        par: par_slots,
+        ..
+    } = &mut *ws;
     let a = a.get_mut(..n).ok_or(StatError::EmptyInput)?;
     let b = b.get_mut(..n).ok_or(StatError::EmptyInput)?;
     let dist = dist.get_mut(..null_size).ok_or(StatError::EmptyInput)?;
@@ -176,22 +212,9 @@ where
         }
     } else {
         let key = rng.next_u64();
-        for (i, slot) in dist.iter_mut().enumerate() {
-            let mut r = Rng::stream(key, i as u64);
-            a.copy_from_slice(x);
-            b.copy_from_slice(y);
-            for (ca, cb) in a.chunks_mut(64).zip(b.chunks_mut(64)) {
-                let bits = r.next_u64();
-                for (k, (ai, bi)) in ca.iter_mut().zip(cb.iter_mut()).enumerate() {
-                    // Branch-free conditional swap.
-                    let m = 0u64.wrapping_sub((bits >> k) & 1);
-                    let (ua, ub) = (ai.to_bits(), bi.to_bits());
-                    let d = (ua ^ ub) & m;
-                    *ai = f64::from_bits(ua ^ d);
-                    *bi = f64::from_bits(ub ^ d);
-                }
-            }
-            *slot = checked(statistic(a, b))?;
+        match par {
+            Some(p) => p.fill(Kind::Paired, x, y, key, dist, par_slots)?,
+            None => paired_block(x, y, key, 0, dist, a, b, &mut statistic)?,
         }
     }
     ws.dist_len = null_size;
@@ -225,10 +248,26 @@ where
 pub fn permutation_test_correlation<F>(
     x: &[f64],
     y: &[f64],
+    statistic: F,
+    config: &PermutationConfig,
+    rng: &mut Rng,
+    ws: &mut Workspace,
+) -> Result<PermutationResult>
+where
+    F: FnMut(&mut [f64], &mut [f64]) -> f64,
+{
+    correlation_impl(x, y, statistic, config, rng, ws, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn correlation_impl<F>(
+    x: &[f64],
+    y: &[f64],
     mut statistic: F,
     config: &PermutationConfig,
     rng: &mut Rng,
     ws: &mut Workspace,
+    par: Option<&dyn RandomFill>,
 ) -> Result<PermutationResult>
 where
     F: FnMut(&mut [f64], &mut [f64]) -> f64,
@@ -245,7 +284,12 @@ where
     grow(&mut ws.dist, null_size);
     ws.dist_len = 0;
     let Workspace {
-        a, b, dist, idx, ..
+        a,
+        b,
+        dist,
+        idx,
+        par: par_slots,
+        ..
     } = &mut *ws;
     let a = a.get_mut(..n).ok_or(StatError::EmptyInput)?;
     let b = b.get_mut(..n).ok_or(StatError::EmptyInput)?;
@@ -296,12 +340,9 @@ where
         }
     } else {
         let key = rng.next_u64();
-        for (i, slot) in dist.iter_mut().enumerate() {
-            let mut r = Rng::stream(key, i as u64);
-            a.copy_from_slice(x);
-            b.copy_from_slice(y);
-            r.shuffle(b);
-            *slot = checked(statistic(a, b))?;
+        match par {
+            Some(p) => p.fill(Kind::Correlation, x, y, key, dist, par_slots)?,
+            None => correlation_block(x, y, key, 0, dist, a, b, &mut statistic)?,
         }
     }
     ws.dist_len = null_size;
@@ -312,6 +353,226 @@ where
         exact_size.is_some(),
         config.alternative,
     ))
+}
+
+/// Which random rearrangement a block draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    TwoSample,
+    Paired,
+    Correlation,
+}
+
+/// Null values for random reassignments `start..start + out.len()` of the
+/// pooled `x` and `y` into groups of the original sizes.
+#[inline]
+fn two_sample_block<F>(
+    x: &[f64],
+    y: &[f64],
+    key: u64,
+    start: usize,
+    out: &mut [f64],
+    pool: &mut [f64],
+    stat: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut [f64], &mut [f64]) -> f64,
+{
+    let nx = x.len();
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut r = Rng::stream(key, (start + i) as u64);
+        load_pool(pool, x, y);
+        partial_shuffle(pool, nx, &mut r);
+        let (px, py) = pool.split_at_mut(nx);
+        *slot = checked(stat(px, py))?;
+    }
+    Ok(())
+}
+
+/// Null values for random within-pair swaps `start..start + out.len()`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn paired_block<F>(
+    x: &[f64],
+    y: &[f64],
+    key: u64,
+    start: usize,
+    out: &mut [f64],
+    a: &mut [f64],
+    b: &mut [f64],
+    stat: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut [f64], &mut [f64]) -> f64,
+{
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut r = Rng::stream(key, (start + i) as u64);
+        a.copy_from_slice(x);
+        b.copy_from_slice(y);
+        for (ca, cb) in a.chunks_mut(64).zip(b.chunks_mut(64)) {
+            let bits = r.next_u64();
+            for (k, (ai, bi)) in ca.iter_mut().zip(cb.iter_mut()).enumerate() {
+                // Branch-free conditional swap.
+                let m = 0u64.wrapping_sub((bits >> k) & 1);
+                let (ua, ub) = (ai.to_bits(), bi.to_bits());
+                let d = (ua ^ ub) & m;
+                *ai = f64::from_bits(ua ^ d);
+                *bi = f64::from_bits(ub ^ d);
+            }
+        }
+        *slot = checked(stat(a, b))?;
+    }
+    Ok(())
+}
+
+/// Null values for random re-pairings `start..start + out.len()`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn correlation_block<F>(
+    x: &[f64],
+    y: &[f64],
+    key: u64,
+    start: usize,
+    out: &mut [f64],
+    a: &mut [f64],
+    b: &mut [f64],
+    stat: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut [f64], &mut [f64]) -> f64,
+{
+    for (i, slot) in out.iter_mut().enumerate() {
+        let mut r = Rng::stream(key, (start + i) as u64);
+        a.copy_from_slice(x);
+        b.copy_from_slice(y);
+        r.shuffle(b);
+        *slot = checked(stat(a, b))?;
+    }
+    Ok(())
+}
+
+/// Fills a random null distribution in parallel.
+trait RandomFill {
+    fn fill(
+        &self,
+        kind: Kind,
+        x: &[f64],
+        y: &[f64],
+        key: u64,
+        dist: &mut [f64],
+        slots: &mut Vec<std::sync::Mutex<super::parallel::Slot>>,
+    ) -> Result<()>;
+}
+
+struct ParPerm<'a, F> {
+    exec: &'a dyn Parallel,
+    stat: &'a F,
+}
+
+impl<F> RandomFill for ParPerm<'_, F>
+where
+    F: Fn(&mut [f64], &mut [f64]) -> f64 + Sync,
+{
+    fn fill(
+        &self,
+        kind: Kind,
+        x: &[f64],
+        y: &[f64],
+        key: u64,
+        dist: &mut [f64],
+        slots: &mut Vec<std::sync::Mutex<super::parallel::Slot>>,
+    ) -> Result<()> {
+        let (nx, ny) = (x.len(), y.len());
+        let kernel = |start: usize, out: &mut [f64], scratch: &mut [f64]| {
+            let mut stat = |p: &mut [f64], q: &mut [f64]| (self.stat)(p, q);
+            match kind {
+                Kind::TwoSample => two_sample_block(x, y, key, start, out, scratch, &mut stat),
+                Kind::Paired => {
+                    let (a, b) = scratch.split_at_mut(nx);
+                    paired_block(x, y, key, start, out, a, b, &mut stat)
+                }
+                Kind::Correlation => {
+                    let (a, b) = scratch.split_at_mut(nx);
+                    correlation_block(x, y, key, start, out, a, b, &mut stat)
+                }
+            }
+        };
+        fill_blocks(self.exec, slots, nx + ny, dist, &kernel)
+    }
+}
+
+/// Whether the parallel path is worth taking: more than one thread, a
+/// random (not exact) test, and enough work to pay for waking threads.
+fn parallel_fill<'a, F>(
+    exec: &'a dyn Parallel,
+    stat: &'a F,
+    config: &PermutationConfig,
+    n: usize,
+) -> Option<ParPerm<'a, F>> {
+    (exec.max_threads() > 1 && config.n_resamples.saturating_mul(n) >= PARALLEL_MIN_WORK)
+        .then_some(ParPerm { exec, stat })
+}
+
+/// [`permutation_test_two_sample`] with the random rearrangements spread
+/// over the threads of `exec`.
+///
+/// Bit-identical to the serial function with the same seed, for any thread
+/// count. Exact tests, and jobs below [`PARALLEL_MIN_WORK`] drawn values,
+/// run on the calling thread. After the first call of a given size and
+/// thread count, calls never allocate.
+pub fn permutation_test_two_sample_par<F>(
+    x: &[f64],
+    y: &[f64],
+    statistic: F,
+    config: &PermutationConfig,
+    rng: &mut Rng,
+    ws: &mut Workspace,
+    exec: &dyn Parallel,
+) -> Result<PermutationResult>
+where
+    F: Fn(&mut [f64], &mut [f64]) -> f64 + Sync,
+{
+    let par = parallel_fill(exec, &statistic, config, x.len() + y.len());
+    let par = par.as_ref().map(|p| p as &dyn RandomFill);
+    two_sample_impl(x, y, |a, b| statistic(a, b), config, rng, ws, par)
+}
+
+/// [`permutation_test_paired`] on several threads; see
+/// [`permutation_test_two_sample_par`].
+pub fn permutation_test_paired_par<F>(
+    x: &[f64],
+    y: &[f64],
+    statistic: F,
+    config: &PermutationConfig,
+    rng: &mut Rng,
+    ws: &mut Workspace,
+    exec: &dyn Parallel,
+) -> Result<PermutationResult>
+where
+    F: Fn(&mut [f64], &mut [f64]) -> f64 + Sync,
+{
+    let par = parallel_fill(exec, &statistic, config, 2 * x.len());
+    let par = par.as_ref().map(|p| p as &dyn RandomFill);
+    paired_impl(x, y, |a, b| statistic(a, b), config, rng, ws, par)
+}
+
+/// [`permutation_test_correlation`] on several threads; see
+/// [`permutation_test_two_sample_par`].
+pub fn permutation_test_correlation_par<F>(
+    x: &[f64],
+    y: &[f64],
+    statistic: F,
+    config: &PermutationConfig,
+    rng: &mut Rng,
+    ws: &mut Workspace,
+    exec: &dyn Parallel,
+) -> Result<PermutationResult>
+where
+    F: Fn(&mut [f64], &mut [f64]) -> f64 + Sync,
+{
+    let par = parallel_fill(exec, &statistic, config, 2 * x.len());
+    let par = par.as_ref().map(|p| p as &dyn RandomFill);
+    correlation_impl(x, y, |a, b| statistic(a, b), config, rng, ws, par)
 }
 
 fn check_config(config: &PermutationConfig) -> Result<()> {

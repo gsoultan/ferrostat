@@ -23,6 +23,17 @@
 //! backend run resamples as independent tasks writing to fixed slots and
 //! still return bit-identical results.
 //!
+//! # Several threads
+//!
+//! Each function has a `_par` twin (for example [`bootstrap_par`]) that
+//! spreads the resamples over the threads of any runner implementing
+//! [`Parallel`], such as a looma thread pool. ferrostat itself depends on
+//! nothing; [`Serial`] is the built-in single-threaded runner. Each thread
+//! fills a fixed block of resamples with its own reusable scratch, so the
+//! results are bit-identical to the serial functions for any thread count,
+//! and warmed-up calls never allocate. Jobs smaller than
+//! [`PARALLEL_MIN_WORK`] drawn values stay on the calling thread.
+//!
 //! # Example
 //!
 //! ```
@@ -45,18 +56,24 @@
 //! ```
 
 mod bootstrap;
+mod parallel;
 mod permutation;
 
 pub use bootstrap::{
-    bootstrap, bootstrap_paired, bootstrap_two_sample, jackknife, BootstrapConfig, BootstrapResult,
-    CiMethod, JackknifeResult,
+    bootstrap, bootstrap_paired, bootstrap_paired_par, bootstrap_par, bootstrap_two_sample,
+    bootstrap_two_sample_par, jackknife, BootstrapConfig, BootstrapResult, CiMethod,
+    JackknifeResult,
 };
+pub use parallel::{Parallel, Serial, PARALLEL_MIN_WORK};
 pub use permutation::{
-    permutation_test_correlation, permutation_test_paired, permutation_test_two_sample,
+    permutation_test_correlation, permutation_test_correlation_par, permutation_test_paired,
+    permutation_test_paired_par, permutation_test_two_sample, permutation_test_two_sample_par,
     PermutationConfig, PermutationResult,
 };
 
 pub use crate::Alternative;
+
+use std::sync::Mutex;
 
 use crate::error::{invalid, StatError};
 
@@ -68,7 +85,7 @@ use crate::error::{invalid, StatError};
 /// [`distribution`](Self::distribution) holds the bootstrap or permutation
 /// null distribution and [`jackknife_values`](Self::jackknife_values) the
 /// leave-one-out statistics, when the call computed them.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct Workspace {
     a: Vec<f64>,
     b: Vec<f64>,
@@ -77,6 +94,24 @@ pub struct Workspace {
     jack: Vec<f64>,
     jack_len: usize,
     idx: Vec<usize>,
+    /// Per-block scratch for the `_par` functions.
+    par: Vec<Mutex<parallel::Slot>>,
+}
+
+impl Clone for Workspace {
+    /// Clones the buffers; the parallel scratch starts empty again.
+    fn clone(&self) -> Self {
+        Self {
+            a: self.a.clone(),
+            b: self.b.clone(),
+            dist: self.dist.clone(),
+            dist_len: self.dist_len,
+            jack: self.jack.clone(),
+            jack_len: self.jack_len,
+            idx: self.idx.clone(),
+            par: Vec::new(),
+        }
+    }
 }
 
 impl Workspace {
@@ -97,6 +132,7 @@ impl Workspace {
             jack: vec![0.0; n_x.saturating_add(n_y)],
             jack_len: 0,
             idx: vec![0; big.saturating_mul(2)],
+            par: Vec::new(),
         }
     }
 
