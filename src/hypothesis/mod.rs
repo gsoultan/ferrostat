@@ -55,29 +55,37 @@
 
 mod anderson;
 mod anova;
+mod binom;
 mod chi2;
 mod fisher;
 mod kruskal;
 mod kolmogorov;
 mod ks;
+mod multitest;
+mod normality;
 mod rank;
 mod shapiro;
 mod ttest;
 mod twoway;
+mod variance;
 
 pub use crate::alternative::Alternative;
 pub use anderson::{anderson, anderson_with, Anderson, AndersonDist};
 pub use anova::{f_oneway, Anova};
+pub use binom::{binomtest, BinomTest, ProportionCi};
 pub use chi2::{chi2_contingency, chi2_contingency_with, chisquare, expected_freq, ChiSquareTest};
 pub use fisher::{fisher_exact, odds_ratio, FisherExact, OddsRatio, OddsRatioKind, Table2x2};
 pub use kolmogorov::{kolmogorov_sf, kolmogorov_smirnov_sf, smirnov_sf};
 pub use kruskal::{friedmanchisquare, friedmanchisquare_with, kruskal, kruskal_with};
 pub use ks::{ks_1samp, ks_1samp_with, ks_2samp, ks_2samp_with, KsTest};
+pub use multitest::{adjust_pvalues, adjust_pvalues_with, PAdjust};
+pub use normality::{jarque_bera, kurtosistest, normaltest, skewtest, ZTest};
 pub use rank::{
     mannwhitneyu, mannwhitneyu_with, wilcoxon, wilcoxon_paired, wilcoxon_paired_with,
     wilcoxon_with, RankTest,
 };
 pub use shapiro::{shapiro, shapiro_with, Shapiro};
+pub use variance::{bartlett, fligner, fligner_with, levene, levene_with, Center, FTest};
 pub use twoway::{anova_twoway, anova_twoway_with, AnovaRow, SumSquares, TwoWayAnova};
 pub use ttest::{ttest_1samp, ttest_ind, ttest_rel, TTest, Variances};
 

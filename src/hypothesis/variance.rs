@@ -253,8 +253,8 @@ fn levene_impl<G: AsRef<[f64]>>(
 /// let b = [8.88, 8.95, 9.29, 9.44, 9.15, 9.58, 8.36, 9.18, 8.67, 9.05];
 /// let c = [8.95, 9.12, 8.95, 8.85, 9.03, 8.84, 9.07, 8.98, 8.86, 8.98];
 /// let r = fligner(&[&a[..], &b[..], &c[..]], Center::Median).unwrap();
-/// assert!((r.statistic - 10.80413870867336).abs() < 1e-10);
-/// assert!((r.p_value - 0.004510218021801791).abs() < 1e-12);
+/// assert!((r.statistic - 10.803687663522238).abs() < 1e-12);
+/// assert!((r.p_value - 0.00450826080004775).abs() < 1e-14);
 /// ```
 pub fn fligner<G: AsRef<[f64]>>(groups: &[G], center: Center) -> Result<ChiSquareTest> {
     fligner_impl(groups, center, &mut StackScratch::new())
