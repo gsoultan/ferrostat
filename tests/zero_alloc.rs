@@ -258,3 +258,74 @@ fn hypothesis_tests_never_allocate() {
     let _ = run(&mut ws);
     assert_eq!(allocations(|| run(&mut ws)), 0);
 }
+
+#[test]
+fn ml_prediction_never_allocates() {
+    use ferrostat::linalg::Matrix;
+    use ferrostat::ml::*;
+    use ferrostat::preprocessing::StandardScaler;
+
+    // Big enough that prediction runs on several threads, plus a tiny
+    // batch that stays on this one.
+    for n in [5, 40_000] {
+        let x = Matrix::from_vec(n, 4, data(n * 4)).unwrap();
+        let mut y: Vec<usize> = (0..n)
+            .map(|i| usize::from(x[(i, 0)] + x[(i, 1)] > 0.0) + usize::from(x[(i, 2)] > 1.0))
+            .collect();
+        y[..3].copy_from_slice(&[0, 1, 2]); // every class present
+        let t: Vec<f64> = (0..n).map(|i| x[(i, 0)] * 2.0 - x[(i, 3)]).collect();
+        let mut labels = vec![0usize; n];
+        let mut values = vec![0.0; n];
+        let mut proba = Matrix::zeros(n, 3);
+        let mut dist = Matrix::zeros(n, 3);
+        let mut scaled = Matrix::zeros(n, 4);
+
+        let lin = LinearRegression::new().l1(0.01).fit(&x, &t).unwrap();
+        let log = LogisticRegression::new().l2(0.01).fit(&x, &y).unwrap();
+        let gnb = GaussianNb::new().fit(&x, &y).unwrap();
+        let bnb = BernoulliNb::new().fit(&x, &y).unwrap();
+        let km = KMeans::new(3).fit(&x, &mut Rng::seed_from_u64(1)).unwrap();
+        let scaler = StandardScaler::new().fit(&x).unwrap();
+        let knn_n = n.min(2_000);
+        let small = Matrix::from_vec(knn_n, 4, x.as_slice()[..knn_n * 4].to_vec()).unwrap();
+        let knn = KnnClassifier::new().k(5).fit(&small, &y[..knn_n]).unwrap();
+        let knr = KnnRegressor::new().k(5).fit(&small, &t[..knn_n]).unwrap();
+
+        let mut run = || {
+            lin.predict_into(&x, &mut values).unwrap();
+            log.predict_into(&x, &mut labels).unwrap();
+            log.predict_proba_into(&x, &mut proba).unwrap();
+            gnb.predict_into(&x, &mut labels).unwrap();
+            gnb.predict_proba_into(&x, &mut proba).unwrap();
+            bnb.predict_proba_into(&x, &mut proba).unwrap();
+            km.predict_into(&x, &mut labels).unwrap();
+            km.transform_into(&x, &mut dist).unwrap();
+            scaler.transform_into(&x, &mut scaled).unwrap();
+            knn.predict_into(&x, &mut labels).unwrap();
+            knn.predict_proba_into(&x, &mut proba).unwrap();
+            knr.predict_into(&x, &mut values).unwrap();
+        };
+        run(); // warm up the thread pool
+        assert_eq!(allocations(&mut run), 0, "n = {n}");
+    }
+}
+
+#[test]
+fn metrics_never_allocate() {
+    use ferrostat::metrics::{self as m, Average};
+    let t: Vec<usize> = (0..10_000).map(|i| i % 3).collect();
+    let p: Vec<usize> = (0..10_000).map(|i| (i * 7) % 3).collect();
+    let b: Vec<usize> = (0..10_000).map(|i| i % 2).collect();
+    let s = data(10_000);
+    let mut scratch = vec![0usize; 10_000];
+    let mut cm = vec![0u64; 9];
+    assert_no_alloc!(
+        m::accuracy(&t, &p),
+        m::precision_recall_f1(&t, &p, Average::Macro),
+        m::precision_recall_f1(&t, &p, Average::Weighted),
+        m::confusion_matrix_into(&t, &p, 3, &mut cm),
+        m::roc_auc_with(&b, &s, &mut scratch),
+        m::mae(&s, &s),
+        m::r2(&s, &s),
+    );
+}

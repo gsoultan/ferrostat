@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased: machine learning, phase 1
+
+### New modules
+
+- `ml`: `LinearRegression` (OLS, Ridge, Lasso, Elastic Net), `LogisticRegression`
+  (binary and multinomial, L1/L2, `Solver::{Auto, Newton, ProximalGradient}`),
+  `GaussianNb`, `MultinomialNb`, `BernoulliNb`, `KnnClassifier`, `KnnRegressor`
+  (Euclidean, Manhattan, Chebyshev, Minkowski; uniform or distance weights),
+  `KMeans` (greedy k-means++, Hamerly-accelerated Lloyd, `n_init`). Traits
+  `Predict`, `PredictProba`, `Transform`, each with an allocation-free
+  `*_into` form.
+- `metrics`: accuracy, confusion matrix, precision/recall/F1 with binary,
+  macro, micro and weighted averages, log loss, ROC AUC, MAE, MSE, RMSE, R².
+- `preprocessing`: `StandardScaler`, `MinMaxScaler`, `train_test_split`,
+  `k_fold`, `stratified_k_fold`, `take_rows`.
+
+### Dependency and toolchain
+
+- ferrostat now depends on [looma](https://crates.io/crates/looma) 0.2 (the
+  one approved dependency) for multi-core loops, which raises the minimum
+  Rust version to 1.100.
+
+
 ## Unreleased: high precision
 
 ### Arbitrary precision (`bigfloat` feature, off by default, pure std)

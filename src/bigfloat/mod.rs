@@ -395,9 +395,8 @@ impl<const L: usize> BigFloat<L> {
         let mut x = [0u64; BUF];
         x[2..n].copy_from_slice(&a.mant);
         let mut y = [0u64; BUF];
-        let sticky;
         let total_bits = 64 * n as u64;
-        if shift < total_bits {
+        let sticky = if shift < total_bits {
             let limbs = (shift / 64) as usize;
             let bits = (shift % 64) as u32;
             // y = b.mant placed at limbs 2..n, then shifted right by `shift`.
@@ -415,11 +414,11 @@ impl<const L: usize> BigFloat<L> {
             }
             // Bits shifted out of the frame.
             let lost_limbs = limbs.min(n);
-            sticky = src[..lost_limbs].iter().any(|&w| w != 0)
-                || (bits != 0 && limbs < n && src[limbs] << (64 - bits) != 0);
+            src[..lost_limbs].iter().any(|&w| w != 0)
+                || (bits != 0 && limbs < n && src[limbs] << (64 - bits) != 0)
         } else {
-            sticky = true;
-        }
+            true
+        };
         if a.neg == b.neg {
             let mut carry = 0u64;
             for i in 0..n {

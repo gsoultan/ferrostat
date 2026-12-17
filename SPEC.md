@@ -9,7 +9,7 @@ A **pure Rust** statistics and machine learning library for Rust applications:
 - **From scratch.** All the math is implemented in this crate: no `faer`, `nalgebra` or `statrs`.
 - **No Python bindings.** The library is for Rust applications. Python appears only as a test oracle (SciPy, NumPy, mpmath) that generates reference values; none of it ships.
 - **Complete.** It should cover everything a standard statistics library offers, the way SciPy's `stats` module and R's base `stats` package do. It uses Rust's full standard library (no `no_std` restriction).
-- **Out of scope:** deep learning (neural networks need their own library) and plotting (that belongs in a crate like `plotters`).
+- **Machine learning parity with mimir.** Every algorithm in the mimir Go framework, deep learning included, is in scope (decision of 2026-12-17; roadmap in the project's `mimir-parity/ROADMAP.md`). Plotting stays out of scope.
 
 ## Design rules
 
@@ -20,9 +20,9 @@ A **pure Rust** statistics and machine learning library for Rust applications:
 - **Builders for configuration**, then `fit`, then `predict`/`transform` (traits `Fit`, `Predict`, `Transform`).
 - **Rich results.** Tests and models return result structs (statistic, p-value, degrees of freedom, confidence interval) that implement `Display`, not bare floats.
 - **Reproducible randomness.** The crate has its own seedable RNG; anything random takes it explicitly.
-- **Zero dependencies, always.** No third-party crates: not as dependencies, optional features, dev-dependencies, tests or benchmarks. Everything needed is built on `std`:
+- **Only approved dependencies.** No third-party crate unless the maintainer names it. The one approved crate is [looma](https://crates.io/crates/looma), a zero-allocation data-parallel runtime with no dependencies of its own; it is always on and runs every multi-core loop. Everything else is built on `std`:
   - Saving and loading trained models uses a small versioned format of our own.
-  - Multi-core training for forests, k-NN and cross-validation uses `std::thread::scope`, behind a `parallel` cargo feature that is off by default.
+- **Performance contract.** Prediction, transforms and metrics have allocation-free `*_into` forms; fits allocate their buffers once and nothing per iteration; parallel sums use a fixed block order, so results are bit-identical on any number of threads; every iterative algorithm has an iteration cap and reports `NoConvergence` instead of hanging.
 - **Trustworthy numbers.** Every function is checked against reference values in the test suite.
 
 ## Usage sketch
@@ -111,8 +111,10 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 ### 5. Regression and statistical models (v0.4)
 
 - [ ] OLS with a full summary: coefficients, standard errors, t, p, confidence intervals, R², adjusted R², F-statistic, AIC, BIC.
-- [ ] Weighted least squares, polynomial regression, Ridge, Lasso, Elastic Net.
-- [ ] Logistic regression and GLMs (Poisson, Gamma, Binomial families).
+- [x] Ridge, Lasso, Elastic Net (`ml::LinearRegression`).
+- [ ] Weighted least squares, polynomial regression.
+- [x] Logistic regression, binary and multinomial, L1/L2 (`ml::LogisticRegression`).
+- [ ] GLMs (Poisson, Gamma, Binomial families).
 - [ ] Diagnostics: residuals, leverage, Cook's distance, VIF, Durbin-Watson.
 
 ### 6. Time series and density estimation (v0.5)
@@ -124,12 +126,17 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 
 ### 7. Machine learning (v0.6+)
 
-- [ ] Supervised: k-NN, Gaussian/Multinomial/Bernoulli Naive Bayes, decision tree, random forest, gradient boosting, linear SVM.
-- [ ] Unsupervised: k-means++, DBSCAN, hierarchical clustering, Gaussian mixture models, PCA.
-- [ ] Preprocessing: scalers, one-hot encoding, train/test split.
-- [ ] Model selection: k-fold and stratified cross-validation, grid search.
-- [ ] Metrics: confusion matrix, precision, recall, F1, ROC-AUC, log-loss, MSE, MAE, R².
-- [ ] Model save/load in our own format, and `std::thread::scope` parallelism behind a `parallel` feature.
+- [x] Supervised: k-NN, Gaussian/Multinomial/Bernoulli Naive Bayes.
+- [ ] Supervised: decision tree, random forest, gradient boosting, linear SVM.
+- [x] Unsupervised: k-means (greedy k-means++, Hamerly-accelerated Lloyd).
+- [ ] Unsupervised: DBSCAN, hierarchical clustering, Gaussian mixture models, PCA.
+- [x] Preprocessing: standard and min-max scalers, train/test split.
+- [ ] Preprocessing: one-hot encoding.
+- [x] Model selection: k-fold and stratified k-fold.
+- [ ] Model selection: grid search.
+- [x] Metrics: confusion matrix, precision, recall, F1, ROC-AUC, log-loss, MSE, MAE, R².
+- [x] Multi-core fitting and prediction on looma.
+- [ ] Model save/load in our own format.
 
 ### 8. Numerical foundation (v0.1, public)
 
@@ -146,7 +153,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 | Matrix multiply | Row-major storage, `i-k-j` loop order |
 | General solve | LU with partial pivoting |
 | SPD solve (Ridge, IRLS) | Cholesky |
-| Least squares | Householder QR (never forms XᵀX) |
+| Least squares | Corrected semi-normal equations (parallel Gram + Cholesky + refinement from the rows); Householder QR when cond(XᵀX) > 1e8 |
 | Symmetric eigen (PCA) | Cyclic Jacobi |
 | RNG | xoshiro256**, seeded by splitmix64; Box–Muller normals; Marsaglia–Tsang gamma |
 | ln Γ | Lanczos (g = 7, n = 9) |
@@ -155,10 +162,10 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 | Inverse CDFs | Newton steps safeguarded by bisection |
 | Variance | Corrected two-pass in batch; Welford (with higher moments) when streaming |
 | Quantiles | Hyndman & Fan types 1–9, default type 7 |
-| Logistic regression | IRLS (Newton), log-sum-exp for stability |
-| Lasso | Coordinate descent with soft-thresholding |
+| Logistic regression | Newton (IRLS) / proximal Newton with coordinate descent for L1; FISTA beyond 1 000 parameters; log-sum-exp for stability |
+| Lasso | Coordinate descent with soft-thresholding on the Gram matrix |
 | Decision tree | Sort each feature once, sweep split points with running counts |
-| k-means | k-means++ initialization, Lloyd iterations |
+| k-means | Greedy k-means++ initialization, Lloyd iterations accelerated by Hamerly's bounds |
 
 ## Milestones
 

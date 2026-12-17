@@ -1,10 +1,10 @@
 # ferrostat
 
-Statistics and machine learning for Rust, written from scratch with zero dependencies.
+Statistics and machine learning for Rust, written from scratch, with one dependency (looma, for multi-core loops).
 
 ferrostat aims to cover what a standard statistics library offers, in the spirit of SciPy's `stats` module and R's base `stats` package, plus core machine learning, as a native Rust crate for Rust applications. The full scope and milestones are in [SPEC.md](SPEC.md).
 
-> **Status:** v0.1 in progress. The numerical foundation and descriptive statistics are implemented and tested. Distributions, hypothesis tests, regression and machine learning come in later milestones.
+> **Status:** v0.1 in progress. The numerical foundation, descriptive statistics, distributions, hypothesis tests, resampling and the first machine learning estimators are implemented and tested. The rest of mimir's algorithms, deep learning included, follow in later milestones.
 
 ## Example
 
@@ -42,6 +42,27 @@ let p = ferrostat::special::gamma_p(2.5, 1.0)?; // regularized incomplete gamma
 | `descriptive` | Arithmetic, geometric, harmonic, weighted and trimmed means; median (low, high, grouped); mode and multimode; variance, standard deviation, range, IQR, MAD, CV, SEM; all 9 quantile definitions and percentile rank; moments, skewness and kurtosis (biased and unbiased); z-scores; covariance, Pearson, Spearman and Kendall τ-b; covariance and correlation matrices; frequency tables, histograms (Sturges, Scott, Freedman–Diaconis), entropy; `describe`; `OnlineStats` |
 | `bigfloat` (feature) | `BigFloat<L>`: arbitrary-precision binary floating point with a `64·L`-bit significand (`F128`, `F256`, `F512`, `F1024`), `Copy` and allocation-free. Correctly rounded `+ − × ÷` and conversions; `sqrt`, `exp`, `ln`, `pow`, trigonometric and hyperbolic functions, π and ln 2 to within a few units in the last place; decimal parsing and printing; plus gamma, ln-gamma, digamma, trigamma, beta, erf/erfc, regularized incomplete gamma and beta, and all their inverses |
 
+## Machine learning
+
+```rust
+use ferrostat::linalg::Matrix;
+use ferrostat::ml::{LogisticRegression, Predict, PredictProba};
+use ferrostat::metrics;
+
+let model = LogisticRegression::new().l2(1e-3).fit(&x_train, &y_train)?;
+let mut labels = vec![0; x_test.rows()];
+model.predict_into(&x_test, &mut labels)?;        // no allocation, all cores
+let accuracy = metrics::accuracy(&y_test, &labels)?;
+```
+
+| Module | Contents |
+|---|---|
+| `ml` | `LinearRegression` (OLS, Ridge, Lasso, Elastic Net), `LogisticRegression` (binary and multinomial, L1/L2; Newton, proximal Newton or FISTA), Gaussian, multinomial and Bernoulli naive Bayes, k-NN classifier and regressor, k-means (k-means++, Hamerly-accelerated) |
+| `metrics` | accuracy, confusion matrix, precision/recall/F1 (binary, macro, micro, weighted), log loss, ROC AUC, MAE, MSE, RMSE, R² |
+| `preprocessing` | standard and min-max scalers, train/test split, k-fold and stratified k-fold |
+
+Every estimator is checked against the exact optimum it claims (normal equations, KKT conditions, zero gradients). Prediction has allocation-free `*_into` forms, every loop over rows runs on all cores through [looma](https://crates.io/crates/looma), and parallel sums are combined in a fixed order, so results are bit-identical whatever the thread count. On a 4-core VM with one million rows of 20 features: OLS fits in 0.13 s, Elastic Net in 0.12 s, binary logistic regression in 0.8 s, and predictions run at 16 to 20 million rows per second.
+
 ## Arbitrary precision
 
 When `f64` runs out of digits (far tails, huge parameters, exact test oracles), enable the `bigfloat` feature:
@@ -68,7 +89,7 @@ The feature is pure Rust with no dependencies and is off by default, so it costs
 - **Plain inputs.** Functions take `&[f64]`, so they work with whatever data the application already has.
 - **Reproducible randomness.** Anything random takes an explicit `Rng`, so the same seed gives the same result.
 - **Fast and allocation-free on hot paths.** Reductions never allocate; order statistics use `O(n)` selection with stack scratch for small inputs, and `*_in_place` / `*_sorted` forms avoid copies entirely. A counting-allocator test enforces this.
-- **Zero dependencies.** No third-party crates, not even for tests or benchmarks. All the math is written from scratch. Parallel training will use `std::thread` behind an opt-in feature, and model save/load will use a format of our own.
+- **One approved dependency.** The only crate ferrostat uses is [looma](https://crates.io/crates/looma), a zero-allocation data-parallel runtime with no dependencies of its own, for multi-core loops. All the math is written from scratch, and model save/load will use a format of our own.
 - **Checked against exact references.** Every expected value in the test suite is computed at 512 bits with ferrostat's own arbitrary-precision arithmetic and rounded once to `f64`, so the tests hold the correctly rounded answers. The generator is pure Rust; no Python or third-party tool is involved.
 
 ## Development

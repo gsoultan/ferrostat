@@ -231,7 +231,7 @@ pub fn ln_gamma(x: f64) -> f64 {
     if x.abs() < 1e-8 {
         // Γ(x) = 1/x − γ + O(x), so ln|Γ(x)| = −ln|x| − γx + O(x²). Needed
         // for subnormal x, where π / sin(πx) below would overflow.
-        return -x.abs().ln() - 0.577_215_664_901_532_9 * x;
+        return -x.abs().ln() - std::f64::consts::EULER_GAMMA * x;
     }
     if x < 0.5 {
         // Reflection: ln|Γ(x)| = ln(π / |sin(πx)|) − ln|Γ(1 − x)|.
