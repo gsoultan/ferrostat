@@ -328,6 +328,18 @@ fn ml_prediction_never_allocates() {
             .fit(&tx, &st, &se, &mut r)
             .unwrap();
         let mut curves = Matrix::zeros(n, cox.event_times().len());
+        let als = ferrostat::recommend::Als::new(8)
+            .fit(
+                50,
+                40,
+                &[0, 1, 2, 3, 49],
+                &[0, 1, 2, 3, 39],
+                &[1.0; 5],
+                &mut r,
+            )
+            .unwrap();
+        let mut item_scores = vec![0.0; 40];
+        let mut top = [0usize; 5];
 
         let mut run = || {
             lin.predict_into(&x, &mut values).unwrap();
@@ -364,6 +376,9 @@ fn ml_prediction_never_allocates() {
             cox.survival_function_into(&x, &mut curves).unwrap();
             rsf.predict_into(&x, &mut values).unwrap();
             rsf.cumulative_hazard_into(&x, &mut curves).unwrap();
+            als.recommend_into(3, &[1, 2], &mut item_scores, &mut top)
+                .unwrap();
+            als.similar_into(3, &mut item_scores, &mut top).unwrap();
         };
         run(); // warm up the thread pool
         assert_eq!(allocations(&mut run), 0, "n = {n}");

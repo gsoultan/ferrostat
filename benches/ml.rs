@@ -172,6 +172,50 @@ fn main() {
         });
     }
 
+    // Recommendations: 1M implicit events of 100 000 users on 20 000
+    // items; association rules on 1M baskets of 1 000 items.
+    let mut er = Rng::seed_from_u64(9);
+    let events = ROWS;
+    let (n_users, n_items) = (100_000.min(ROWS), 20_000.min(ROWS));
+    let mut eu = vec![0usize; events];
+    let mut ei = vec![0usize; events];
+    let ev = vec![1.0; events];
+    for e in 0..events {
+        eu[e] = er.below(n_users as u64).unwrap_or(0) as usize;
+        // Popular items more often.
+        let a = er.below(n_items as u64).unwrap_or(0);
+        let c = er.below(n_items as u64).unwrap_or(0);
+        ei[e] = a.min(c) as usize;
+    }
+    b.run("als_32_factors_15_iters", events as u64, || {
+        ferrostat::recommend::Als::new(32).fit(
+            n_users,
+            n_items,
+            black_box(&eu),
+            &ei,
+            &ev,
+            &mut Rng::seed_from_u64(1),
+        )
+    });
+    let baskets: Vec<Vec<u32>> = (0..ROWS)
+        .map(|_| {
+            let len = 2 + er.below(12).unwrap_or(0) as usize;
+            (0..len)
+                .map(|_| {
+                    let a = er.below(1_000).unwrap_or(0);
+                    let c = er.below(1_000).unwrap_or(0);
+                    a.min(c) as u32
+                })
+                .collect()
+        })
+        .collect();
+    b.run("apriori_1k_items_support_0.001", rows, || {
+        ferrostat::rules::Apriori::new()
+            .min_support(0.001)
+            .min_confidence(0.1)
+            .fit(black_box(&baskets))
+    });
+
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
     let log = LogisticRegression::new().l2(1e-4).fit(&x, &y).ok();

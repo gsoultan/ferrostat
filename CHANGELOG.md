@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased: recommendations and association rules (phase 5)
+
+- `recommend::Als`: alternating least squares for implicit feedback
+  (Hu, Koren and Volinsky) or ratings (weighted-λ). Allocation-free
+  `recommend_into` and `similar_into`, plus `hit_rate`. 1M events in
+  4.2 s.
+- `rules::Apriori`: frequent itemsets and single-consequent rules with
+  support, confidence and lift. 1M baskets in 0.16 s.
+
 ## Unreleased: survival analysis (phase 5)
 
 - `survival::KaplanMeier` with Greenwood variance and log-log confidence

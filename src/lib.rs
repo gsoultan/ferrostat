@@ -103,7 +103,9 @@ pub mod ml;
 pub mod numeric;
 pub mod preprocessing;
 pub mod random;
+pub mod recommend;
 pub mod resampling;
+pub mod rules;
 pub mod special;
 pub mod survival;
 

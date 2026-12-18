@@ -65,6 +65,8 @@ ferrostat/
 ├── density        kernel density estimation
 ├── ml             supervised and unsupervised estimators
 ├── survival       Kaplan–Meier, concordance, Cox PH, random survival forests
+├── recommend      ALS matrix factorization (implicit and explicit feedback)
+├── rules          Apriori frequent itemsets and association rules
 ├── preprocessing  scalers, encoders, splitting
 ├── model_selection  cross-validation, grid search
 └── metrics        classification and regression metrics
@@ -141,6 +143,8 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [ ] Model selection: grid search.
 - [x] Metrics: confusion matrix, precision, recall, F1, ROC-AUC, log-loss, MSE, MAE, R².
 - [x] Survival analysis: Kaplan–Meier with Greenwood bands, Harrell's concordance, Cox proportional hazards (Efron ties), random survival forests.
+- [x] Recommendations: ALS matrix factorization (Hu–Koren–Volinsky implicit feedback; weighted-λ ratings).
+- [x] Association rules: Apriori with support, confidence and lift.
 - [x] Multi-core fitting and prediction on looma.
 - [ ] Model save/load in our own format.
 
@@ -179,6 +183,8 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 | Cox proportional hazards | Newton on the Efron partial likelihood over standardized columns, step halving; risk-set sums in two parallel passes (block totals, then each block from its prefix offset); Breslow baseline in Efron's form |
 | Random survival forest | randomForestSRC's rule: log-rank statistic over random cut points of √d random columns, Nelson–Aalen leaves, mortality as risk, out-of-bag concordance |
 | Concordance index | One sort and a Fenwick tree over risk ranks, exact integer counts: O(n log n) |
+| ALS | Exact per-row Cholesky solves; implicit feedback shares YᵀY (parallel Gram in fixed blocks) and adds only each row's extra confidence; events in CSR built by counting sort, duplicates summed |
+| Apriori | Dense renumbering of frequent items; pairs in a triangular count array; larger candidates in a sorted flat array, counted per basket by a prefix-pruned subset walk, in parallel blocks |
 | Isolation forest | Random subsamples of 256 rows, random feature and threshold per node, height limit ⌈log₂ ψ⌉ |
 | k-means | Greedy k-means++ initialization, Lloyd iterations accelerated by Hamerly's bounds |
 
