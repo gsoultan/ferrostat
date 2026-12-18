@@ -112,6 +112,7 @@ pub mod rules;
 pub mod special;
 pub mod survival;
 pub mod tensor;
+pub mod vision;
 
 pub use alternative::Alternative;
 pub use error::{Result, StatError};

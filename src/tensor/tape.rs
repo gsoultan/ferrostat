@@ -30,6 +30,10 @@ pub struct Conv2d {
     pub padding: (usize, usize),
     /// Spacing between kernel taps.
     pub dilation: (usize, usize),
+    /// Channel groups: input and output channels are split into this many
+    /// groups, each convolved on its own (`groups = channels` is a
+    /// depthwise convolution).
+    pub groups: usize,
 }
 
 impl Default for Conv2d {
@@ -38,7 +42,25 @@ impl Default for Conv2d {
             stride: (1, 1),
             padding: (0, 0),
             dilation: (1, 1),
+            groups: 1,
         }
+    }
+}
+
+impl Conv2d {
+    /// Stride `s` and padding `p` on both axes.
+    pub fn new(stride: usize, padding: usize) -> Self {
+        Self {
+            stride: (stride, stride),
+            padding: (padding, padding),
+            ..Self::default()
+        }
+    }
+
+    /// The same, in `groups` channel groups.
+    pub fn groups(mut self, groups: usize) -> Self {
+        self.groups = groups;
+        self
     }
 }
 
@@ -185,7 +207,17 @@ enum Op<T> {
         ids: usize,
     },
     LayerNorm(usize, T),
+    BatchNorm {
+        x: usize,
+        gamma: usize,
+        beta: usize,
+        /// Offset of the per-channel means and inverse deviations in
+        /// `consts`.
+        at: usize,
+        train: bool,
+    },
     Conv2d(usize, usize, Conv2d),
+    ConvT(usize, usize, Conv2d),
     MaxPool(usize, usize),
     AvgPool(usize, Pool2d),
 }
@@ -214,6 +246,8 @@ pub struct Tape<T: Float = f32> {
     /// Indices of `index_select`s and `cross_entropy`s, and the positions
     /// of pooling maxima.
     ids: Vec<usize>,
+    /// Per-channel statistics of batch norms.
+    consts: Vec<T>,
 }
 
 impl<T: Float> Default for Tape<T> {
@@ -502,6 +536,7 @@ impl<T: Float> Tape<T> {
             pool: Vec::new(),
             links: Vec::new(),
             ids: Vec::new(),
+            consts: Vec::new(),
         }
     }
 
@@ -726,6 +761,7 @@ impl<T: Float> Tape<T> {
         }
         self.links.clear();
         self.ids.clear();
+        self.consts.clear();
     }
 
     /// The number of values on the tape.
@@ -1282,36 +1318,228 @@ impl<T: Float> Tape<T> {
         Ok(self.push(s, out, Op::LayerNorm(a.0, eps), ng))
     }
 
+    /// Batch normalization of `x` (`[n, c, …]`) per channel, with scale
+    /// `gamma` and shift `beta` (`c` values each, any shape), fused into
+    /// one operation. With `fixed = Some((mean, var))` it normalizes by
+    /// those (evaluation); otherwise by the batch's own mean and biased
+    /// variance (training), which it writes to `batch` (`2c` values:
+    /// means, then variances) for running averages.
+    pub fn batch_norm(
+        &mut self,
+        x: Var,
+        gamma: Var,
+        beta: Var,
+        eps: f64,
+        fixed: Option<(&[f64], &[f64])>,
+        batch: &mut [f64],
+    ) -> Result<Var> {
+        let s = self.shape_of(x)?;
+        let (n, c) = match *s.dims() {
+            [n, c, ..] => (n, c),
+            _ => return Err(bad("batch_norm needs [n, c, …]")),
+        };
+        if self.shape_of(gamma)?.numel() != c || self.shape_of(beta)?.numel() != c {
+            return Err(mismatch(c, self.shape_of(gamma)?.numel()));
+        }
+        if !(eps >= 0.0 && eps.is_finite()) {
+            return Err(bad("eps must be finite and >= 0"));
+        }
+        let sp = s.numel().checked_div(n * c).unwrap_or(0);
+        let count = n * sp;
+        let train = fixed.is_none();
+        if train && count < 2 {
+            return Err(StatError::NotEnoughData {
+                needed: 2,
+                got: count,
+            });
+        }
+        if let Some((m, v)) = fixed {
+            if m.len() != c || v.len() != c {
+                return Err(mismatch(c, m.len()));
+            }
+        } else if batch.len() < 2 * c {
+            return Err(mismatch(2 * c, batch.len()));
+        }
+        let at = self.consts.len();
+        self.consts.resize(at + 2 * c, T::ZERO);
+        {
+            let xd = self.nodes[x.0].value.data();
+            let stats = &mut self.consts[at..at + 2 * c];
+            let (means, invs) = stats.split_at_mut(c);
+            match fixed {
+                Some((m, v)) => {
+                    for ch in 0..c {
+                        means[ch] = T::from_f64(m[ch]);
+                        invs[ch] = T::from_f64(1.0 / (v[ch] + eps).sqrt());
+                    }
+                }
+                None => {
+                    // Per-channel two-pass mean and variance, in f64.
+                    let inv_n = 1.0 / count as f64;
+                    for ch in 0..c {
+                        let mut sum = 0.0;
+                        for b in 0..n {
+                            let r = (b * c + ch) * sp;
+                            sum += xd[r..r + sp].iter().map(|v| v.to_f64()).sum::<f64>();
+                        }
+                        let mu = sum * inv_n;
+                        let mut ss = 0.0;
+                        for b in 0..n {
+                            let r = (b * c + ch) * sp;
+                            ss += xd[r..r + sp]
+                                .iter()
+                                .map(|v| (v.to_f64() - mu).powi(2))
+                                .sum::<f64>();
+                        }
+                        let var = ss * inv_n;
+                        batch[ch] = mu;
+                        batch[c + ch] = var;
+                        means[ch] = T::from_f64(mu);
+                        invs[ch] = T::from_f64(1.0 / (var + eps).sqrt());
+                    }
+                }
+            }
+        }
+        let mut out = self.take_dirty(s.numel())?;
+        {
+            let xd = self.nodes[x.0].value.data();
+            let (g, b) = (
+                self.nodes[gamma.0].value.data(),
+                self.nodes[beta.0].value.data(),
+            );
+            let st = &self.consts[at..at + 2 * c];
+            crate::ml::par::rows(&mut out, sp.max(1), 2 * sp, |first, block| {
+                for (r, o) in block.chunks_exact_mut(sp.max(1)).enumerate() {
+                    let row = first + r;
+                    let ch = row % c;
+                    let (mu, inv) = (st[ch], st[c + ch]);
+                    let (sc, sh) = (g[ch] * inv, b[ch] - g[ch] * inv * mu);
+                    for (y, &v) in o.iter_mut().zip(&xd[row * sp..(row + 1) * sp]) {
+                        *y = v * sc + sh;
+                    }
+                }
+            });
+        }
+        let ng = self.nodes[x.0].needs_grad
+            || self.nodes[gamma.0].needs_grad
+            || self.nodes[beta.0].needs_grad;
+        Ok(self.push(
+            s,
+            out,
+            Op::BatchNorm {
+                x: x.0,
+                gamma: gamma.0,
+                beta: beta.0,
+                at,
+                train,
+            },
+            ng,
+        ))
+    }
+
     // ----- convolution and pooling ---------------------------------------
 
     /// 2-D convolution (cross-correlation, as PyTorch's `conv2d`) of `x`
-    /// (`[n, c, h, w]`) with kernels `w` (`[out, c, kh, kw]`).
+    /// (`[n, c, h, w]`) with kernels `w` (`[out, c / groups, kh, kw]`).
     pub fn conv2d(&mut self, x: Var, w: Var, p: Conv2d) -> Result<Var> {
         let (n, c, h, wd) = nchw(&self.shape_of(x)?)?;
         let (o, cw, kh, kw) = nchw(&self.shape_of(w)?)?;
-        if c != cw {
-            return Err(mismatch(c, cw));
+        let gr = p.groups;
+        if gr == 0 || c % gr != 0 || o % gr != 0 {
+            return Err(bad("groups must divide the input and output channels"));
         }
-        let g = geom(c, h, wd, (kh, kw), p.stride, p.padding, p.dilation)?;
-        let (ckk, ohw) = (c * kh * kw, g.oh * g.ow);
+        let cg = c / gr;
+        if cw != cg {
+            return Err(mismatch(cg, cw));
+        }
+        let og = o / gr;
+        let g = geom(cg, h, wd, (kh, kw), p.stride, p.padding, p.dilation)?;
+        let (ckk, ohw, ghw) = (cg * kh * kw, g.oh * g.ow, cg * h * wd);
         let so = Shape::new(&[n, o, g.oh, g.ow])?;
         let mut out = self.take_dirty(so.numel())?;
         let mut cols = self.take_dirty(ckk * ohw)?;
         let (xd, wdat) = (self.data(x.0), self.data(w.0));
         for b in 0..n {
-            k::im2col(&xd[b * c * h * wd..(b + 1) * c * h * wd], &g, &mut cols);
-            k::gemm(
-                wdat,
-                &cols,
-                &mut out[b * o * ohw..(b + 1) * o * ohw],
-                ckk,
-                ohw,
-                false,
-            );
+            for gi in 0..gr {
+                let xi = (b * gr + gi) * ghw;
+                k::im2col(&xd[xi..xi + ghw], &g, &mut cols);
+                let oi = (b * o + gi * og) * ohw;
+                k::gemm(
+                    &wdat[gi * og * ckk..(gi + 1) * og * ckk],
+                    &cols,
+                    &mut out[oi..oi + og * ohw],
+                    ckk,
+                    ohw,
+                    false,
+                );
+            }
         }
         self.give(cols);
         let ng = self.nodes[x.0].needs_grad || self.nodes[w.0].needs_grad;
         Ok(self.push(so, out, Op::Conv2d(x.0, w.0, p), ng))
+    }
+
+    /// Transposed 2-D convolution (PyTorch's `conv_transpose2d`, the
+    /// adjoint of [`conv2d`](Self::conv2d)) of `x` (`[n, in, h, w]`) with
+    /// kernels `w` (`[in, out, kh, kw]`): the output is `(h − 1)·stride −
+    /// 2·padding + dilation·(kh − 1) + 1 + extra` high (likewise wide),
+    /// `extra` below the stride. Groups must be 1.
+    pub fn conv_transpose2d(
+        &mut self,
+        x: Var,
+        w: Var,
+        p: Conv2d,
+        extra: (usize, usize),
+    ) -> Result<Var> {
+        let (n, c, h, wd) = nchw(&self.shape_of(x)?)?;
+        let (ci, o, kh, kw) = nchw(&self.shape_of(w)?)?;
+        if p.groups != 1 {
+            return Err(bad("transposed convolution supports one group"));
+        }
+        if ci != c {
+            return Err(mismatch(c, ci));
+        }
+        if h == 0 || wd == 0 || p.stride.0 == 0 || p.stride.1 == 0 {
+            return Err(bad("empty input or zero stride"));
+        }
+        if extra.0 >= p.stride.0.max(p.dilation.0) || extra.1 >= p.stride.1.max(p.dilation.1) {
+            return Err(bad("extra output size must be below the stride"));
+        }
+        let size = |n: usize, k: usize, s: usize, pd: usize, d: usize, e: usize| -> Result<usize> {
+            ((n - 1) * s + d * (k.max(1) - 1) + 1 + e)
+                .checked_sub(2 * pd)
+                .filter(|&v| v > 0)
+                .ok_or(bad("padding larger than the output"))
+        };
+        let oh = size(h, kh, p.stride.0, p.padding.0, p.dilation.0, extra.0)?;
+        let ow = size(wd, kw, p.stride.1, p.padding.1, p.dilation.1, extra.1)?;
+        let g = geom(o, oh, ow, (kh, kw), p.stride, p.padding, p.dilation)?;
+        if g.oh != h || g.ow != wd {
+            return Err(bad("inconsistent transposed convolution geometry"));
+        }
+        let (okk, hw, ohw) = (o * kh * kw, h * wd, oh * ow);
+        let so = Shape::new(&[n, o, oh, ow])?;
+        let mut out = self.take(so.numel())?;
+        let mut cols = self.take_dirty(okk * hw)?;
+        let (xd, wdat) = (self.data(x.0), self.data(w.0));
+        for b in 0..n {
+            // cols = Wᵀ · x_b, then scattered into the output image.
+            k::gemm_tn(
+                wdat,
+                &xd[b * c * hw..(b + 1) * c * hw],
+                &mut cols,
+                c,
+                okk,
+                hw,
+                false,
+                false,
+                &mut [],
+            );
+            k::col2im(&cols, &g, &mut out[b * o * ohw..(b + 1) * o * ohw]);
+        }
+        self.give(cols);
+        let ng = self.nodes[x.0].needs_grad || self.nodes[w.0].needs_grad;
+        Ok(self.push(so, out, Op::ConvT(x.0, w.0, p), ng))
     }
 
     /// Max pooling over `[n, c, h, w]` (padding never wins).
@@ -1606,7 +1834,86 @@ impl<T: Float> Tape<T> {
                 });
                 self.acc(a, g);
             }
+            Op::BatchNorm {
+                x,
+                gamma,
+                beta,
+                at,
+                train,
+            } => {
+                let sx = self.shape(x);
+                let (n, c) = match *sx.dims() {
+                    [n, c, ..] => (n, c),
+                    _ => return Err(bad("batch_norm needs [n, c, …]")),
+                };
+                let sp = sx.numel().checked_div(n * c).unwrap_or(0);
+                let count = (n * sp) as f64;
+                // Per channel: Σdy and Σdy·x̂.
+                let mut sums = self.take(2 * c)?;
+                {
+                    let xd = self.data(x);
+                    let st = &self.consts[at..at + 2 * c];
+                    for ch in 0..c {
+                        let (mu, inv) = (st[ch], st[c + ch]);
+                        let (mut sd, mut sdx) = (0.0f64, 0.0f64);
+                        for b in 0..n {
+                            let r = (b * c + ch) * sp;
+                            for (&d, &v) in dy[r..r + sp].iter().zip(&xd[r..r + sp]) {
+                                let d = d.to_f64();
+                                sd += d;
+                                sdx += d * ((v - mu) * inv).to_f64();
+                            }
+                        }
+                        sums[ch] = T::from_f64(sd);
+                        sums[c + ch] = T::from_f64(sdx);
+                    }
+                }
+                if self.ng(gamma) {
+                    let mut g = self.take_dirty(c)?;
+                    g.copy_from_slice(&sums[c..2 * c]);
+                    self.acc(gamma, g);
+                }
+                if self.ng(beta) {
+                    let mut g = self.take_dirty(c)?;
+                    g.copy_from_slice(&sums[..c]);
+                    self.acc(beta, g);
+                }
+                if self.ng(x) {
+                    let mut g = self.take_dirty(sx.numel())?;
+                    {
+                        let xd = self.data(x);
+                        let gm = self.data(gamma);
+                        let st = &self.consts[at..at + 2 * c];
+                        let inv_n = T::from_f64(1.0 / count);
+                        let sums = &sums;
+                        crate::ml::par::rows(&mut g, sp.max(1), 4 * sp, |first, block| {
+                            for (r, o) in block.chunks_exact_mut(sp.max(1)).enumerate() {
+                                let row = first + r;
+                                let ch = row % c;
+                                let (mu, inv) = (st[ch], st[c + ch]);
+                                let gi = gm[ch] * inv;
+                                let span = row * sp..(row + 1) * sp;
+                                if train {
+                                    let (md, mdx) = (sums[ch] * inv_n, sums[c + ch] * inv_n);
+                                    for ((o, &d), &v) in
+                                        o.iter_mut().zip(&dy[span.clone()]).zip(&xd[span])
+                                    {
+                                        *o = gi * (d - md - (v - mu) * inv * mdx);
+                                    }
+                                } else {
+                                    for (o, &d) in o.iter_mut().zip(&dy[span]) {
+                                        *o = gi * d;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    self.acc(x, g);
+                }
+                self.give(sums);
+            }
             Op::Conv2d(x, w, p) => self.back_conv(x, w, p, so, dy)?,
+            Op::ConvT(x, w, p) => self.back_conv_t(x, w, p, so, dy)?,
             Op::MaxPool(x, at) => {
                 let sx = self.shape(x);
                 let mut g = self.take(sx.numel())?;
@@ -1797,10 +2104,13 @@ impl<T: Float> Tape<T> {
 
     fn back_conv(&mut self, x: usize, w: usize, p: Conv2d, so: Shape, dy: &[T]) -> Result<()> {
         let (n, c, h, wd) = nchw(&self.shape(x))?;
-        let (o, _, kh, kw) = nchw(&self.shape(w))?;
-        let g = geom(c, h, wd, (kh, kw), p.stride, p.padding, p.dilation)?;
-        let (ckk, ohw, chw) = (c * kh * kw, g.oh * g.ow, c * h * wd);
+        let (o, cg, kh, kw) = nchw(&self.shape(w))?;
+        let gr = p.groups.max(1);
+        let og = o / gr;
+        let g = geom(cg, h, wd, (kh, kw), p.stride, p.padding, p.dilation)?;
+        let (ckk, ohw, ghw) = (cg * kh * kw, g.oh * g.ow, cg * h * wd);
         debug_assert_eq!(so.numel(), n * o * ohw);
+        debug_assert_eq!(c, cg * gr);
         let mut cols = self.take_dirty(ckk * ohw)?;
         let mut gw = if self.ng(w) {
             Some(self.take(o * ckk)?)
@@ -1808,35 +2118,110 @@ impl<T: Float> Tape<T> {
             None
         };
         let mut gx = if self.ng(x) {
-            Some(self.take(n * chw)?)
+            Some(self.take(n * c * h * wd)?)
+        } else {
+            None
+        };
+        // Both products run as plain row-major GEMMs (register-blocked):
+        // dW_g += dY_g · colsᵀ with colsᵀ formed once per image, and
+        // dcols = W_gᵀ · dY_g with W_gᵀ formed once per call.
+        let mut cols_t = if gw.is_some() {
+            self.take_dirty(ckk * ohw)?
+        } else {
+            Vec::new()
+        };
+        let mut w_t = if gx.is_some() {
+            self.take_dirty(o * ckk)?
+        } else {
+            Vec::new()
+        };
+        if gx.is_some() {
+            let wd_ = self.nodes[w].value.data();
+            for gi in 0..gr {
+                let (src, dst) = (
+                    &wd_[gi * og * ckk..(gi + 1) * og * ckk],
+                    &mut w_t[gi * og * ckk..(gi + 1) * og * ckk],
+                );
+                for r in 0..og {
+                    for q in 0..ckk {
+                        dst[q * og + r] = src[r * ckk + q];
+                    }
+                }
+            }
+        }
+        for b in 0..n {
+            for gi in 0..gr {
+                let dyb = &dy[(b * o + gi * og) * ohw..(b * o + (gi + 1) * og) * ohw];
+                let xi = (b * gr + gi) * ghw;
+                let wr = gi * og * ckk..(gi + 1) * og * ckk;
+                if let Some(gw) = &mut gw {
+                    k::im2col(&self.nodes[x].value.data()[xi..xi + ghw], &g, &mut cols);
+                    k::transpose(&cols, ckk, ohw, &mut cols_t);
+                    k::gemm(dyb, &cols_t, &mut gw[wr.clone()], ohw, ckk, true);
+                }
+                if let Some(gx) = &mut gx {
+                    k::gemm(&w_t[wr], dyb, &mut cols, og, ohw, false);
+                    k::col2im(&cols, &g, &mut gx[xi..xi + ghw]);
+                }
+            }
+        }
+        self.give(cols);
+        self.give(cols_t);
+        self.give(w_t);
+        if let Some(gw) = gw {
+            self.acc(w, gw);
+        }
+        if let Some(gx) = gx {
+            self.acc(x, gx);
+        }
+        Ok(())
+    }
+
+    fn back_conv_t(&mut self, x: usize, w: usize, p: Conv2d, so: Shape, dy: &[T]) -> Result<()> {
+        let (n, c, h, wd) = nchw(&self.shape(x))?;
+        let (_, o, kh, kw) = nchw(&self.shape(w))?;
+        let (oh, ow) = match *so.dims() {
+            [_, _, a, b] => (a, b),
+            _ => return Err(bad("transposed convolution output must be 4-D")),
+        };
+        let g = geom(o, oh, ow, (kh, kw), p.stride, p.padding, p.dilation)?;
+        let (okk, hw, ohw) = (o * kh * kw, h * wd, oh * ow);
+        let mut cols = self.take_dirty(okk * hw)?;
+        let mut gw = if self.ng(w) {
+            Some(self.take(c * okk)?)
+        } else {
+            None
+        };
+        let mut gx = if self.ng(x) {
+            Some(self.take_dirty(n * c * hw)?)
         } else {
             None
         };
         for b in 0..n {
-            let dyb = &dy[b * o * ohw..(b + 1) * o * ohw];
+            k::im2col(&dy[b * o * ohw..(b + 1) * o * ohw], &g, &mut cols);
             if let Some(gw) = &mut gw {
-                k::im2col(
-                    &self.nodes[x].value.data()[b * chw..(b + 1) * chw],
-                    &g,
-                    &mut cols,
-                );
-                // dW += dY_b · colsᵀ.
-                k::gemm_nt(dyb, &cols, gw, ohw, ckk, true, false, &mut []);
-            }
-            if let Some(gx) = &mut gx {
-                // dcols = Wᵀ · dY_b, then back to the image.
-                k::gemm_tn(
-                    self.nodes[w].value.data(),
-                    dyb,
-                    &mut cols,
-                    o,
-                    ckk,
-                    ohw,
-                    false,
+                // dW += x_b · colsᵀ.
+                k::gemm_nt(
+                    &self.nodes[x].value.data()[b * c * hw..(b + 1) * c * hw],
+                    &cols,
+                    gw,
+                    hw,
+                    okk,
+                    true,
                     false,
                     &mut [],
                 );
-                k::col2im(&cols, &g, &mut gx[b * chw..(b + 1) * chw]);
+            }
+            if let Some(gx) = &mut gx {
+                // dx_b = W · cols.
+                k::gemm(
+                    self.nodes[w].value.data(),
+                    &cols,
+                    &mut gx[b * c * hw..(b + 1) * c * hw],
+                    okk,
+                    hw,
+                    false,
+                );
             }
         }
         self.give(cols);

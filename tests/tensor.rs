@@ -258,6 +258,7 @@ fn shape_operation_gradients() {
 fn conv_direct(x: &Tensor<f64>, w: &Tensor<f64>, p: Conv2d) -> Vec<f64> {
     let (n, c, h, wd) = (x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]);
     let (o, kh, kw) = (w.dims()[0], w.dims()[2], w.dims()[3]);
+    let (cg, og) = (c / p.groups, o / p.groups);
     let oh = (h + 2 * p.padding.0 - p.dilation.0 * (kh - 1) - 1) / p.stride.0 + 1;
     let ow = (wd + 2 * p.padding.1 - p.dilation.1 * (kw - 1) - 1) / p.stride.1 + 1;
     let mut out = vec![0.0; n * o * oh * ow];
@@ -266,7 +267,8 @@ fn conv_direct(x: &Tensor<f64>, w: &Tensor<f64>, p: Conv2d) -> Vec<f64> {
             for y in 0..oh {
                 for xx in 0..ow {
                     let mut s = 0.0;
-                    for ch in 0..c {
+                    for ci in 0..cg {
+                        let ch = (f / og) * cg + ci;
                         for ky in 0..kh {
                             for kx in 0..kw {
                                 let iy = (y * p.stride.0 + ky * p.dilation.0) as isize
@@ -275,7 +277,7 @@ fn conv_direct(x: &Tensor<f64>, w: &Tensor<f64>, p: Conv2d) -> Vec<f64> {
                                     - p.padding.1 as isize;
                                 if iy >= 0 && ix >= 0 && (iy as usize) < h && (ix as usize) < wd {
                                     s += x.get(&[b, ch, iy as usize, ix as usize]).unwrap()
-                                        * w.get(&[f, ch, ky, kx]).unwrap();
+                                        * w.get(&[f, ci, ky, kx]).unwrap();
                                 }
                             }
                         }
@@ -288,6 +290,82 @@ fn conv_direct(x: &Tensor<f64>, w: &Tensor<f64>, p: Conv2d) -> Vec<f64> {
     out
 }
 
+/// Direct transposed convolution: every input value scatters its kernel.
+fn conv_t_direct(x: &Tensor<f64>, w: &Tensor<f64>, p: Conv2d, oh: usize, ow: usize) -> Vec<f64> {
+    let (n, c, h, wd) = (x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]);
+    let (o, kh, kw) = (w.dims()[1], w.dims()[2], w.dims()[3]);
+    let mut out = vec![0.0; n * o * oh * ow];
+    for b in 0..n {
+        for ch in 0..c {
+            for y in 0..h {
+                for xx in 0..wd {
+                    for f in 0..o {
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                let oy = (y * p.stride.0 + ky * p.dilation.0) as isize
+                                    - p.padding.0 as isize;
+                                let ox = (xx * p.stride.1 + kx * p.dilation.1) as isize
+                                    - p.padding.1 as isize;
+                                if oy >= 0 && ox >= 0 && (oy as usize) < oh && (ox as usize) < ow {
+                                    out[((b * o + f) * oh + oy as usize) * ow + ox as usize] +=
+                                        x.get(&[b, ch, y, xx]).unwrap()
+                                            * w.get(&[ch, f, ky, kx]).unwrap();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn transposed_convolution() {
+    let cases = [
+        (Conv2d::new(2, 0), (0, 0), (2, 2)),
+        (Conv2d::new(2, 1), (1, 0), (3, 3)),
+        (
+            Conv2d {
+                stride: (1, 2),
+                padding: (0, 1),
+                dilation: (2, 1),
+                groups: 1,
+            },
+            (0, 1),
+            (2, 3),
+        ),
+    ];
+    for (i, (p, extra, k)) in cases.into_iter().enumerate() {
+        let x = randn(&[2, 3, 4, 5], 200 + i as u64);
+        let w = randn(&[3, 2, k.0, k.1], 210 + i as u64);
+        let mut t = Tape::<f64>::new();
+        let (vx, vw) = (t.input(&x).unwrap(), t.input(&w).unwrap());
+        let y = t.conv_transpose2d(vx, vw, p, extra).unwrap();
+        let dims = t.value(y).unwrap().dims().to_vec();
+        let oh = (4 - 1) * p.stride.0 + p.dilation.0 * (k.0 - 1) + 1 + extra.0 - 2 * p.padding.0;
+        let ow = (5 - 1) * p.stride.1 + p.dilation.1 * (k.1 - 1) + 1 + extra.1 - 2 * p.padding.1;
+        assert_eq!(dims, [2, 2, oh, ow]);
+        let want = conv_t_direct(&x, &w, p, oh, ow);
+        for (a, b) in t.value(y).unwrap().data().iter().zip(&want) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        grad_check("conv_transpose2d", &[x.clone(), w.clone()], |t, v| {
+            t.conv_transpose2d(v[0], v[1], p, extra).unwrap()
+        });
+    }
+    let mut t = Tape::<f64>::new();
+    let x = t.input(&randn(&[1, 3, 4, 4], 1)).unwrap();
+    let w = t.input(&randn(&[2, 2, 2, 2], 1)).unwrap();
+    assert!(t.conv_transpose2d(x, w, Conv2d::new(2, 0), (0, 0)).is_err());
+    let w = t.input(&randn(&[3, 2, 2, 2], 1)).unwrap();
+    assert!(t.conv_transpose2d(x, w, Conv2d::new(2, 0), (2, 0)).is_err());
+    assert!(t
+        .conv_transpose2d(x, w, Conv2d::new(2, 0).groups(3), (0, 0))
+        .is_err());
+}
+
 #[test]
 fn convolution_and_pooling() {
     let settings = [
@@ -296,11 +374,15 @@ fn convolution_and_pooling() {
             stride: (2, 1),
             padding: (1, 2),
             dilation: (1, 2),
+            groups: 1,
         },
+        Conv2d::new(1, 1).groups(2),
+        Conv2d::new(2, 1).groups(4),
     ];
     for (i, p) in settings.into_iter().enumerate() {
-        let x = randn(&[2, 3, 6, 7], 90 + i as u64);
-        let w = randn(&[4, 3, 3, 2], 95 + i as u64);
+        let c = if p.groups == 1 { 3 } else { 4 };
+        let x = randn(&[2, c, 6, 7], 90 + i as u64);
+        let w = randn(&[4, c / p.groups, 3, 2], 95 + i as u64);
         let mut t = Tape::<f64>::new();
         let (vx, vw) = (t.input(&x).unwrap(), t.input(&w).unwrap());
         let y = t.conv2d(vx, vw, p).unwrap();

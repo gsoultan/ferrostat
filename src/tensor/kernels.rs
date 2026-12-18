@@ -409,46 +409,94 @@ impl ConvGeom {
     }
 }
 
-/// `cols` (`c·kh·kw × oh·ow`) from one image `x` (`c × h × w`).
-pub(crate) fn im2col<T: Float>(x: &[T], g: &ConvGeom, cols: &mut [T]) {
-    let ohw = g.oh * g.ow;
-    for c in 0..g.c {
-        for ky in 0..g.kh {
-            for kx in 0..g.kw {
-                let r = (c * g.kh + ky) * g.kw + kx;
-                let row = &mut cols[r * ohw..(r + 1) * ohw];
-                for oy in 0..g.oh {
-                    for ox in 0..g.ow {
-                        row[oy * g.ow + ox] = match g.at(oy, ox, ky, kx) {
-                            Some((y, xx)) => x[(c * g.h + y) * g.w + xx],
-                            None => T::ZERO,
-                        };
+/// `out` (`cols × rows`) = `a` (`rows × cols`) transposed, in cache
+/// tiles, rows of `out` in parallel.
+pub(crate) fn transpose<T: Float>(a: &[T], rows: usize, cols: usize, out: &mut [T]) {
+    const TILE: usize = 32;
+    par::rows(
+        &mut out[..rows * cols],
+        rows.max(1),
+        rows,
+        |first, block| {
+            let n_out = block.len() / rows.max(1);
+            for c0 in (0..n_out).step_by(TILE) {
+                for r0 in (0..rows).step_by(TILE) {
+                    for c in c0..(c0 + TILE).min(n_out) {
+                        let dst = &mut block[c * rows..(c + 1) * rows];
+                        for r in r0..(r0 + TILE).min(rows) {
+                            dst[r] = a[r * cols + first + c];
+                        }
                     }
                 }
             }
-        }
-    }
+        },
+    );
 }
 
-/// Adds `cols` back into one image's gradient `dx` (the adjoint of
-/// [`im2col`]).
-pub(crate) fn col2im<T: Float>(cols: &[T], g: &ConvGeom, dx: &mut [T]) {
+/// `cols` (`c·kh·kw × oh·ow`) from one image `x` (`c × h × w`), rows in
+/// parallel.
+pub(crate) fn im2col<T: Float>(x: &[T], g: &ConvGeom, cols: &mut [T]) {
     let ohw = g.oh * g.ow;
-    for c in 0..g.c {
-        for ky in 0..g.kh {
-            for kx in 0..g.kw {
-                let r = (c * g.kh + ky) * g.kw + kx;
-                let row = &cols[r * ohw..(r + 1) * ohw];
-                for oy in 0..g.oh {
-                    for ox in 0..g.ow {
-                        if let Some((y, xx)) = g.at(oy, ox, ky, kx) {
-                            dx[(c * g.h + y) * g.w + xx] += row[oy * g.ow + ox];
+    let kk = g.kh * g.kw;
+    par::rows(&mut cols[..g.c * kk * ohw], ohw, ohw, |first, block| {
+        for (i, row) in block.chunks_exact_mut(ohw.max(1)).enumerate() {
+            let r = first + i;
+            let (c, ky, kx) = (r / kk, (r % kk) / g.kw, r % g.kw);
+            let plane = &x[c * g.h * g.w..(c + 1) * g.h * g.w];
+            for oy in 0..g.oh {
+                let out = &mut row[oy * g.ow..(oy + 1) * g.ow];
+                let y = (oy * g.stride.0 + ky * g.dilation.0).checked_sub(g.pad.0);
+                match y.filter(|&y| y < g.h) {
+                    None => out.iter_mut().for_each(|v| *v = T::ZERO),
+                    Some(y) => {
+                        let src = &plane[y * g.w..(y + 1) * g.w];
+                        for (ox, o) in out.iter_mut().enumerate() {
+                            *o = (ox * g.stride.1 + kx * g.dilation.1)
+                                .checked_sub(g.pad.1)
+                                .and_then(|xx| src.get(xx).copied())
+                                .unwrap_or(T::ZERO);
                         }
                     }
                 }
             }
         }
-    }
+    });
+}
+
+/// Adds `cols` back into one image's gradient `dx` (the adjoint of
+/// [`im2col`]), channels in parallel.
+pub(crate) fn col2im<T: Float>(cols: &[T], g: &ConvGeom, dx: &mut [T]) {
+    let ohw = g.oh * g.ow;
+    let kk = g.kh * g.kw;
+    let hw = g.h * g.w;
+    par::rows(&mut dx[..g.c * hw], hw, kk * ohw, |first, block| {
+        for (i, plane) in block.chunks_exact_mut(hw.max(1)).enumerate() {
+            let c = first + i;
+            for ky in 0..g.kh {
+                for kx in 0..g.kw {
+                    let r = (c * g.kh + ky) * g.kw + kx;
+                    let row = &cols[r * ohw..(r + 1) * ohw];
+                    for oy in 0..g.oh {
+                        let Some(y) = (oy * g.stride.0 + ky * g.dilation.0)
+                            .checked_sub(g.pad.0)
+                            .filter(|&y| y < g.h)
+                        else {
+                            continue;
+                        };
+                        let dst = &mut plane[y * g.w..(y + 1) * g.w];
+                        for (ox, &v) in row[oy * g.ow..(oy + 1) * g.ow].iter().enumerate() {
+                            if let Some(d) = (ox * g.stride.1 + kx * g.dilation.1)
+                                .checked_sub(g.pad.1)
+                                .and_then(|xx| dst.get_mut(xx))
+                            {
+                                *d += v;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Max (with the flat input index of each maximum into `arg`) or average

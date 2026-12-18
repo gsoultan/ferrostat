@@ -180,6 +180,13 @@ impl TransformerBlock {
         self
     }
 
+    /// Sets both layer norms' epsilon (1e-5 by default; ViT uses 1e-6).
+    pub fn eps(mut self, eps: f64) -> Self {
+        self.norm1 = self.norm1.eps(eps);
+        self.norm2 = self.norm2.eps(eps);
+        self
+    }
+
     /// Masks attention to later positions.
     pub fn causal(mut self, on: bool) -> Self {
         self.attn = self.attn.causal(on);

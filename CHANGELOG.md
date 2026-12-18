@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased: vision (phase 9a)
+
+- `vision`: ResNet-18/34/50 (v1.5), MobileNetV2 and the Vision
+  Transformer with torchvision's parameter counts (11 689 512,
+  21 797 672, 25 557 032, 3 504 872, 86 567 656), U-Net, and a
+  CenterNet-style detector with targets, loss and peak decoding; a
+  `Model` trait for features and head replacement (transfer learning).
+- Boxes: IoU, class-aware NMS, generalized-IoU loss on the tape, COCO-rule
+  mean average precision, mean IoU and per-pixel arg-max for segmentation.
+- Tensors: grouped and depthwise convolutions (`Conv2d::groups`),
+  `conv_transpose2d`, a fused `batch_norm` (one pass forward, one
+  backward; seven times faster than composing it), parallel im2col and
+  col2im, and convolution gradients as register-blocked products.
+  ResNet-18 forward and backward on 32 pictures of 32×32: 4.4 s → 2.1 s.
+- nn: `ConvTranspose2dLayer`, grouped `Conv2dLayer`, `Activation::Relu6`,
+  `TransformerBlock::eps`.
+
 ## Unreleased: neural networks (phase 8)
 
 - `nn`: a `Module` trait and layers on the tape: `Linear`, `Conv2dLayer`,

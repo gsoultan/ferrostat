@@ -413,6 +413,22 @@ fn main() {
                 },
             );
         }
+        // ResNet-18 (small stem) forward and backward on 32 pictures 3×32×32.
+        let bs = if big { 32 } else { 2 };
+        let mut tape = Tape::<f32>::new();
+        let o = ferrostat::vision::VisionOptions::default().small();
+        let net = ferrostat::vision::ResNet::resnet18(&mut tape, 10, o, &mut rng);
+        let img = Tensor::<f32>::randn(&[bs, 3, 32, 32], &mut rng);
+        if let (Ok(mut net), Ok(img)) = (net, img) {
+            b.run("resnet18_fwd_bwd_32x3x32x32", bs as u64, || {
+                tape.reset();
+                let s = tape.input(&img)?;
+                let h = net.forward(&mut tape, s)?;
+                let l = tape.mean_all(h)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+        }
     }
 
     b.group("predict");

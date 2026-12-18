@@ -210,10 +210,20 @@ impl Conv2dLayer {
     ) -> Result<Self> {
         check_dim("channels must be at least 1", inp)?;
         check_dim("channels must be at least 1", out)?;
-        let fan = inp * kernel.0 * kernel.1;
+        let groups = spec.groups;
+        if groups == 0 || !inp.is_multiple_of(groups) || !out.is_multiple_of(groups) {
+            return Err(StatError::InvalidParameter(
+                "groups must divide both channel counts",
+            ));
+        }
+        let fan = inp / groups * kernel.0 * kernel.1;
         check_dim("kernel must be at least 1", fan)?;
         let bound = 1.0 / (fan as f64).sqrt();
-        let weight = tape.param(uniform(&[out, inp, kernel.0, kernel.1], bound, rng)?)?;
+        let weight = tape.param(uniform(
+            &[out, inp / groups, kernel.0, kernel.1],
+            bound,
+            rng,
+        )?)?;
         let bias = if bias {
             Some(tape.param(uniform(&[out, 1, 1], bound, rng)?)?)
         } else {
@@ -226,6 +236,59 @@ impl Conv2dLayer {
 impl<T: Float> Module<T> for Conv2dLayer {
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let y = tape.conv2d(x, self.weight, self.spec)?;
+        match self.bias {
+            Some(b) => tape.add(y, b),
+            None => Ok(y),
+        }
+    }
+    fn params(&self) -> Vec<Var> {
+        std::iter::once(self.weight).chain(self.bias).collect()
+    }
+}
+
+/// A transposed 2-D convolution layer (`ConvTranspose2d`) over `[n, c, h,
+/// w]` with kernels `[in, out, kh, kw]` and a bias per output channel:
+/// upsampling with learned filters.
+#[derive(Debug, Clone)]
+pub struct ConvTranspose2dLayer {
+    /// `[in, out, kh, kw]`.
+    pub weight: Var,
+    /// `[out, 1, 1]`, if any.
+    pub bias: Option<Var>,
+    /// Stride, padding and dilation (one group).
+    pub spec: ConvSpec,
+    /// Extra output rows and columns (below the stride).
+    pub extra: (usize, usize),
+}
+
+impl ConvTranspose2dLayer {
+    /// `inp → out` channels with a `k × k` kernel and stride `stride`
+    /// (`k = stride = 2` doubles the size); PyTorch's initialization.
+    pub fn new<T: Float>(
+        tape: &mut Tape<T>,
+        inp: usize,
+        out: usize,
+        k: usize,
+        stride: usize,
+        rng: &mut Rng,
+    ) -> Result<Self> {
+        check_dim("channels must be at least 1", inp)?;
+        check_dim("channels must be at least 1", out)?;
+        check_dim("kernel must be at least 1", k)?;
+        // PyTorch's fan-in for a transposed kernel is out · k · k.
+        let bound = 1.0 / ((out * k * k) as f64).sqrt();
+        Ok(Self {
+            weight: tape.param(uniform(&[inp, out, k, k], bound, rng)?)?,
+            bias: Some(tape.param(uniform(&[out, 1, 1], bound, rng)?)?),
+            spec: ConvSpec::new(stride, 0),
+            extra: (0, 0),
+        })
+    }
+}
+
+impl<T: Float> Module<T> for ConvTranspose2dLayer {
+    fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+        let y = tape.conv_transpose2d(x, self.weight, self.spec, self.extra)?;
         match self.bias {
             Some(b) => tape.add(y, b),
             None => Ok(y),
@@ -358,6 +421,7 @@ pub struct BatchNorm {
     pub beta: Var,
     running_mean: Vec<f64>,
     running_var: Vec<f64>,
+    batch: Vec<f64>,
     c: usize,
     spatial: bool,
     eps: f64,
@@ -384,6 +448,7 @@ impl BatchNorm {
             beta: tape.param(Tensor::zeros(dims)?)?,
             running_mean: vec![0.0; c],
             running_var: vec![1.0; c],
+            batch: vec![0.0; 2 * c],
             c,
             spatial,
             eps: 1e-5,
@@ -412,57 +477,27 @@ impl<T: Float> Module<T> for BatchNorm {
                 "batch norm needs [n, c] (1d) or [n, c, h, w] (2d) with its channel count",
             ));
         }
-        let axes: &[usize] = if self.spatial { &[0, 2, 3] } else { &[0] };
-        let count: usize = axes.iter().map(|&a| dims[a]).product();
-        let sd4 = [1, self.c, 1, 1];
-        let stat_dims: &[usize] = if self.spatial { &sd4 } else { &sd4[..2] };
-        let (mean, var) = if self.training {
-            if count < 2 {
-                return Err(StatError::NotEnoughData {
-                    needed: 2,
-                    got: count,
-                });
-            }
-            let mut m = x;
-            for &a in axes {
-                m = tape.mean(m, a, true)?;
-            }
-            let d = tape.sub(x, m)?;
-            let mut v = tape.square(d)?;
-            for &a in axes {
-                v = tape.mean(v, a, true)?;
-            }
-            // Running statistics (the variance unbiased), outside the graph.
-            let unbias = count as f64 / (count - 1) as f64;
-            let mo = self.momentum;
-            let (mv, vv) = (tape.value(m)?.data(), tape.value(v)?.data());
-            for (((rm, rv), &bm), &bv) in self
-                .running_mean
-                .iter_mut()
-                .zip(&mut self.running_var)
-                .zip(mv)
-                .zip(vv)
-            {
-                *rm = (1.0 - mo) * *rm + mo * bm.to_f64();
-                *rv = (1.0 - mo) * *rv + mo * bv.to_f64() * unbias;
-            }
-            (m, v)
-        } else {
-            let (rm, rv) = (&self.running_mean, &self.running_var);
-            let m = tape.input_fn(stat_dims, |i| {
-                T::from_f64(rm.get(i).copied().unwrap_or(0.0))
-            })?;
-            let v = tape.input_fn(stat_dims, |i| {
-                T::from_f64(rv.get(i).copied().unwrap_or(1.0))
-            })?;
-            (m, v)
-        };
-        let d = tape.sub(x, mean)?;
-        let ve = tape.shift(var, T::from_f64(self.eps))?;
-        let sd = tape.sqrt(ve)?;
-        let n = tape.div(d, sd)?;
-        let s = tape.mul(n, self.gamma)?;
-        tape.add(s, self.beta)
+        let count: usize = dims[0] * dims.get(2..).map_or(1, |r| r.iter().product());
+        if !self.training {
+            let fixed = Some((&self.running_mean[..], &self.running_var[..]));
+            return tape.batch_norm(x, self.gamma, self.beta, self.eps, fixed, &mut []);
+        }
+        let y = tape.batch_norm(x, self.gamma, self.beta, self.eps, None, &mut self.batch)?;
+        // Running statistics (the variance unbiased), outside the graph.
+        let unbias = count as f64 / (count - 1) as f64;
+        let mo = self.momentum;
+        let (bm, bv) = self.batch.split_at(self.c);
+        for (((rm, rv), &m), &v) in self
+            .running_mean
+            .iter_mut()
+            .zip(&mut self.running_var)
+            .zip(bm)
+            .zip(bv)
+        {
+            *rm = (1.0 - mo) * *rm + mo * m;
+            *rv = (1.0 - mo) * *rv + mo * v * unbias;
+        }
+        Ok(y)
     }
     fn params(&self) -> Vec<Var> {
         vec![self.gamma, self.beta]
@@ -523,6 +558,8 @@ impl<T: Float> Module<T> for Dropout {
 pub enum Activation {
     /// `max(x, 0)`.
     Relu,
+    /// `min(max(x, 0), 6)` (MobileNet).
+    Relu6,
     /// `x` or `slope · x` below 0.
     LeakyRelu(f64),
     /// Exact GELU.
@@ -559,6 +596,11 @@ impl<T: Float> Module<T> for Activation {
         };
         match *self {
             Activation::Relu => tape.relu(x),
+            Activation::Relu6 => {
+                let r = tape.relu(x)?;
+                let six = tape.input_fn(&[], |_| T::from_f64(6.0))?;
+                tape.minimum(r, six)
+            }
             Activation::LeakyRelu(s) => tape.leaky_relu(x, T::from_f64(s)),
             Activation::Gelu => tape.gelu(x),
             Activation::Silu => tape.silu(x),
