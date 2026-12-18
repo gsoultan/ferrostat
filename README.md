@@ -82,6 +82,7 @@ cargo bench                # std-only benchmarks; `cargo bench -- median` filter
 cargo run --release --features bigfloat --example gen_reference -- data > tests/reference/data.rs
 cargo run --release --features bigfloat --example gen_reference -- distributions > tests/reference/distributions.rs
 cargo run --release --features bigfloat --example gen_reference -- resampling > tests/reference/resampling.rs
+cargo run --release --features bigfloat --example gen_reference -- hypothesis > tests/reference/hypothesis.rs
 cargo run --release --features bigfloat --example gen_reference -- hypothesis_extra > tests/reference/hypothesis_extra.rs
 cargo run --release --features bigfloat --example gen_reference -- hypothesis_more > tests/reference/hypothesis_more.rs
 rustfmt --edition 2021 tests/reference/*.rs
@@ -89,8 +90,4 @@ rustfmt --edition 2021 tests/reference/*.rs
 # Measure accuracy in ulps against 512-bit references
 # (sections: special, distributions, descriptive, linalg):
 cargo run --release --features bigfloat --example ulp_report
-
-# Hypothesis-test references still come from SciPy (needs Python):
-pip install numpy scipy mpmath
-python3 scripts/gen_hypothesis.py > tests/reference/hypothesis.rs
 ```

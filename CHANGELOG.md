@@ -79,7 +79,9 @@
   NumPy/SciPy/mpmath scripts. The new values follow the same definitions;
   where they differ from the old tables, the old ones carried SciPy's own
   `f64` error. This includes the resampling tables (bootstrap intervals and
-  permutation p-values), which agree with SciPy to 4e-15.
+  permutation p-values), which agree with SciPy to 4e-15, and the
+  hypothesis-test tables, which agree with SciPy to 7e-12 or better (SciPy's
+  own rounding) except for p-values below 1e-15.
 
 ### More accurate `f64` results
 
