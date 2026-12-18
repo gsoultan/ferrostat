@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased: machine learning, phase 2 (trees)
+
+- `DecisionTreeClassifier` (Gini or entropy) and `DecisionTreeRegressor`
+  (squared error): CART with `max_depth`, `max_leaves` (best-first growth),
+  `min_samples_split`, `min_samples_leaf`, `min_impurity_decrease`,
+  `max_features`, `max_bins`. With at most `max_bins` distinct values per
+  feature the trees are exactly scikit-learn's, thresholds included.
+- `RandomForestClassifier` and `RandomForestRegressor`: bootstrap samples,
+  per-split feature sampling (`MaxFeatures`), trees grown in parallel on
+  per-tree random streams.
+- `GradientBoostingRegressor` (`Loss::{SquaredError, AbsoluteError,
+  Quantile, Poisson, Gamma, Tweedie}`) and `GradientBoostingClassifier`
+  (logistic or softmax): XGBoost's second-order split gain and leaf values
+  with `lambda`, `alpha`, `gamma`, `min_child_weight`, `max_delta_step`,
+  `subsample`, `colsample_bytree`, `colsample_bynode`, monotone constraints,
+  `pos_weight` and early stopping on a validation set.
+- `IsolationForest`: scikit-learn's `score_samples`, `decision_function`
+  and `contamination`.
+- All of them report feature importances and predict without allocating in
+  their `*_into` forms; fits are bit-identical on any number of threads.
+
 ## Unreleased: machine learning, phase 1
 
 ### New modules

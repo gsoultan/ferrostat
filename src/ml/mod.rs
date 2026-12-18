@@ -32,6 +32,13 @@
 //! | [`GaussianNb`], [`MultinomialNb`], [`BernoulliNb`] | classification | `GaussianNB`, `MultinomialNB`, `BernoulliNB` |
 //! | [`KnnClassifier`], [`KnnRegressor`] | classification, regression | `KNeighborsClassifier`, `KNeighborsRegressor` |
 //! | [`KMeans`] | clustering | `KMeans` (k-means++ initialization) |
+//! | [`DecisionTreeClassifier`], [`DecisionTreeRegressor`] | CART trees | `DecisionTreeClassifier`, `DecisionTreeRegressor` |
+//! | [`RandomForestClassifier`], [`RandomForestRegressor`] | bagged trees | `RandomForestClassifier`, `RandomForestRegressor` |
+//! | [`GradientBoostingClassifier`], [`GradientBoostingRegressor`] | boosted trees | XGBoost / LightGBM / `HistGradientBoosting*` |
+//! | [`IsolationForest`] | anomaly detection | `IsolationForest` |
+//!
+//! Trees grow on histograms of binned features; see the tree types' docs for
+//! the details.
 
 mod kmeans;
 mod knn;
@@ -39,6 +46,7 @@ mod linear;
 mod logistic;
 mod naive_bayes;
 pub(crate) mod par;
+mod tree;
 
 pub use kmeans::{FittedKMeans, KMeans};
 pub use knn::{
@@ -49,6 +57,13 @@ pub use logistic::{FittedLogisticRegression, LogisticRegression, Solver};
 pub use naive_bayes::{
     BernoulliNb, FittedBernoulliNb, FittedGaussianNb, FittedMultinomialNb, GaussianNb,
     MultinomialNb,
+};
+pub use tree::{
+    ClassCriterion, DecisionTreeClassifier, DecisionTreeRegressor, FittedDecisionTreeClassifier,
+    FittedDecisionTreeRegressor, FittedGradientBoostingClassifier, FittedGradientBoostingRegressor,
+    FittedIsolationForest, FittedRandomForestClassifier, FittedRandomForestRegressor,
+    GradientBoostingClassifier, GradientBoostingRegressor, IsolationForest, Loss, MaxFeatures,
+    RandomForestClassifier, RandomForestRegressor,
 };
 
 use crate::error::{Result, StatError};

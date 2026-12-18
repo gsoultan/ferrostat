@@ -74,6 +74,35 @@ fn main() {
     b.run("kmeans_8", rows, || {
         KMeans::new(8).fit(black_box(&x), &mut Rng::seed_from_u64(2))
     });
+    b.run("decision_tree_depth_12", rows, || {
+        DecisionTreeClassifier::new()
+            .max_depth(12)
+            .fit(black_box(&x), &y)
+    });
+    b.run("random_forest_50", rows, || {
+        RandomForestClassifier::new(50).max_depth(12).fit(
+            black_box(&x),
+            &y,
+            &mut Rng::seed_from_u64(3),
+        )
+    });
+    b.run("gbdt_regressor_100", rows, || {
+        GradientBoostingRegressor::new(100).learning_rate(0.1).fit(
+            black_box(&x),
+            &t,
+            &mut Rng::seed_from_u64(4),
+        )
+    });
+    b.run("gbdt_softmax_3x100", rows, || {
+        GradientBoostingClassifier::new(100).learning_rate(0.1).fit(
+            black_box(&x),
+            &y,
+            &mut Rng::seed_from_u64(4),
+        )
+    });
+    b.run("isolation_forest_100", rows, || {
+        IsolationForest::new(100).fit(black_box(&x), &mut Rng::seed_from_u64(5))
+    });
 
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
@@ -95,6 +124,28 @@ fn main() {
         });
         b.run("kmeans", rows, || {
             km.predict_into(black_box(&x), &mut labels)
+        });
+    }
+    let rf = RandomForestClassifier::new(50)
+        .max_depth(12)
+        .fit(&x, &y, &mut Rng::seed_from_u64(3))
+        .ok();
+    let gb = GradientBoostingRegressor::new(100)
+        .learning_rate(0.1)
+        .fit(&x, &t, &mut Rng::seed_from_u64(4))
+        .ok();
+    let iso = IsolationForest::new(100)
+        .fit(&x, &mut Rng::seed_from_u64(5))
+        .ok();
+    if let (Some(rf), Some(gb), Some(iso)) = (rf, gb, iso) {
+        b.run("random_forest_50_proba", rows, || {
+            rf.predict_proba_into(black_box(&x), &mut proba)
+        });
+        b.run("gbdt_100", rows, || {
+            gb.predict_into(black_box(&x), &mut values)
+        });
+        b.run("isolation_forest_100", rows, || {
+            iso.score_samples_into(black_box(&x), &mut values)
         });
     }
     // k-NN compares every query with every training row: 50 000 × 10 000.

@@ -290,6 +290,25 @@ fn ml_prediction_never_allocates() {
         let small = Matrix::from_vec(knn_n, 4, x.as_slice()[..knn_n * 4].to_vec()).unwrap();
         let knn = KnnClassifier::new().k(5).fit(&small, &y[..knn_n]).unwrap();
         let knr = KnnRegressor::new().k(5).fit(&small, &t[..knn_n]).unwrap();
+        let tree_n = n.min(5_000);
+        let tx = Matrix::from_vec(tree_n, 4, x.as_slice()[..tree_n * 4].to_vec()).unwrap();
+        let mut r = Rng::seed_from_u64(2);
+        let dtc = DecisionTreeClassifier::new()
+            .max_depth(8)
+            .fit(&tx, &y[..tree_n])
+            .unwrap();
+        let rfr = RandomForestRegressor::new(5)
+            .max_depth(6)
+            .fit(&tx, &t[..tree_n], &mut r)
+            .unwrap();
+        let gbc = GradientBoostingClassifier::new(5)
+            .fit(&tx, &y[..tree_n], &mut r)
+            .unwrap();
+        let gbr = GradientBoostingRegressor::new(5)
+            .fit(&tx, &t[..tree_n], &mut r)
+            .unwrap();
+        let iso = IsolationForest::new(10).fit(&tx, &mut r).unwrap();
+        let mut flags = vec![false; n];
 
         let mut run = || {
             lin.predict_into(&x, &mut values).unwrap();
@@ -304,6 +323,14 @@ fn ml_prediction_never_allocates() {
             knn.predict_into(&x, &mut labels).unwrap();
             knn.predict_proba_into(&x, &mut proba).unwrap();
             knr.predict_into(&x, &mut values).unwrap();
+            dtc.predict_into(&x, &mut labels).unwrap();
+            dtc.predict_proba_into(&x, &mut proba).unwrap();
+            rfr.predict_into(&x, &mut values).unwrap();
+            gbc.predict_into(&x, &mut labels).unwrap();
+            gbc.predict_proba_into(&x, &mut proba).unwrap();
+            gbr.predict_into(&x, &mut values).unwrap();
+            iso.predict_into(&x, &mut flags).unwrap();
+            iso.score_samples_into(&x, &mut values).unwrap();
         };
         run(); // warm up the thread pool
         assert_eq!(allocations(&mut run), 0, "n = {n}");

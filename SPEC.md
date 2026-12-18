@@ -127,7 +127,9 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 ### 7. Machine learning (v0.6+)
 
 - [x] Supervised: k-NN, Gaussian/Multinomial/Bernoulli Naive Bayes.
-- [ ] Supervised: decision tree, random forest, gradient boosting, linear SVM.
+- [x] Supervised: decision tree, random forest, gradient boosting (histogram-based).
+- [x] Anomaly detection: isolation forest.
+- [ ] Supervised: linear SVM.
 - [x] Unsupervised: k-means (greedy k-means++, Hamerly-accelerated Lloyd).
 - [ ] Unsupervised: DBSCAN, hierarchical clustering, Gaussian mixture models, PCA.
 - [x] Preprocessing: standard and min-max scalers, train/test split.
@@ -164,7 +166,8 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 | Quantiles | Hyndman & Fan types 1–9, default type 7 |
 | Logistic regression | Newton (IRLS) / proximal Newton with coordinate descent for L1; FISTA beyond 1 000 parameters; log-sum-exp for stability |
 | Lasso | Coordinate descent with soft-thresholding on the Gram matrix |
-| Decision tree | Sort each feature once, sweep split points with running counts |
+| Decision trees, forests, boosting | Features binned once into ≤ 256 quantile bins (one byte per value); per-node histograms built in parallel across features, the larger child by subtraction; best-first growth; exact CART midpoint thresholds; XGBoost's second-order gain for boosting |
+| Isolation forest | Random subsamples of 256 rows, random feature and threshold per node, height limit ⌈log₂ ψ⌉ |
 | k-means | Greedy k-means++ initialization, Lloyd iterations accelerated by Hamerly's bounds |
 
 ## Milestones
