@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased: survival analysis (phase 5)
+
+- `survival::KaplanMeier` with Greenwood variance and log-log confidence
+  bands, quantiles and the median.
+- `survival::concordance_index`: Harrell's C in `O(n log n)` with exact
+  counts.
+- `survival::CoxPh`: Efron ties, optional L2 penalty, hazard ratios,
+  standard errors, Wald p-values, the cumulative baseline hazard and
+  per-row survival curves. It matches lifelines to 1e-12 and fits 1M
+  rows × 20 columns in 1.4 s.
+- `survival::RandomSurvivalForest`: log-rank splits, Nelson–Aalen
+  leaves, mortality risk scores, cumulative hazard and survival curves,
+  and out-of-bag concordance.
+
 ## Unreleased: machine learning, phase 4 (support vector machines)
 
 - `Svc` and `Svr` with `Kernel::{Linear, Rbf, Poly, Sigmoid}` and

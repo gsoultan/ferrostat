@@ -105,6 +105,7 @@ pub mod preprocessing;
 pub mod random;
 pub mod resampling;
 pub mod special;
+pub mod survival;
 
 pub use alternative::Alternative;
 pub use error::{Result, StatError};

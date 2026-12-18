@@ -319,6 +319,15 @@ fn ml_prediction_never_allocates() {
         let svc = Svc::new().fit(&sx, &y[..svm_n]).unwrap();
         let svr = Svr::new().fit(&sx, &t[..svm_n]).unwrap();
         let lsvc = LinearSvc::new().fit(&x, &y, &mut r).unwrap();
+        let st: Vec<f64> = (0..tree_n).map(|i| 1.0 + (i % 17) as f64).collect();
+        let se: Vec<bool> = (0..tree_n).map(|i| i % 3 != 0).collect();
+        let cox = ferrostat::survival::CoxPh::new()
+            .fit(&tx, &st, &se)
+            .unwrap();
+        let rsf = ferrostat::survival::RandomSurvivalForest::new(5)
+            .fit(&tx, &st, &se, &mut r)
+            .unwrap();
+        let mut curves = Matrix::zeros(n, cox.event_times().len());
 
         let mut run = || {
             lin.predict_into(&x, &mut values).unwrap();
@@ -351,6 +360,10 @@ fn ml_prediction_never_allocates() {
             svc.predict_into(&x, &mut labels).unwrap();
             svr.predict_into(&x, &mut values).unwrap();
             lsvc.predict_into(&x, &mut labels).unwrap();
+            cox.predict_into(&x, &mut values).unwrap();
+            cox.survival_function_into(&x, &mut curves).unwrap();
+            rsf.predict_into(&x, &mut values).unwrap();
+            rsf.cumulative_hazard_into(&x, &mut curves).unwrap();
         };
         run(); // warm up the thread pool
         assert_eq!(allocations(&mut run), 0, "n = {n}");

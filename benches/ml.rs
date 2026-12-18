@@ -149,6 +149,29 @@ fn main() {
         LinearSvc::new().fit(black_box(&x), &y, &mut Rng::seed_from_u64(7))
     });
 
+    // Survival: times from the regression target, one row in four censored.
+    let s_time: Vec<f64> = t.iter().map(|v| (v.abs() * 10.0).ceil() + 1.0).collect();
+    let s_event: Vec<bool> = (0..ROWS).map(|i| i % 4 != 0).collect();
+    b.run("kaplan_meier", rows, || {
+        ferrostat::survival::KaplanMeier::new().fit(black_box(&s_time), &s_event)
+    });
+    b.run("concordance_index", rows, || {
+        ferrostat::survival::concordance_index(black_box(&s_time), &s_event, &t)
+    });
+    b.run("cox_ph", rows, || {
+        ferrostat::survival::CoxPh::new().fit(black_box(&x), &s_time, &s_event)
+    });
+    if let Ok(h) = Matrix::from_vec(h_n, FEATURES, x.as_slice()[..h_n * FEATURES].to_vec()) {
+        b.run("random_survival_forest_100_10k", h_n as u64, || {
+            ferrostat::survival::RandomSurvivalForest::new(100).fit(
+                black_box(&h),
+                &s_time[..h_n],
+                &s_event[..h_n],
+                &mut Rng::seed_from_u64(8),
+            )
+        });
+    }
+
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
     let log = LogisticRegression::new().l2(1e-4).fit(&x, &y).ok();
