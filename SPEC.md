@@ -7,7 +7,7 @@ This is the plan for ferrostat, agreed in the design conversation that started t
 A **pure Rust** statistics and machine learning library for Rust applications:
 
 - **From scratch.** All the math is implemented in this crate: no `faer`, `nalgebra` or `statrs`.
-- **No Python bindings.** The library is for Rust applications. Python appears only as a test oracle (SciPy, NumPy, mpmath) that generates reference values; none of it ships.
+- **No Python.** The library is for Rust applications, with no Python bindings, and its test references are generated in pure Rust too.
 - **Complete.** It should cover everything a standard statistics library offers, the way SciPy's `stats` module and R's base `stats` package do. It uses Rust's full standard library (no `no_std` restriction).
 - **Machine learning parity with mimir.** Every algorithm in the mimir Go framework, deep learning included, is in scope (decision of 2026-12-17; roadmap in the project's `mimir-parity/ROADMAP.md`). Plotting stays out of scope.
 
@@ -180,4 +180,4 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 
 ## Testing
 
-`scripts/gen_reference.py` generates `tests/reference/data.rs`: special functions from mpmath at 50 significant digits, statistics and linear algebra from SciPy and NumPy. Rust tests compare against these with explicit tolerances (typically 1e-12 relative). Unit tests cover edge cases and error paths.
+`examples/gen_reference` (pure Rust, `--features bigfloat`) generates every table in `tests/reference/` at 512 bits, following SciPy's and NumPy's definitions. Rust tests compare against these with explicit tolerances (typically 1e-12 relative). Unit tests cover edge cases and error paths.
