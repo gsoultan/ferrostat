@@ -135,6 +135,20 @@ fn main() {
         });
     }
 
+    // Kernel SVMs on 10 000 rows (SMO is quadratic in the rows); the
+    // linear SVM on every row.
+    if let Ok(h) = Matrix::from_vec(h_n, FEATURES, x.as_slice()[..h_n * FEATURES].to_vec()) {
+        b.run("svc_rbf_10k", h_n as u64, || {
+            Svc::new().fit(black_box(&h), &y[..h_n])
+        });
+        b.run("svr_rbf_10k", h_n as u64, || {
+            Svr::new().fit(black_box(&h), &t[..h_n])
+        });
+    }
+    b.run("linear_svc_3", rows, || {
+        LinearSvc::new().fit(black_box(&x), &y, &mut Rng::seed_from_u64(7))
+    });
+
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
     let log = LogisticRegression::new().l2(1e-4).fit(&x, &y).ok();

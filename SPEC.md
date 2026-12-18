@@ -129,7 +129,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Supervised: k-NN, Gaussian/Multinomial/Bernoulli Naive Bayes.
 - [x] Supervised: decision tree, random forest, gradient boosting (histogram-based).
 - [x] Anomaly detection: isolation forest.
-- [ ] Supervised: linear SVM.
+- [x] Supervised: support vector machines (kernel SVC and SVR, linear SVC).
 - [x] Unsupervised: k-means (greedy k-means++, Hamerly-accelerated Lloyd).
 - [x] Unsupervised: DBSCAN, hierarchical clustering (Ward, complete, average, single), Gaussian mixture models, PCA.
 - [x] Anomaly detection: local outlier factor.
@@ -172,6 +172,8 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 | Neighbourhoods (DBSCAN, LOF) | k-d tree with per-node bounding boxes, median splits on the widest dimension, any Minkowski distance |
 | Hierarchical clustering | Nearest-neighbour chain: on centroids for Ward (O(n) memory), on the condensed matrix with Lance–Williams updates for complete and average; Prim's MST for single |
 | Gaussian mixture | EM from a k-means start; Cholesky factors per component; parallel E- and M-steps summed in fixed blocks |
+| Kernel SVM (SVC, SVR) | libsvm's SMO with second-order working-set selection (WSS3), an LRU cache of kernel rows, gradient updates in parallel; one-vs-one for several classes |
+| Linear SVM | Primal Newton with the exact generalized Hessian (squared hinge, rows ≥ features) or liblinear's dual coordinate descent with shrinking; one-vs-rest |
 | Isolation forest | Random subsamples of 256 rows, random feature and threshold per node, height limit ⌈log₂ ψ⌉ |
 | k-means | Greedy k-means++ initialization, Lloyd iterations accelerated by Hamerly's bounds |
 

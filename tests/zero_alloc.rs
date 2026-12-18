@@ -314,6 +314,11 @@ fn ml_prediction_never_allocates() {
         let mut back = Matrix::zeros(n, 4);
         let gmm = GaussianMixture::new(3).fit(&tx, &mut r).unwrap();
         let lof = LocalOutlierFactor::new(10).fit(&tx).unwrap();
+        let svm_n = n.min(500);
+        let sx = Matrix::from_vec(svm_n, 4, x.as_slice()[..svm_n * 4].to_vec()).unwrap();
+        let svc = Svc::new().fit(&sx, &y[..svm_n]).unwrap();
+        let svr = Svr::new().fit(&sx, &t[..svm_n]).unwrap();
+        let lsvc = LinearSvc::new().fit(&x, &y, &mut r).unwrap();
 
         let mut run = || {
             lin.predict_into(&x, &mut values).unwrap();
@@ -343,6 +348,9 @@ fn ml_prediction_never_allocates() {
             gmm.score_samples_into(&x, &mut values).unwrap();
             lof.predict_into(&x, &mut flags).unwrap();
             lof.score_samples_into(&x, &mut values).unwrap();
+            svc.predict_into(&x, &mut labels).unwrap();
+            svr.predict_into(&x, &mut values).unwrap();
+            lsvc.predict_into(&x, &mut labels).unwrap();
         };
         run(); // warm up the thread pool
         assert_eq!(allocations(&mut run), 0, "n = {n}");

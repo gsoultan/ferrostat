@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased: machine learning, phase 4 (support vector machines)
+
+- `Svc` and `Svr` with `Kernel::{Linear, Rbf, Poly, Sigmoid}` and
+  `Gamma::{Scale, Auto, Value}`: libsvm's SMO (second-order working
+  sets, kernel-row cache, parallel gradient updates), one-vs-one voting,
+  `class_weight`, scikit-learn's `dual_coef_`, `support_` and
+  `intercept_`.
+- `LinearSvc` (hinge or squared hinge, one-vs-rest) with a primal Newton
+  solver and liblinear's dual coordinate descent with shrinking.
+
 ## Unreleased: machine learning, phase 3 (unsupervised)
 
 - `Pca` (fixed count, all, or a variance fraction; whitening;

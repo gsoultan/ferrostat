@@ -41,6 +41,8 @@
 //! | [`AgglomerativeClustering`] | hierarchical clustering | `AgglomerativeClustering`, SciPy `linkage` |
 //! | [`LocalOutlierFactor`] | anomaly detection | `LocalOutlierFactor` |
 //! | [`Pca`] | dimensionality reduction | `PCA` |
+//! | [`Svc`], [`Svr`] | kernel SVM (SMO) | `SVC`, `SVR` |
+//! | [`LinearSvc`] | linear SVM (dual coordinate descent) | `LinearSVC` |
 //!
 //! Trees grow on histograms of binned features; see the tree types' docs for
 //! the details.
@@ -58,6 +60,7 @@ mod moments;
 mod naive_bayes;
 pub(crate) mod par;
 mod pca;
+mod svm;
 mod tree;
 
 pub use agglomerative::{AgglomerativeClustering, FittedAgglomerative, Linkage, Merge};
@@ -75,6 +78,10 @@ pub use naive_bayes::{
     MultinomialNb,
 };
 pub use pca::{FittedPca, Pca};
+pub use svm::{
+    FittedLinearSvc, FittedSvc, FittedSvr, Gamma, Kernel, LinearSvc, LinearSvcSolver, Svc, SvcLoss,
+    Svr,
+};
 pub use tree::{
     ClassCriterion, DecisionTreeClassifier, DecisionTreeRegressor, FittedDecisionTreeClassifier,
     FittedDecisionTreeRegressor, FittedGradientBoostingClassifier, FittedGradientBoostingRegressor,
