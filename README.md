@@ -64,6 +64,7 @@ let accuracy = metrics::accuracy(&y_test, &labels)?;
 | `recommend` | ALS matrix factorization for implicit feedback and ratings, top-n recommendations, similar items, hit rate |
 | `rules` | Apriori frequent itemsets and association rules (support, confidence, lift) |
 | `forecast` | Holt–Winters, Croston (SBA, TSB), a global gradient-boosted forecaster over many series with inputs and holiday events (Lebaran, Harbolnas, any annual date), hierarchical reconciliation (bottom-up, OLS, WLS, MinT) |
+| `tensor` | N-dimensional `f32`/`f64` tensors and reverse-mode autograd on a tape: broadcasting element-wise ops (GELU, SiLU, softplus …), batched matmul, reductions, softmax, reshape/permute/narrow/cat, embedding lookup, fused cross-entropy, layer norm, conv2d, max/avg pooling; every gradient checked against finite differences; training steps allocate nothing after the first |
 | `automl` | automatic model search over boosted trees, random forests, linear models, SVMs, k-NN and naive Bayes: cross-validated log loss or RMSE, random settings, greedy ensemble blends |
 | `preprocessing` | standard and min-max scalers, train/test split, k-fold and stratified k-fold |
 

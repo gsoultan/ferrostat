@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased: tensors and autograd (phase 7)
+
+- `tensor::{Tensor, Tape, Var}`: dense `f32`/`f64` tensors (up to 6
+  dimensions) and reverse-mode differentiation. Operations broadcast like
+  NumPy: element-wise math and activations, batched `matmul`, sum, mean,
+  max, logsumexp, softmax, log-softmax, reshape, permute, expand, narrow,
+  cat, `index_select`, fused `cross_entropy`, `layer_norm`, `conv2d`
+  (stride, padding, dilation), max and average pooling.
+- Parameters persist across `Tape::reset`; every other buffer goes to a
+  pool, so a fixed-shape training step allocates nothing after the first.
+- Matrix products use 4-row register blocking and cache blocking; tall
+  products in the backward pass split rows into fixed blocks. Results are
+  bit-identical on any thread count.
+
 ## Unreleased: distributions (phase 6)
 
 - `Laplace` (continuous) and `Bernoulli`, `Categorical` (discrete) on the

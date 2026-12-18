@@ -68,6 +68,7 @@ ferrostat/
 ├── recommend      ALS matrix factorization (implicit and explicit feedback)
 ├── rules          Apriori frequent itemsets and association rules
 ├── forecast       Holt–Winters, Croston, global boosted forecaster, events, hierarchical reconciliation
+├── tensor         tensors and reverse-mode autograd (tape, broadcasting, matmul, conv)
 ├── automl         model search over every family, greedy ensemble blends
 ├── preprocessing  scalers, encoders, splitting
 ├── model_selection  cross-validation, grid search
@@ -150,6 +151,8 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Recommendations: ALS matrix factorization (Hu–Koren–Volinsky implicit feedback; weighted-λ ratings).
 - [x] Association rules: Apriori with support, confidence and lift.
 - [x] Forecasting: damped Holt–Winters, Croston (SBA, TSB), a global gradient-boosted forecaster with known-ahead inputs and holiday events, hierarchical reconciliation (bottom-up, OLS, structural WLS, MinT).
+- [x] Tensors and autograd: f32/f64 tensors up to 6-D, a tape with pooled buffers, broadcasting element-wise ops, batched matmul, reductions, softmax, shape ops, embedding lookup, fused cross-entropy, layer norm, conv2d, pooling.
+- [ ] Tensors, later: second derivatives, FFT, linear-algebra gradients, vmap/JVP, half precision, quantized weights.
 - [x] AutoML: search over boosted trees, forests, linear models, SVMs, k-NN and naive Bayes by cross-validated log loss or RMSE (held-out fifth past 20 000 rows), with greedy ensemble selection (Caruana et al. 2004).
 - [x] Multi-core fitting and prediction on looma.
 - [ ] Model save/load in our own format.

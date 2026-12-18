@@ -301,6 +301,66 @@ fn main() {
         });
     }
 
+    b.group("tensor");
+    {
+        use ferrostat::tensor::{Conv2d, Tape, Tensor};
+        let mut rng = Rng::seed_from_u64(11);
+        let n = if cfg!(debug_assertions) { 128 } else { 1024 };
+        let a = Tensor::<f32>::randn(&[n, n], &mut rng).ok();
+        let c = Tensor::<f32>::randn(&[n, n], &mut rng).ok();
+        if let (Some(a), Some(c)) = (a, c) {
+            let mut tape = Tape::<f32>::new();
+            b.run("matmul_f32_1024", (2 * n * n * n) as u64, || {
+                tape.reset();
+                let va = tape.input(&a)?;
+                let vc = tape.input(&c)?;
+                tape.matmul(black_box(va), vc)
+            });
+        }
+        // One training step of a 2-layer MLP on ROWS / 10 rows.
+        let rows_mlp = ROWS / 10;
+        let mut tape = Tape::<f32>::new();
+        let w1 = tape.param(
+            Tensor::randn(&[FEATURES, 128], &mut rng).unwrap_or_else(|_| Tensor::scalar(0.0)),
+        );
+        let w2 =
+            tape.param(Tensor::randn(&[128, 3], &mut rng).unwrap_or_else(|_| Tensor::scalar(0.0)));
+        let xm = Tensor::<f32>::from_vec(
+            &[rows_mlp, FEATURES],
+            x.as_slice()[..rows_mlp * FEATURES]
+                .iter()
+                .map(|&v| v as f32)
+                .collect(),
+        );
+        if let (Ok(w1), Ok(w2), Ok(xm)) = (w1, w2, xm) {
+            let ym = &y[..rows_mlp];
+            b.run("mlp_train_step_100k_x20_128", rows_mlp as u64, || {
+                tape.reset();
+                let xv = tape.input(&xm)?;
+                let h = tape.matmul(xv, w1)?;
+                let h = tape.relu(h)?;
+                let o = tape.matmul(h, w2)?;
+                let l = tape.cross_entropy(o, ym)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+        }
+        // A conv layer forward and backward: 32 images 3×64×64, 16 filters.
+        let mut tape = Tape::<f32>::new();
+        let k = tape
+            .param(Tensor::randn(&[16, 3, 3, 3], &mut rng).unwrap_or_else(|_| Tensor::scalar(0.0)));
+        let img = Tensor::<f32>::randn(&[32, 3, 64, 64], &mut rng);
+        if let (Ok(k), Ok(img)) = (k, img) {
+            b.run("conv2d_fwd_bwd_32x3x64x64_16", 32, || {
+                tape.reset();
+                let iv = tape.input(&img)?;
+                let c = tape.conv2d(iv, k, Conv2d::default())?;
+                let l = tape.mean_all(c)?;
+                tape.backward(l)
+            });
+        }
+    }
+
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
     let log = LogisticRegression::new().l2(1e-4).fit(&x, &y).ok();

@@ -110,6 +110,7 @@ pub mod resampling;
 pub mod rules;
 pub mod special;
 pub mod survival;
+pub mod tensor;
 
 pub use alternative::Alternative;
 pub use error::{Result, StatError};

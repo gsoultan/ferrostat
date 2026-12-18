@@ -451,3 +451,53 @@ fn metrics_never_allocate() {
         m::r2(&s, &s),
     );
 }
+
+#[test]
+fn training_steps_on_a_tape_never_allocate() {
+    use ferrostat::tensor::{Conv2d, Pool2d, Tape, Tensor};
+    let mut rng = Rng::seed_from_u64(4);
+    let mut tape = Tape::<f32>::new();
+    let w1 = tape
+        .param(Tensor::randn(&[32, 64], &mut rng).unwrap())
+        .unwrap();
+    let b1 = tape.param(Tensor::zeros(&[64]).unwrap()).unwrap();
+    let w2 = tape
+        .param(Tensor::randn(&[64, 10], &mut rng).unwrap())
+        .unwrap();
+    let k = tape
+        .param(Tensor::randn(&[4, 2, 3, 3], &mut rng).unwrap())
+        .unwrap();
+    let x = Tensor::<f32>::randn(&[2000, 32], &mut rng).unwrap();
+    let img = Tensor::<f32>::randn(&[8, 2, 16, 16], &mut rng).unwrap();
+    let y: Vec<usize> = (0..2000).map(|i| i % 10).collect();
+    let step = |tape: &mut Tape<f32>| {
+        tape.reset();
+        let xv = tape.input(&x).unwrap();
+        let h = tape.matmul(xv, w1).unwrap();
+        let h = tape.add(h, b1).unwrap();
+        let h = tape.gelu(h).unwrap();
+        let h = tape.layer_norm(h, 1e-5).unwrap();
+        let o = tape.matmul(h, w2).unwrap();
+        let l1 = tape.cross_entropy(o, &y).unwrap();
+        let iv = tape.input(&img).unwrap();
+        let c = tape.conv2d(iv, k, Conv2d::default()).unwrap();
+        let c = tape.relu(c).unwrap();
+        let c = tape.max_pool2d(c, Pool2d::new(2)).unwrap();
+        let s = tape.softmax(c, 3).unwrap();
+        let l2 = tape.mean_all(s).unwrap();
+        let l = tape.add(l1, l2).unwrap();
+        tape.zero_grad();
+        tape.backward(l).unwrap();
+        for p in [w1, b1, w2, k] {
+            let (v, g) = tape.param_mut(p).unwrap();
+            if let Some(g) = g {
+                for (a, b) in v.iter_mut().zip(g) {
+                    *a -= 0.01 * b;
+                }
+            }
+        }
+    };
+    step(&mut tape);
+    step(&mut tape);
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}
