@@ -339,6 +339,17 @@ fn ml_prediction_never_allocates() {
             )
             .unwrap();
         let mut item_scores = vec![0.0; 40];
+        let hist: Vec<f64> = (0..60).map(|t| 10.0 + (t % 7) as f64).collect();
+        let hw = ferrostat::forecast::HoltWinters::new()
+            .season(7)
+            .fit(&hist)
+            .unwrap();
+        let gf = ferrostat::forecast::GlobalForecaster::new()
+            .season(7)
+            .booster(GradientBoostingRegressor::new(5))
+            .fit(std::slice::from_ref(&hist), None, &mut r)
+            .unwrap();
+        let mut horizon = [0.0; 14];
         let mut top = [0usize; 5];
 
         let mut run = || {
@@ -379,6 +390,8 @@ fn ml_prediction_never_allocates() {
             als.recommend_into(3, &[1, 2], &mut item_scores, &mut top)
                 .unwrap();
             als.similar_into(3, &mut item_scores, &mut top).unwrap();
+            hw.forecast_into(&mut horizon);
+            gf.forecast_into(&hist, None, &mut horizon).unwrap();
         };
         run(); // warm up the thread pool
         assert_eq!(allocations(&mut run), 0, "n = {n}");

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased: forecasting (phase 5)
+
+- `forecast::HoltWinters`: damped-trend smoothing with an additive
+  season. Its tuning reaches an SSE no worse than mimir's on the same
+  series.
+- `forecast::Croston`: SBA and TSB intermittent-demand forecasts,
+  matching mimir's method and parameters.
+- `forecast::GlobalForecaster`: one boosted model over many series, with
+  lags, season and known-ahead inputs, early stopping, and
+  allocation-free recursive forecasts.
+- `forecast::{Event, event_columns, civil_day}`: holiday and sale windows
+  (Lebaran, Harbolnas, annual dates) as inputs.
+- `forecast::Hierarchy`: sums and reconciliation (bottom-up, OLS,
+  structural WLS, MinT), checked against the dense projection.
+
 ## Unreleased: recommendations and association rules (phase 5)
 
 - `recommend::Als`: alternating least squares for implicit feedback

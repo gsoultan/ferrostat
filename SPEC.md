@@ -67,6 +67,7 @@ ferrostat/
 ├── survival       Kaplan–Meier, concordance, Cox PH, random survival forests
 ├── recommend      ALS matrix factorization (implicit and explicit feedback)
 ├── rules          Apriori frequent itemsets and association rules
+├── forecast       Holt–Winters, Croston, global boosted forecaster, events, hierarchical reconciliation
 ├── preprocessing  scalers, encoders, splitting
 ├── model_selection  cross-validation, grid search
 └── metrics        classification and regression metrics
@@ -145,6 +146,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Survival analysis: Kaplan–Meier with Greenwood bands, Harrell's concordance, Cox proportional hazards (Efron ties), random survival forests.
 - [x] Recommendations: ALS matrix factorization (Hu–Koren–Volinsky implicit feedback; weighted-λ ratings).
 - [x] Association rules: Apriori with support, confidence and lift.
+- [x] Forecasting: damped Holt–Winters, Croston (SBA, TSB), a global gradient-boosted forecaster with known-ahead inputs and holiday events, hierarchical reconciliation (bottom-up, OLS, structural WLS, MinT).
 - [x] Multi-core fitting and prediction on looma.
 - [ ] Model save/load in our own format.
 
@@ -185,6 +187,9 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 | Concordance index | One sort and a Fenwick tree over risk ranks, exact integer counts: O(n log n) |
 | ALS | Exact per-row Cholesky solves; implicit feedback shares YᵀY (parallel Gram in fixed blocks) and adds only each row's extra confidence; events in CSR built by counting sort, duplicates summed |
 | Apriori | Dense renumbering of frequent items; pairs in a triangular count array; larger candidates in a sorted flat array, counted per basket by a prefix-pruned subset walk, in parallel blocks |
+| Holt–Winters | Damped additive trend and season; coordinate pattern search on the one-step SSE, mimir's coarse steps continued to 1e-7 |
+| Global forecaster | Lag, lag-mean, season sine/cosine and input features per step; ferrostat's gradient boosting with early stopping on each series' last steps; recursive forecasts from a ring buffer |
+| Reconciliation | Solves (SᵀW⁻¹S) b = SᵀW⁻¹ŷ by Cholesky over the leaves |
 | Isolation forest | Random subsamples of 256 rows, random feature and threshold per node, height limit ⌈log₂ ψ⌉ |
 | k-means | Greedy k-means++ initialization, Lloyd iterations accelerated by Hamerly's bounds |
 

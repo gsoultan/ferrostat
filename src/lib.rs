@@ -96,6 +96,7 @@ pub mod descriptive;
 pub mod distributions;
 mod eft;
 mod error;
+pub mod forecast;
 pub mod hypothesis;
 pub mod linalg;
 pub mod metrics;

@@ -216,6 +216,36 @@ fn main() {
             .fit(black_box(&baskets))
     });
 
+    // Forecasting: Holt–Winters on one long series; the global model on
+    // 1 000 daily series of a year each.
+    let long: Vec<f64> = (0..ROWS.min(100_000))
+        .map(|i| 100.0 + 0.01 * i as f64 + 10.0 * ((i % 7) as f64) + t[i])
+        .collect();
+    b.run("holt_winters_weekly_100k", long.len() as u64, || {
+        ferrostat::forecast::HoltWinters::new()
+            .season(7)
+            .fit(black_box(&long))
+    });
+    let n_series = (ROWS / 365).clamp(2, 1_000);
+    let daily: Vec<Vec<f64>> = (0..n_series)
+        .map(|s| {
+            (0..365)
+                .map(|d| 50.0 + s as f64 + 10.0 * ((d % 7) as f64) + t[(s * 365 + d) % ROWS])
+                .collect()
+        })
+        .collect();
+    b.run(
+        "global_forecaster_1k_series_x_365",
+        (n_series * 365) as u64,
+        || {
+            ferrostat::forecast::GlobalForecaster::new().season(7).fit(
+                black_box(&daily),
+                None,
+                &mut Rng::seed_from_u64(3),
+            )
+        },
+    );
+
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
     let log = LogisticRegression::new().l2(1e-4).fit(&x, &y).ok();
