@@ -27,25 +27,37 @@
 // pattern matching, so out-of-bounds access cannot panic.
 #![deny(clippy::indexing_slicing)]
 
+mod bernoulli;
 mod beta;
 mod binomial;
+mod categorical;
 mod chi_squared;
+mod dirichlet;
 mod exponential;
 mod fisher_f;
 mod gamma;
+mod kl;
+mod laplace;
 mod lognormal;
+mod mvn;
 pub(crate) mod normal;
 mod poisson;
 mod student_t;
 mod uniform;
 
+pub use bernoulli::Bernoulli;
 pub use beta::Beta;
 pub use binomial::Binomial;
+pub use categorical::Categorical;
 pub use chi_squared::ChiSquared;
+pub use dirichlet::Dirichlet;
 pub use exponential::Exponential;
 pub use fisher_f::FisherF;
 pub use gamma::Gamma;
+pub use kl::KlDivergence;
+pub use laplace::Laplace;
 pub use lognormal::LogNormal;
+pub use mvn::MultivariateNormal;
 pub use normal::Normal;
 pub use poisson::Poisson;
 pub use student_t::StudentT;

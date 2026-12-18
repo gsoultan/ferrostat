@@ -22,6 +22,7 @@ pub use beta_inc::{beta_inc, beta_inc_inv};
 #[allow(unused_imports)] // For distributions that carry an argument's rounding error.
 pub(crate) use erf::erfc_dd;
 pub use erf::{erf, erf_inv, erfc, erfc_inv};
+pub(crate) use gamma_inc::log1pmx;
 pub use gamma_inc::{gamma_p, gamma_p_inv, gamma_q, gamma_q_inv};
 
 /// `ln(√(2π))`.

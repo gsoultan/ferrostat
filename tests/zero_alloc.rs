@@ -195,6 +195,40 @@ fn distributions_and_kde_evaluation_never_allocate() {
     // allocate.
     let kde = Kde::new(&data(1000), 0.3, Kernel::Parabolic).unwrap();
     assert_no_alloc!(kde.pdf(0.1) + kde.cdf(0.1), kde.fill(&mut rng, &mut out));
+    // Phase 6 distributions and KL divergences, once built.
+    use ferrostat::distributions::{
+        Bernoulli, Categorical, Dirichlet, KlDivergence, Laplace, MultivariateNormal,
+    };
+    let lap = Laplace::new(0.5, 2.0).unwrap();
+    let bern = Bernoulli::new(0.3).unwrap();
+    let cat = Categorical::new(&[1.0, 2.0, 0.0, 3.0]).unwrap();
+    let cat2 = Categorical::new(&[1.0, 1.0, 1.0, 1.0]).unwrap();
+    let dir = Dirichlet::new(&[0.5, 2.0, 3.0]).unwrap();
+    let dir2 = Dirichlet::new(&[1.0, 1.0, 1.0]).unwrap();
+    let cov = ferrostat::linalg::Matrix::from_rows(&[vec![2.0, 0.3], vec![0.3, 1.0]]).unwrap();
+    let mvn = MultivariateNormal::new(&[0.0, 1.0], &cov).unwrap();
+    let mvn2 = MultivariateNormal::new(&[1.0, 0.0], &cov).unwrap();
+    let mut x3 = [0.0; 3];
+    let mut x2 = [0.0; 2];
+    let rows = ferrostat::linalg::Matrix::zeros(10_000, 2);
+    let mut dens = vec![0.0; 10_000];
+    // The first parallel call starts the thread pool.
+    mvn.ln_pdf_rows(&rows, &mut dens).unwrap();
+    assert_no_alloc!(
+        lap.cdf(1.0) + lap.ppf(0.2) + lap.ln_pdf(3.0),
+        lap.fill(&mut rng, &mut out),
+        bern.pmf(1) + bern.entropy(),
+        cat.cdf(1) + cat.ppf(0.5) + cat.entropy(),
+        cat.fill(&mut rng, &mut counts),
+        dir.ln_pdf(&[0.2, 0.3, 0.5]).unwrap() + dir.entropy(),
+        dir.sample_into(&mut rng, &mut x3).unwrap(),
+        mvn.ln_pdf(&[0.1, 0.2]).unwrap(),
+        mvn.sample_into(&mut rng, &mut x2).unwrap(),
+        mvn.ln_pdf_rows(&rows, &mut dens).unwrap(),
+        lap.kl_divergence(&lap).unwrap() + bern.kl_divergence(&bern).unwrap(),
+        cat.kl_divergence(&cat2).unwrap() + dir.kl_divergence(&dir2).unwrap(),
+        mvn.kl_divergence(&mvn2).unwrap(),
+    );
 }
 
 #[test]

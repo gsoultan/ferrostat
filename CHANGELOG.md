@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased: distributions (phase 6)
+
+- `Laplace` (continuous) and `Bernoulli`, `Categorical` (discrete) on the
+  shared `Continuous` / `Discrete` API, with maximum-likelihood fits.
+- `Dirichlet` and `MultivariateNormal`: densities, entropy, moments,
+  allocation-free draws, a parallel `ln_pdf_rows`, and an MLE fit for
+  the multivariate normal.
+- `KlDivergence`: closed-form KL for Normal, MVN, Bernoulli, categorical,
+  Uniform, Exponential, Laplace, Gamma, Beta, Dirichlet and Poisson,
+  written so that nearly equal distributions keep full relative
+  precision; checked against 60-digit mpmath values.
+
 ## Unreleased: AutoML (phase 5)
 
 - `automl::AutoMl`: searches boosted trees, random forests, logistic or

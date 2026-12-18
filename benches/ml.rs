@@ -260,6 +260,47 @@ fn main() {
         });
     }
 
+    b.group("distributions");
+    let mut cov = Matrix::zeros(FEATURES, FEATURES);
+    for i in 0..FEATURES {
+        for j in 0..FEATURES {
+            cov[(i, j)] = if i == j { 2.0 } else { 0.1 };
+        }
+    }
+    if let Ok(mvn) = ferrostat::distributions::MultivariateNormal::new(&[0.0; FEATURES], &cov) {
+        let mut dens = vec![0.0; ROWS];
+        b.run("mvn_ln_pdf_rows_d20", rows, || {
+            mvn.ln_pdf_rows(black_box(&x), &mut dens)
+        });
+        let mut draw = [0.0; FEATURES];
+        let mut rng = Rng::seed_from_u64(5);
+        b.run("mvn_sample_d20", rows, || {
+            for _ in 0..ROWS {
+                let _ = mvn.sample_into(&mut rng, &mut draw);
+            }
+            black_box(draw[0])
+        });
+    }
+    let weights: Vec<f64> = (0..1000).map(|k| (k % 17) as f64 + 0.5).collect();
+    if let Ok(cat) = ferrostat::distributions::Categorical::new(&weights) {
+        use ferrostat::distributions::Discrete;
+        let mut draws = vec![0u64; ROWS];
+        let mut rng = Rng::seed_from_u64(6);
+        b.run("categorical_sample_k1000", rows, || {
+            cat.fill(&mut rng, black_box(&mut draws))
+        });
+    }
+    if let Ok(dir) = ferrostat::distributions::Dirichlet::new(&[0.5; FEATURES]) {
+        let mut draw = [0.0; FEATURES];
+        let mut rng = Rng::seed_from_u64(7);
+        b.run("dirichlet_sample_k20", rows, || {
+            for _ in 0..ROWS {
+                let _ = dir.sample_into(&mut rng, &mut draw);
+            }
+            black_box(draw[0])
+        });
+    }
+
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
     let log = LogisticRegression::new().l2(1e-4).fit(&x, &y).ok();

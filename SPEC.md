@@ -94,9 +94,11 @@ ferrostat/
 Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`, `isf`, `mean`, `variance`, `skewness`, `kurtosis`, `entropy`, `sample`, and `fit` from data (maximum likelihood or method of moments).
 
 - [x] Continuous, first batch: Normal (with Python `NormalDist` parity), LogNormal, Uniform, Exponential, Gamma, Beta, χ², Student-t, F.
-- [ ] Continuous, rest: Cauchy, Laplace, Logistic, Weibull, Pareto, Gumbel, Rayleigh, Triangular, Multivariate Normal.
+- [x] mimir's set: Laplace, Multivariate Normal, Dirichlet, and closed-form KL divergences (Normal, MVN, Bernoulli, categorical, Uniform, Exponential, Laplace, Gamma, Beta, Dirichlet, Poisson).
+- [ ] Continuous, rest: Cauchy, Logistic, Weibull, Pareto, Gumbel, Rayleigh, Triangular.
 - [x] Discrete, first batch: Binomial, Poisson.
-- [ ] Discrete, rest: Bernoulli, Geometric, Negative Binomial, Hypergeometric, Discrete Uniform, Categorical, Multinomial.
+- [x] Discrete, mimir's set: Bernoulli, Categorical.
+- [ ] Discrete, rest: Geometric, Negative Binomial, Hypergeometric, Discrete Uniform, Multinomial.
 
 ### 3. Hypothesis testing (v0.3)
 
