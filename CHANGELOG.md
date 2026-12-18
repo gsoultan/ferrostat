@@ -47,6 +47,9 @@
   `intercept_`.
 - `LinearSvc` (hinge or squared hinge, one-vs-rest) with a primal Newton
   solver and liblinear's dual coordinate descent with shrinking.
+- `Svc::probability(true)`: libsvm's Platt scaling (5-fold
+  cross-validated decision values) and pairwise coupling, through
+  `PredictProba`; held-out log loss within 0.01 of scikit-learn's.
 
 ## Unreleased: machine learning, phase 3 (unsupervised)
 

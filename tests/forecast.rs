@@ -1,7 +1,12 @@
 //! Forecasting against mimir (run on the same series) and exact
 //! references.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::excessive_precision)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::excessive_precision
+)]
 
 use ferrostat::forecast::*;
 use ferrostat::linalg::Matrix;

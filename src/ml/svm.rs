@@ -591,6 +591,7 @@ const DEFAULT: SvmParams = SvmParams {
 pub struct Svc {
     params: SvmParams,
     class_weight: Vec<f64>,
+    probability: bool,
 }
 
 impl Default for Svc {
@@ -605,10 +606,22 @@ impl Svc {
         Self {
             params: DEFAULT,
             class_weight: Vec::new(),
+            probability: false,
         }
     }
 
     svm_setters!();
+
+    /// Also learns class probabilities, as libsvm and scikit-learn's
+    /// `probability=True` do: for each pair of classes, a Platt sigmoid
+    /// fitted (libsvm's Newton method) to decision values from an internal
+    /// 5-fold cross-validation, coupled across pairs by Wu, Lin and Weng's
+    /// (2004) method. The folds come from a fixed random stream, so fits
+    /// are reproducible. Costs five extra fits per pair.
+    pub fn probability(mut self, on: bool) -> Self {
+        self.probability = on;
+        self
+    }
 
     /// Multiplies `C` for the rows of class `k` by `weights[k]`.
     pub fn class_weight(mut self, weights: &[f64]) -> Self {
@@ -654,6 +667,7 @@ impl Svc {
         let mut coef = try_vec(x.rows() * (k - 1), 0.0)?;
         let mut is_sv = try_vec(x.rows(), false)?;
         let mut rho = Vec::with_capacity(pairs);
+        let (mut prob_a, mut prob_b) = (Vec::new(), Vec::new());
         let mut iterations = 0;
         let mut converged = true;
         for a in 0..k {
@@ -673,9 +687,9 @@ impl Svc {
                     budget,
                     Dual {
                         map: (0..l as u32).collect(),
-                        y: yv,
+                        y: yv.clone(),
                         p: try_vec(l, -1.0)?,
-                        c: cv,
+                        c: cv.clone(),
                     },
                     self.params.tol,
                     self.params.max_iter(l),
@@ -683,6 +697,12 @@ impl Svc {
                 iterations += r.iterations;
                 converged &= r.converged;
                 rho.push(r.rho);
+                if self.probability {
+                    let (pa, pb) =
+                        self.platt(x, &rows, &yv, &cv, kern, budget, (a * k + b) as u64)?;
+                    prob_a.push(pa);
+                    prob_b.push(pb);
+                }
                 for (t, &al) in r.alpha.iter().enumerate() {
                     if al > 0.0 {
                         let row = rows[t] as usize;
@@ -725,7 +745,76 @@ impl Svc {
             support: sv_rows,
             iterations,
             converged,
+            prob_a,
+            prob_b,
         })
+    }
+
+    /// Platt's `(A, B)` for one pair from 5-fold cross-validated decision
+    /// values (libsvm's `svm_binary_svc_probability`).
+    #[allow(clippy::too_many_arguments)]
+    fn platt(
+        &self,
+        x: &Matrix,
+        rows: &[u32],
+        y: &[f64],
+        c: &[f64],
+        kern: Kern,
+        budget: usize,
+        stream: u64,
+    ) -> Result<(f64, f64)> {
+        const FOLDS: usize = 5;
+        let l = rows.len();
+        let mut perm: Vec<u32> = (0..l as u32).collect();
+        crate::random::Rng::stream(0x0070_6c61_7474, stream).shuffle(&mut perm);
+        let mut dec = try_vec(l, 0.0)?;
+        for f in 0..FOLDS {
+            let (lo, hi) = (f * l / FOLDS, (f + 1) * l / FOLDS);
+            let train: Vec<u32> = perm[..lo].iter().chain(&perm[hi..]).copied().collect();
+            let pos = train.iter().filter(|&&t| y[t as usize] > 0.0).count();
+            let neg = train.len() - pos;
+            if pos == 0 || neg == 0 {
+                // One class only: libsvm's constant decisions.
+                let v = if pos > 0 {
+                    1.0
+                } else if neg > 0 {
+                    -1.0
+                } else {
+                    0.0
+                };
+                for &t in &perm[lo..hi] {
+                    dec[t as usize] = v;
+                }
+                continue;
+            }
+            let sub: Vec<u32> = train.iter().map(|&t| rows[t as usize]).collect();
+            let m = train.len();
+            let r = smo(
+                x,
+                &sub,
+                kern,
+                budget,
+                Dual {
+                    map: (0..m as u32).collect(),
+                    y: train.iter().map(|&t| y[t as usize]).collect(),
+                    p: try_vec(m, -1.0)?,
+                    c: train.iter().map(|&t| c[t as usize]).collect(),
+                },
+                self.params.tol,
+                self.params.max_iter(m),
+            )?;
+            for &t in &perm[lo..hi] {
+                let xt = x.row(rows[t as usize] as usize);
+                let mut v = -r.rho;
+                for (s, &al) in r.alpha.iter().enumerate() {
+                    if al > 0.0 {
+                        v += al * y[train[s] as usize] * kern.eval(x.row(sub[s] as usize), xt);
+                    }
+                }
+                dec[t as usize] = v;
+            }
+        }
+        Ok(sigmoid_train(&dec, y))
     }
 }
 
@@ -742,6 +831,120 @@ pub struct FittedSvc {
     support: Vec<usize>,
     iterations: usize,
     converged: bool,
+    prob_a: Vec<f64>,
+    prob_b: Vec<f64>,
+}
+
+/// libsvm's `sigmoid_train`: Platt's `P(y = 1 | f) = 1 / (1 + exp(A f + B))`
+/// fitted by Newton's method with backtracking, on targets smoothed by
+/// the class counts.
+fn sigmoid_train(dec: &[f64], y: &[f64]) -> (f64, f64) {
+    let prior1 = y.iter().filter(|&&v| v > 0.0).count() as f64;
+    let prior0 = y.len() as f64 - prior1;
+    let (max_iter, min_step, sigma, eps) = (100, 1e-10, 1e-12, 1e-5);
+    let hi = (prior1 + 1.0) / (prior1 + 2.0);
+    let lo = 1.0 / (prior0 + 2.0);
+    let target = |v: f64| if v > 0.0 { hi } else { lo };
+    let fval_at = |a: f64, b: f64| {
+        dec.iter()
+            .zip(y)
+            .map(|(&f, &v)| {
+                let t = target(v);
+                let z = f * a + b;
+                if z >= 0.0 {
+                    t * z + (-z).exp().ln_1p()
+                } else {
+                    (t - 1.0) * z + z.exp().ln_1p()
+                }
+            })
+            .sum::<f64>()
+    };
+    let (mut a, mut b) = (0.0, ((prior0 + 1.0) / (prior1 + 1.0)).ln());
+    let mut fval = fval_at(a, b);
+    for _ in 0..max_iter {
+        let (mut h11, mut h22, mut h21, mut g1, mut g2) = (sigma, sigma, 0.0, 0.0, 0.0);
+        for (&f, &v) in dec.iter().zip(y) {
+            let z = f * a + b;
+            let (p, q) = if z >= 0.0 {
+                let e = (-z).exp();
+                (e / (1.0 + e), 1.0 / (1.0 + e))
+            } else {
+                let e = z.exp();
+                (1.0 / (1.0 + e), e / (1.0 + e))
+            };
+            let d2 = p * q;
+            h11 += f * f * d2;
+            h22 += d2;
+            h21 += f * d2;
+            let d1 = target(v) - p;
+            g1 += f * d1;
+            g2 += d1;
+        }
+        if g1.abs() < eps && g2.abs() < eps {
+            break;
+        }
+        let det = h11 * h22 - h21 * h21;
+        let da = -(h22 * g1 - h21 * g2) / det;
+        let db = -(-h21 * g1 + h11 * g2) / det;
+        let gd = g1 * da + g2 * db;
+        let mut step = 1.0;
+        while step >= min_step {
+            let (na, nb) = (a + step * da, b + step * db);
+            let nf = fval_at(na, nb);
+            if nf < fval + 1e-4 * step * gd {
+                a = na;
+                b = nb;
+                fval = nf;
+                break;
+            }
+            step /= 2.0;
+        }
+        if step < min_step {
+            break;
+        }
+    }
+    (a, b)
+}
+
+/// libsvm's `multiclass_probability`: the class probabilities `p` most
+/// consistent with the pairwise ones `r` (`k × k`, `r[i][j] = P(i | i or
+/// j)`), Wu, Lin and Weng's (2004) second method. `q` is `k × k` scratch
+/// and `qp` `k`.
+fn couple(k: usize, r: &[f64], p: &mut [f64], q: &mut [f64], qp: &mut [f64]) {
+    let max_iter = 100.max(k);
+    let eps = 0.005 / k as f64;
+    for t in 0..k {
+        p[t] = 1.0 / k as f64;
+        q[t * k + t] = 0.0;
+        for j in 0..t {
+            q[t * k + t] += r[j * k + t] * r[j * k + t];
+            q[t * k + j] = q[j * k + t];
+        }
+        for j in t + 1..k {
+            q[t * k + t] += r[j * k + t] * r[j * k + t];
+            q[t * k + j] = -r[j * k + t] * r[t * k + j];
+        }
+    }
+    for _ in 0..max_iter {
+        let mut pqp = 0.0;
+        for t in 0..k {
+            qp[t] = (0..k).map(|j| q[t * k + j] * p[j]).sum();
+            pqp += p[t] * qp[t];
+        }
+        let max_error = qp.iter().map(|v| (v - pqp).abs()).fold(0.0, f64::max);
+        if max_error < eps {
+            break;
+        }
+        for t in 0..k {
+            let diff = (-qp[t] + pqp) / q[t * k + t];
+            p[t] += diff;
+            pqp = (pqp + diff * (diff * q[t * k + t] + 2.0 * qp[t])) / (1.0 + diff) / (1.0 + diff);
+            for j in 0..k {
+                qp[j] = (qp[j] + diff * q[t * k + j]) / (1.0 + diff);
+                p[j] /= 1.0 + diff;
+            }
+        }
+    }
 }
 
 impl FittedSvc {
@@ -807,6 +1010,65 @@ impl FittedSvc {
         let mut d = [0.0];
         self.decisions(row, &mut d);
         Ok(-d[0])
+    }
+}
+
+impl super::PredictProba for FittedSvc {
+    fn n_classes(&self) -> usize {
+        self.n_classes
+    }
+
+    /// Class probabilities from Platt scaling and pairwise coupling; needs
+    /// a fit with [`Svc::probability`].
+    fn predict_proba_into(&self, x: &Matrix, out: &mut Matrix) -> Result<()> {
+        if self.prob_a.is_empty() {
+            return Err(StatError::InvalidParameter(
+                "fit with probability(true) for probabilities",
+            ));
+        }
+        check_predict(x, self.sv.cols())?;
+        let k = self.n_classes;
+        super::check_out(out, x.rows(), k)?;
+        let pairs = k * (k - 1) / 2;
+        let failed = AtomicBool::new(false);
+        par::rows(
+            out.as_mut_slice(),
+            k,
+            self.sv.rows() * self.sv.cols(),
+            |first, block| {
+                let res = with_scratch(pairs + 2 * k * k + k, 0.0, |buf| {
+                    let (dec, rest) = buf.split_at_mut(pairs);
+                    let (r, rest) = rest.split_at_mut(k * k);
+                    let (q, qp) = rest.split_at_mut(k * k);
+                    for (j, o) in block.chunks_exact_mut(k).enumerate() {
+                        self.decisions(x.row(first + j), dec);
+                        let mut p = 0;
+                        for a in 0..k {
+                            for b in a + 1..k {
+                                let z = dec[p] * self.prob_a[p] + self.prob_b[p];
+                                let s = if z >= 0.0 {
+                                    (-z).exp() / (1.0 + (-z).exp())
+                                } else {
+                                    1.0 / (1.0 + z.exp())
+                                };
+                                let s = s.clamp(1e-7, 1.0 - 1e-7);
+                                r[a * k + b] = s;
+                                r[b * k + a] = 1.0 - s;
+                                p += 1;
+                            }
+                        }
+                        couple(k, r, o, q, qp);
+                    }
+                });
+                if res.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        if failed.into_inner() {
+            return Err(StatError::InvalidParameter("allocation too large"));
+        }
+        Ok(())
     }
 }
 
