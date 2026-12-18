@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased: AutoML (phase 5)
+
+- `automl::AutoMl`: searches boosted trees, random forests, logistic or
+  ridge regression, RBF SVMs (up to 10 000 rows), k-NN (up to 50 000
+  rows) and Gaussian naive Bayes, scored by cross-validated log loss or
+  RMSE (a held-out fifth past 20 000 rows), with a time budget, and
+  fits the winner to every row.
+- `AutoMl::stack(n)`: greedy ensemble selection over the best `n`
+  candidates' out-of-fold answers, kept when 0.5% better.
+
 ## Unreleased: forecasting (phase 5)
 
 - `forecast::HoltWinters`: damped-trend smoothing with an additive

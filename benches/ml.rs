@@ -245,6 +245,20 @@ fn main() {
             )
         },
     );
+    let auto_rows = ROWS / 10;
+    let xa = Matrix::from_vec(
+        auto_rows,
+        FEATURES,
+        x.as_slice()[..auto_rows * FEATURES].to_vec(),
+    )
+    .ok();
+    if let Some(xa) = &xa {
+        b.run("automl_classifier_6_trials_100k", auto_rows as u64, || {
+            ferrostat::automl::AutoMl::new()
+                .trials(6)
+                .search_classifier(black_box(xa), &y[..auto_rows])
+        });
+    }
 
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();

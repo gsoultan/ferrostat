@@ -89,6 +89,7 @@
 #![forbid(unsafe_code)]
 
 mod alternative;
+pub mod automl;
 #[cfg(feature = "bigfloat")]
 pub mod bigfloat;
 pub mod density;
