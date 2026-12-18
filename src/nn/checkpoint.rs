@@ -28,12 +28,19 @@ fn width<T: Float>() -> usize {
 
 /// Writes every parameter of `tape` (trainable or frozen) to `w`.
 pub fn save<T: Float, W: Write>(tape: &Tape<T>, w: &mut W) -> Result<()> {
+    let all: Vec<Var> = tape.params().collect();
+    save_params(tape, &all, w)
+}
+
+/// Writes parameters `params` of `tape`, in that order, to `w` (an
+/// adapter's, say).
+pub fn save_params<T: Float, W: Write>(tape: &Tape<T>, params: &[Var], w: &mut W) -> Result<()> {
     let wd = width::<T>();
     w.write_all(&MAGIC).map_err(io)?;
     w.write_all(&[wd as u8]).map_err(io)?;
-    w.write_all(&(tape.n_params() as u64).to_le_bytes())
+    w.write_all(&(params.len() as u64).to_le_bytes())
         .map_err(io)?;
-    for p in tape.params() {
+    for &p in params {
         let t = tape.value(p)?;
         let dims = t.dims();
         w.write_all(&[dims.len() as u8]).map_err(io)?;
@@ -67,17 +74,26 @@ fn read_u64<R: Read>(r: &mut R) -> Result<u64> {
 /// must have the same count, order, shapes and value width. Values are
 /// checked to be finite. On error the parameters may be partly loaded.
 pub fn load<T: Float, R: Read>(tape: &mut Tape<T>, r: &mut R) -> Result<()> {
+    let all: Vec<Var> = (0..tape.n_params()).map(Var::from_index).collect();
+    load_params(tape, &all, r)
+}
+
+/// Reads parameters written by [`save_params`] into `params` of `tape`,
+/// which must match them in count, order, shapes and value width.
+pub fn load_params<T: Float, R: Read>(tape: &mut Tape<T>, params: &[Var], r: &mut R) -> Result<()> {
     let wd = width::<T>();
     let mut head = [0u8; 9];
     r.read_exact(&mut head).map_err(io)?;
     if head[..8] != MAGIC || usize::from(head[8]) != wd {
         return Err(corrupt());
     }
-    if read_u64(r)? != tape.n_params() as u64 {
+    if read_u64(r)? != params.len() as u64 {
         return Err(corrupt());
     }
-    for i in 0..tape.n_params() {
-        let p = Var::from_index(i);
+    for &p in params {
+        if !tape.is_param(p) {
+            return Err(StatError::InvalidParameter("not a parameter"));
+        }
         let mut nd = [0u8; 1];
         r.read_exact(&mut nd).map_err(io)?;
         {

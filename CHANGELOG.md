@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased: reinforcement learning (phase 9d)
+
+- `rl`: an `Env` trait that writes observations into the caller's buffer,
+  `Policy`, `evaluate`, Gymnasium's CartPole-v1 (checked step by step
+  against its equations) and mimir's Chain.
+- `Ppo` / `train_ppo`: PPO with GAE, clipped surrogate, value loss,
+  optional entropy bonus and Stable Baselines3's defaults; balances
+  CartPole (≥ 300 of 500 steps) after 40 000 steps.
+- `Dqn` / `train_dqn`: deep Q-learning with replay, double-Q targets, a
+  target network, Huber loss and gradient clipping; walks the chain to
+  its far reward.
+- Offline: `Log`, `Episode`, `record`, `Log::split`, `fitted_q`
+  (fitted Q-iteration on boosted trees with batch-constrained support) and
+  `Q::estimate` (weighted doubly robust off-policy evaluation with fitted
+  Q evaluation and a bootstrap range); on mimir's customer simulation the
+  estimate lands within 4% of the simulated truth.
+- Agents act and train without allocating per step.
+
 ## Unreleased: audio (phase 9c)
 
 - `audio::fft`: complex and real FFTs of any length (mixed radix 2, 3, 4,

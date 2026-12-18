@@ -672,3 +672,43 @@ fn audio_features_and_classifier_training_never_allocate() {
     }
     assert_eq!(allocations(|| step(&mut tape)), 0);
 }
+
+#[test]
+fn reinforcement_learning_agents_act_without_allocating() {
+    use ferrostat::rl::{train_dqn, train_ppo, CartPole, Chain, DqnConfig, Env, Policy, PpoConfig};
+    let cfg = PpoConfig {
+        steps: 2048,
+        ..PpoConfig::default()
+    };
+    let mut ppo = train_ppo(|_| CartPole::new(), &cfg, &mut |_, _| {}).unwrap();
+    let mut chain = Chain::new(6);
+    let dcfg = DqnConfig {
+        steps: 600,
+        start_after: 100,
+        hidden: vec![16],
+        ..DqnConfig::default()
+    };
+    let mut dqn = train_dqn(&mut chain, &dcfg, &mut |_, _| {}).unwrap();
+    let mut env = CartPole::new();
+    let mut obs = [0.0f32; 4];
+    let mut cobs = [0.0f32; 6];
+    env.reset(1, &mut obs);
+    chain.reset(1, &mut cobs);
+    ppo.act(&obs);
+    dqn.act(&cobs);
+    assert_eq!(
+        allocations(|| {
+            for _ in 0..100 {
+                let a = ppo.act(&obs);
+                if env.step(a, &mut obs).done {
+                    env.reset(2, &mut obs);
+                }
+                let b = dqn.act(&cobs);
+                if chain.step(b, &mut cobs).done {
+                    chain.reset(2, &mut cobs);
+                }
+            }
+        }),
+        0
+    );
+}

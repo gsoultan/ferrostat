@@ -734,7 +734,12 @@ impl<T: Float> Tape<T> {
         Ok((node.value.data_mut(), node.grad.as_deref()))
     }
 
-    /// Whether a parameter is trainable.
+    /// Whether `p` is a parameter (trainable or frozen).
+    pub fn is_param(&self, p: Var) -> bool {
+        p.0 < self.n_params
+    }
+
+    /// Whether `p` is a parameter whose gradient is kept.
     pub fn is_trainable(&self, p: Var) -> bool {
         p.0 < self.n_params && self.nodes[p.0].needs_grad
     }

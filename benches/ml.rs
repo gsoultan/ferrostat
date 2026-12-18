@@ -530,6 +530,42 @@ fn main() {
         }
     }
 
+    b.group("rl");
+    {
+        use ferrostat::rl::{
+            fitted_q, record, train_dqn, train_ppo, CartPole, DqnConfig, OfflineConfig, PpoConfig,
+        };
+        let big = !cfg!(debug_assertions);
+        let steps = if big { 16_384 } else { 2048 };
+        let cfg = PpoConfig {
+            steps,
+            ..PpoConfig::default()
+        };
+        b.run("ppo_cartpole_16k_steps", steps as u64, || {
+            train_ppo(|_| CartPole::new(), &cfg, &mut |_, _| {})
+        });
+        let dsteps = if big { 10_000 } else { 500 };
+        let dcfg = DqnConfig {
+            steps: dsteps,
+            start_after: 100,
+            ..DqnConfig::default()
+        };
+        b.run("dqn_cartpole_10k_steps", dsteps as u64, || {
+            train_dqn(&mut CartPole::new(), &dcfg, &mut |_, _| {})
+        });
+        let eps = if big { 300 } else { 20 };
+        if let Ok(log) = record(&mut CartPole::new(), None, 1.0, eps, 1) {
+            let ocfg = OfflineConfig {
+                iterations: 10,
+                trees: 50,
+                ..OfflineConfig::default()
+            };
+            b.run("fitted_q_cartpole_300_episodes", log.steps() as u64, || {
+                fitted_q(&log, &ocfg)
+            });
+        }
+    }
+
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
     let log = LogisticRegression::new().l2(1e-4).fit(&x, &y).ok();
