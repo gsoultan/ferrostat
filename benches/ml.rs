@@ -361,6 +361,60 @@ fn main() {
         }
     }
 
+    b.group("nn");
+    {
+        use ferrostat::nn::optim::Optimizer;
+        use ferrostat::nn::{Cell, Module, Recurrent, TransformerBlock};
+        use ferrostat::tensor::{Tape, Tensor};
+        let mut rng = Rng::seed_from_u64(12);
+        let big = !cfg!(debug_assertions);
+        // One AdamW step over a million parameters.
+        let np = if big { 1 << 20 } else { 1 << 12 };
+        let mut tape = Tape::<f32>::new();
+        if let Ok(Ok(w)) = Tensor::randn(&[np], &mut rng).map(|t| tape.param(t)) {
+            let mut opt = Optimizer::adamw(1e-3);
+            let grads = tape.sum_all(w).and_then(|l| tape.backward(l));
+            if grads.is_ok() {
+                b.run("adamw_step_1m_params", np as u64, || opt.step(&mut tape));
+            }
+        }
+        // LSTM forward and backward: 64 sequences of 32 steps, 32 → 128.
+        let (bs, steps) = if big { (64, 32) } else { (4, 4) };
+        let mut tape = Tape::<f32>::new();
+        let lstm = Recurrent::new(&mut tape, Cell::Lstm, 32, 128, 1, &mut rng);
+        let seq = Tensor::<f32>::randn(&[bs, steps, 32], &mut rng);
+        if let (Ok(mut lstm), Ok(seq)) = (lstm, seq) {
+            b.run("lstm_fwd_bwd_64x32x32_h128", (bs * steps) as u64, || {
+                tape.reset();
+                let s = tape.input(&seq)?;
+                let h = lstm.forward(&mut tape, s)?;
+                let l = tape.mean_all(h)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+        }
+        // A transformer block forward and backward: 16 × 128 tokens, 128 wide.
+        let (bs, tokens) = if big { (16, 128) } else { (2, 8) };
+        let mut tape = Tape::<f32>::new();
+        let block = TransformerBlock::new(&mut tape, 128, 4, 512, &mut rng);
+        let seq = Tensor::<f32>::randn(&[bs, tokens, 128], &mut rng);
+        if let (Ok(block), Ok(seq)) = (block, seq) {
+            let mut block = block.causal(true);
+            b.run(
+                "transformer_fwd_bwd_16x128_e128",
+                (bs * tokens) as u64,
+                || {
+                    tape.reset();
+                    let s = tape.input(&seq)?;
+                    let h = block.forward(&mut tape, s)?;
+                    let l = tape.mean_all(h)?;
+                    tape.zero_grad();
+                    tape.backward(l)
+                },
+            );
+        }
+    }
+
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
     let log = LogisticRegression::new().l2(1e-4).fit(&x, &y).ok();

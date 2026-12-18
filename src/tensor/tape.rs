@@ -14,6 +14,10 @@ impl Var {
     pub fn index(self) -> usize {
         self.0
     }
+
+    pub(crate) const fn from_index(i: usize) -> Self {
+        Self(i)
+    }
 }
 
 /// Settings of a 2-D convolution: stride, zero padding and dilation, each
@@ -86,6 +90,52 @@ enum Unary<T> {
     Scale(T),
     Shift(T),
     LeakyRelu(T),
+}
+
+/// Expands `$call!(variant)` for the variant of `$u`, so each kernel is
+/// compiled for one operation (no per-element branch on the operation).
+macro_rules! each_unary {
+    ($u:expr, $call:ident) => {
+        match $u {
+            Unary::Neg => $call!(Unary::Neg),
+            Unary::Abs => $call!(Unary::Abs),
+            Unary::Exp => $call!(Unary::Exp),
+            Unary::Expm1 => $call!(Unary::Expm1),
+            Unary::Ln => $call!(Unary::Ln),
+            Unary::Ln1p => $call!(Unary::Ln1p),
+            Unary::Sqrt => $call!(Unary::Sqrt),
+            Unary::Recip => $call!(Unary::Recip),
+            Unary::Sin => $call!(Unary::Sin),
+            Unary::Cos => $call!(Unary::Cos),
+            Unary::Tanh => $call!(Unary::Tanh),
+            Unary::Sigmoid => $call!(Unary::Sigmoid),
+            Unary::Relu => $call!(Unary::Relu),
+            Unary::Gelu => $call!(Unary::Gelu),
+            Unary::Silu => $call!(Unary::Silu),
+            Unary::Erf => $call!(Unary::Erf),
+            Unary::Square => $call!(Unary::Square),
+            Unary::Softplus => $call!(Unary::Softplus),
+            Unary::Pow(c) => $call!(Unary::Pow(c)),
+            Unary::Scale(c) => $call!(Unary::Scale(c)),
+            Unary::Shift(c) => $call!(Unary::Shift(c)),
+            Unary::LeakyRelu(c) => $call!(Unary::LeakyRelu(c)),
+        }
+    };
+}
+
+/// As [`each_unary`], for binary operations.
+macro_rules! each_binary {
+    ($op:expr, $call:ident) => {
+        match $op {
+            Binary::Add => $call!(Binary::Add),
+            Binary::Sub => $call!(Binary::Sub),
+            Binary::Mul => $call!(Binary::Mul),
+            Binary::Div => $call!(Binary::Div),
+            Binary::Maximum => $call!(Binary::Maximum),
+            Binary::Minimum => $call!(Binary::Minimum),
+            Binary::Pow => $call!(Binary::Pow),
+        }
+    };
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -561,6 +611,37 @@ impl<T: Float> Tape<T> {
         Ok(self.push(shape, buf, Op::Leaf, false))
     }
 
+    /// An input made of rows `rows` (along the first dimension) of `t`,
+    /// gathered into a pooled buffer: a mini-batch without allocating.
+    pub fn input_rows(&mut self, t: &Tensor<T>, rows: &[usize]) -> Result<Var> {
+        let s = t.shape();
+        if s.ndim() == 0 {
+            return Err(bad("input_rows needs at least one dimension"));
+        }
+        let (_, n, width) = s.split_at_axis(0);
+        if rows.iter().any(|&r| r >= n) {
+            return Err(bad("row index out of range"));
+        }
+        let so = s.with_axis(0, Some(rows.len()))?;
+        let mut buf = self.take_dirty(so.numel())?;
+        for (o, &r) in buf.chunks_exact_mut(width.max(1)).zip(rows) {
+            o.copy_from_slice(&t.data()[r * width..(r + 1) * width]);
+        }
+        Ok(self.push(so, buf, Op::Leaf, false))
+    }
+
+    /// An input of dimensions `dims` whose value at flat position `i` is
+    /// `f(i)`, written straight into a pooled buffer (masks and constants
+    /// without allocating).
+    pub fn input_fn(&mut self, dims: &[usize], mut f: impl FnMut(usize) -> T) -> Result<Var> {
+        let shape = Shape::new(dims)?;
+        let mut buf = self.take_dirty(shape.numel())?;
+        for (i, v) in buf.iter_mut().enumerate() {
+            *v = f(i);
+        }
+        Ok(self.push(shape, buf, Op::Leaf, false))
+    }
+
     /// A leaf that is not a parameter (dropped by `reset`), with or
     /// without a gradient.
     pub fn leaf(&mut self, t: Tensor<T>, requires_grad: bool) -> Var {
@@ -662,7 +743,13 @@ impl<T: Float> Tape<T> {
     fn unary(&mut self, a: Var, u: Unary<T>) -> Result<Var> {
         let shape = self.shape_of(a)?;
         let mut out = self.take_dirty(shape.numel())?;
-        k::map(self.data(a.0), &mut out, |x| u.apply(x));
+        let x = self.data(a.0);
+        macro_rules! fwd {
+            ($v:expr) => {
+                k::map(x, &mut out, move |x| ($v).apply(x))
+            };
+        }
+        each_unary!(u, fwd);
         let ng = self.nodes[a.0].needs_grad;
         Ok(self.push(shape, out, Op::Unary(u, a.0), ng))
     }
@@ -760,15 +847,13 @@ impl<T: Float> Tape<T> {
         let (sa, sb) = (self.shape_of(a)?, self.shape_of(b)?);
         let so = sa.broadcast(&sb)?;
         let mut out = self.take_dirty(so.numel())?;
-        k::broadcast(
-            self.data(a.0),
-            &sa,
-            self.data(b.0),
-            &sb,
-            &mut out,
-            &so,
-            |x, y| op.apply(x, y),
-        );
+        let (x, y) = (self.data(a.0), self.data(b.0));
+        macro_rules! fwd {
+            ($v:expr) => {
+                k::broadcast(x, &sa, y, &sb, &mut out, &so, |p, q| ($v).apply(p, q))
+            };
+        }
+        each_binary!(op, fwd);
         let ng = self.nodes[a.0].needs_grad || self.nodes[b.0].needs_grad;
         Ok(self.push(so, out, Op::Binary(op, a.0, b.0), ng))
     }
@@ -1320,19 +1405,31 @@ impl<T: Float> Tape<T> {
             Op::Unary(u, a) => {
                 let mut g = self.take_dirty(dy.len())?;
                 // Most derivatives need only x or only y: one stream less.
+                let (x, y) = (self.data(a), self.data(i));
+                macro_rules! from_y {
+                    ($v:expr) => {
+                        k::zip_map(y, dy, &mut g, move |y, d| ($v).back(T::ZERO, y, d))
+                    };
+                }
+                macro_rules! from_d {
+                    ($v:expr) => {
+                        k::map(dy, &mut g, move |d| ($v).back(T::ZERO, T::ZERO, d))
+                    };
+                }
+                macro_rules! from_x {
+                    ($v:expr) => {
+                        k::zip_map(x, dy, &mut g, move |x, d| ($v).back(x, T::ZERO, d))
+                    };
+                }
                 match u {
                     Unary::Exp
                     | Unary::Expm1
                     | Unary::Sqrt
                     | Unary::Recip
                     | Unary::Tanh
-                    | Unary::Sigmoid => {
-                        k::zip_map(self.data(i), dy, &mut g, |y, d| u.back(T::ZERO, y, d))
-                    }
-                    Unary::Neg | Unary::Scale(_) | Unary::Shift(_) => {
-                        k::map(dy, &mut g, |d| u.back(T::ZERO, T::ZERO, d))
-                    }
-                    _ => k::zip_map(self.data(a), dy, &mut g, |x, d| u.back(x, T::ZERO, d)),
+                    | Unary::Sigmoid => each_unary!(u, from_y),
+                    Unary::Neg | Unary::Scale(_) | Unary::Shift(_) => each_unary!(u, from_d),
+                    _ => each_unary!(u, from_x),
                 }
                 self.acc(a, g);
             }

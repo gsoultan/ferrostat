@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased: neural networks (phase 8)
+
+- `nn`: a `Module` trait and layers on the tape: `Linear`, `Conv2dLayer`,
+  `Embedding`, `LayerNorm`, `RmsNorm`, `BatchNorm` (running statistics),
+  `Dropout`, `Activation` (including flatten and pooling) and
+  `Sequential`; `Recurrent` RNN, LSTM and GRU layers (stacked, batch
+  first); `MultiheadAttention` (self, cross, causal) and
+  `TransformerBlock` (post- or pre-norm). Initialization follows PyTorch.
+- `nn::loss`: cross-entropy (label smoothing), NLL, BCE and BCE with
+  logits, MSE, L1, Huber, smooth L1, KL (batch mean), Poisson and
+  Gaussian NLL, hinge, sigmoid focal, margin ranking, triplet, cosine
+  embedding and dice.
+- `nn::optim`: SGD (momentum, dampening, Nesterov), Adam, AdamW, RMSprop,
+  Adagrad, Adadelta, Adamax, NAdam, RAdam and Lion, with weight decay and
+  global-norm gradient clipping, matching PyTorch's update rules to 1e-12
+  over 30 steps; large parameters update on all cores. Schedules: step
+  decay, cosine, warm-up, exponential, polynomial, one-cycle (mimir's
+  formulas).
+- `nn::checkpoint`: save and load parameters; every header field is
+  checked against the network before any value is read.
+- `Tape::input_rows` (mini-batches gathered into pooled buffers) and
+  `Tape::input_fn`; element-wise kernels are now compiled per operation.
+  A full training step with batch norm, dropout, an LSTM, a transformer
+  block and AdamW allocates nothing after the first.
+
 ## Unreleased: tensors and autograd (phase 7)
 
 - `tensor::{Tensor, Tape, Var}`: dense `f32`/`f64` tensors (up to 6

@@ -501,3 +501,49 @@ fn training_steps_on_a_tape_never_allocate() {
     step(&mut tape);
     assert_eq!(allocations(|| step(&mut tape)), 0);
 }
+
+#[test]
+fn neural_network_training_steps_never_allocate() {
+    use ferrostat::nn::optim::Optimizer;
+    use ferrostat::nn::{
+        loss, Activation, BatchNorm, Cell as RnnCell, Dropout, Linear, Module, Recurrent,
+        Sequential, TransformerBlock,
+    };
+    use ferrostat::tensor::{Tape, Tensor};
+    let mut rng = Rng::seed_from_u64(6);
+    let mut tape = Tape::<f32>::new();
+    let mut mlp: Sequential<f32> = Sequential::new()
+        .add(Linear::new(&mut tape, 16, 32, &mut rng).unwrap())
+        .add(BatchNorm::new_1d(&mut tape, 32).unwrap())
+        .add(Activation::Relu)
+        .add(Dropout::new(0.1, 3).unwrap())
+        .add(Linear::new(&mut tape, 32, 4, &mut rng).unwrap());
+    let mut lstm = Recurrent::new(&mut tape, RnnCell::Lstm, 8, 8, 2, &mut rng).unwrap();
+    let mut block = TransformerBlock::new(&mut tape, 8, 2, 16, &mut rng)
+        .unwrap()
+        .causal(true);
+    let x = Tensor::<f32>::randn(&[5000, 16], &mut rng).unwrap();
+    let seq = Tensor::<f32>::randn(&[64, 6, 8], &mut rng).unwrap();
+    let y: Vec<usize> = (0..5000).map(|i| i % 4).collect();
+    let rows: Vec<usize> = (0..256).map(|i| (i * 17) % 5000).collect();
+    let targets: Vec<usize> = rows.iter().map(|&i| y[i]).collect();
+    let mut opt = Optimizer::adamw(1e-3).clip_grad_norm(1.0);
+    let mut step = |tape: &mut Tape<f32>| {
+        tape.reset();
+        let xb = tape.input_rows(&x, &rows).unwrap();
+        let z = mlp.forward(tape, xb).unwrap();
+        let l1 = loss::cross_entropy(tape, z, &targets, 0.1).unwrap();
+        let s = tape.input(&seq).unwrap();
+        let h = lstm.forward(tape, s).unwrap();
+        let h = block.forward(tape, h).unwrap();
+        let t = tape.input(&seq).unwrap();
+        let l2 = loss::mse(tape, h, t).unwrap();
+        let l = tape.add(l1, l2).unwrap();
+        tape.zero_grad();
+        tape.backward(l).unwrap();
+        opt.step(tape).unwrap();
+    };
+    step(&mut tape);
+    step(&mut tape);
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}

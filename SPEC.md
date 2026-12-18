@@ -152,6 +152,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Association rules: Apriori with support, confidence and lift.
 - [x] Forecasting: damped Holt–Winters, Croston (SBA, TSB), a global gradient-boosted forecaster with known-ahead inputs and holiday events, hierarchical reconciliation (bottom-up, OLS, structural WLS, MinT).
 - [x] Tensors and autograd: f32/f64 tensors up to 6-D, a tape with pooled buffers, broadcasting element-wise ops, batched matmul, reductions, softmax, shape ops, embedding lookup, fused cross-entropy, layer norm, conv2d, pooling.
+- [x] Neural networks: linear, convolution, embedding, layer/RMS/batch norm, dropout, RNN/LSTM/GRU, multi-head attention and transformer blocks; 15 losses; 10 optimizers with PyTorch's update rules and gradient clipping; learning-rate schedules; parameter checkpoints.
 - [ ] Tensors, later: second derivatives, FFT, linear-algebra gradients, vmap/JVP, half precision, quantized weights.
 - [x] AutoML: search over boosted trees, forests, linear models, SVMs, k-NN and naive Bayes by cross-validated log loss or RMSE (held-out fifth past 20 000 rows), with greedy ensemble selection (Caruana et al. 2004).
 - [x] Multi-core fitting and prediction on looma.

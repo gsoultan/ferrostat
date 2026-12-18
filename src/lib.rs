@@ -102,6 +102,7 @@ pub mod hypothesis;
 pub mod linalg;
 pub mod metrics;
 pub mod ml;
+pub mod nn;
 pub mod numeric;
 pub mod preprocessing;
 pub mod random;
