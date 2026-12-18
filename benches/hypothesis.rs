@@ -6,7 +6,7 @@ use std::hint::black_box;
 
 mod harness;
 
-use ferrostat::distributions::{Continuous, Normal};
+use ferrostat::distributions::{Continuous, Normal, StudentizedRange};
 use ferrostat::hypothesis::{self as h, Alternative as A, Method as M, Variances, Workspace};
 use ferrostat::linalg::Matrix;
 use ferrostat::random::Rng;
@@ -104,8 +104,159 @@ fn nonparametric(b: &mut Bencher) {
     });
 }
 
+fn more_tests(b: &mut Bencher) {
+    b.group("hypothesis");
+    let mut ws = Workspace::new();
+    for n in [100usize, 10_000] {
+        let x = normal(n, 8, 0.0);
+        let el = n as u64;
+        let groups: Vec<&[f64]> = x.chunks(n / 4).collect();
+        b.run(&format!("kruskal_4groups/{n}"), el, || {
+            h::kruskal_with(black_box(&groups), &mut ws)
+        });
+        let blocks: Vec<&[f64]> = x.chunks(n / 5).collect();
+        b.run(&format!("friedman_5x{}", n / 5), el, || {
+            h::friedmanchisquare_with(black_box(&blocks), &mut ws)
+        });
+        b.run(&format!("bartlett_4groups/{n}"), el, || {
+            h::bartlett(black_box(&groups))
+        });
+        b.run(&format!("levene_median_4groups/{n}"), el, || {
+            h::levene_with(black_box(&groups), h::Center::Median, &mut ws)
+        });
+        b.run(&format!("fligner_4groups/{n}"), el, || {
+            h::fligner_with(black_box(&groups), h::Center::Median, &mut ws)
+        });
+        for (name, d) in [
+            ("normal", h::AndersonDist::Normal),
+            ("logistic", h::AndersonDist::Logistic),
+            ("gumbel_r", h::AndersonDist::GumbelR),
+        ] {
+            b.run(&format!("anderson_{name}/{n}"), el, || {
+                h::anderson_with(black_box(&x), d, &mut ws)
+            });
+        }
+        b.run(&format!("normaltest/{n}"), el, || {
+            h::normaltest(black_box(&x))
+        });
+        b.run(&format!("jarque_bera/{n}"), el, || {
+            h::jarque_bera(black_box(&x))
+        });
+        let fa: Vec<usize> = (0..n).map(|i| i % 3).collect();
+        let fb: Vec<usize> = (0..n).map(|i| (i * 7 / 3) % 4).collect();
+        b.run(&format!("anova_twoway_3x4/{n}"), el, || {
+            h::anova_twoway_with(
+                black_box(&x),
+                &fa,
+                &fb,
+                true,
+                h::SumSquares::TypeII,
+                &mut ws,
+            )
+        });
+        let ps: Vec<f64> = x.iter().map(|v| v.abs().min(1.0)).collect();
+        let mut out = vec![0.0; n];
+        b.run(&format!("adjust_bh/{n}"), el, || {
+            h::adjust_pvalues_with(
+                black_box(&ps),
+                h::PAdjust::BenjaminiHochberg,
+                &mut out,
+                &mut ws,
+            )
+        });
+    }
+    for t in [
+        [[8u64, 2], [1, 5]],
+        [[523, 1], [2, 611]],
+        [[5230, 1100], [2100, 6110]],
+    ] {
+        let total: u64 = t.iter().flatten().sum();
+        b.run(&format!("fisher_exact/N={total}"), 0, || {
+            h::fisher_exact(black_box(t), A::TwoSided)
+        });
+        b.run(&format!("odds_ratio_ci/N={total}"), 0, || {
+            h::odds_ratio(black_box(t), h::OddsRatioKind::Conditional)
+                .and_then(|o| o.confidence_interval(0.95, A::TwoSided))
+        });
+    }
+    b.run("binomtest/n=925", 0, || {
+        h::binomtest(black_box(682), 925, 0.75, A::TwoSided)
+    });
+}
+
+fn tukey_and_friends(b: &mut Bencher) {
+    b.group("hypothesis");
+    let mut ws = Workspace::new();
+    for (k, df, q) in [
+        (3.0, 10.0, 3.5),
+        (5.0, 60.0, 4.0),
+        (10.0, f64::INFINITY, 4.5),
+    ] {
+        let Ok(d) = StudentizedRange::new(k, df) else {
+            continue;
+        };
+        b.run(&format!("studentized_range_sf/k={k},df={df}"), 0, || {
+            d.sf(black_box(q))
+        });
+    }
+    if let Ok(d) = StudentizedRange::new(3.0, 10.0) {
+        b.run("studentized_range_isf/k=3,df=10", 0, || {
+            d.isf(black_box(0.05))
+        });
+    }
+    let x = normal(100, 9, 0.0);
+    let groups: Vec<&[f64]> = x.chunks(25).collect();
+    let blank = h::TukeyPair {
+        i: 0,
+        j: 0,
+        mean_difference: 0.0,
+        std_err: 0.0,
+        statistic: 0.0,
+        df: 0.0,
+        p_value: 0.0,
+        k: 0,
+    };
+    let mut pairs = [blank; 6];
+    b.run("tukey_hsd_4groups/100", 100, || {
+        h::tukey_hsd_with(black_box(&groups), true, &mut pairs, &mut ws)
+    });
+    b.run("games_howell_4groups/100", 100, || {
+        h::tukey_hsd_with(black_box(&groups), false, &mut pairs, &mut ws)
+    });
+    b.run("mcnemar_exact/n=236", 0, || {
+        h::mcnemar(black_box([[794, 86], [150, 570]]), h::McNemarMethod::Exact)
+    });
+    for (t, cols) in [
+        (&[3u64, 1, 0, 1, 2, 4, 0, 3, 2][..], 3),
+        (&[10, 2, 3, 15, 4, 1, 0, 7, 8, 3, 5, 6][..], 4),
+    ] {
+        let total: u64 = t.iter().sum();
+        b.run(
+            &format!("fisher_exact_rxc_{}x{cols}/N={total}", t.len() / cols),
+            0,
+            || h::fisher_exact_rxc_with(black_box(t), cols, &mut ws),
+        );
+    }
+    let n = 10_000;
+    let y = normal(n, 8, 0.0);
+    let fa: Vec<usize> = (0..n).map(|i| i % 3).collect();
+    let fb: Vec<usize> = (0..n).map(|i| (i * 7 / 3) % 4).collect();
+    b.run(&format!("anova_twoway_3x4_type3/{n}"), n as u64, || {
+        h::anova_twoway_with(
+            black_box(&y),
+            &fa,
+            &fb,
+            true,
+            h::SumSquares::TypeIII,
+            &mut ws,
+        )
+    });
+}
+
 fn main() {
     let mut b = Bencher::from_args();
     parametric(&mut b);
     nonparametric(&mut b);
+    more_tests(&mut b);
+    tukey_and_friends(&mut b);
 }

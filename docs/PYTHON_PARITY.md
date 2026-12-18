@@ -45,7 +45,8 @@ where a closed form or a short Newton solve exists.
 | Cauchy, Laplace, Logistic, Weibull, Pareto, Gumbel, Rayleigh, Triangular | ⬜ v0.2 |
 | Bernoulli, Geometric, Negative binomial, Hypergeometric, Discrete uniform, Categorical | ⬜ v0.2 |
 | Multivariate normal, Multinomial, Dirichlet | ⬜ v0.2 |
-| Noncentral t / χ² / F, Studentized range (needed for Tukey HSD) | ⬜ v0.3 |
+| Studentized range (`studentized_range`: cdf, sf, pdf, ppf, isf) | ✅ `distributions::StudentizedRange` (`k ≤ 1000`, `df ≥ 1`) |
+| Noncentral t / χ² / F | ⬜ v0.3 |
 | Long tail of scipy's ~130 distributions (Burr, Johnson SU, Levy, …) | ⬜ on request |
 | Generic `fit` by numerical MLE for any distribution (uses `numeric::minimize`) | ⬜ v0.2 |
 
@@ -55,18 +56,19 @@ where a closed form or a short Newton solve exists.
 |---|---|
 | `ttest_1samp`, `ttest_ind` (Student, Welch), `ttest_rel`, with `confidence_interval()` | ✅ `hypothesis::ttest_*` (this PR) |
 | `f_oneway` | ✅ `hypothesis::f_oneway` (this PR) |
-| Two-way ANOVA (statsmodels `anova_lm`) | ⬜ |
+| Two-way ANOVA (statsmodels `anova_lm`, Type I, II and III, with or without interaction, unbalanced) | ✅ `hypothesis::anova_twoway` (Type III with sum-to-zero contrasts) |
 | `mannwhitneyu` (exact / asymptotic, tie and continuity corrections) | ✅ `hypothesis::mannwhitneyu` (this PR) |
 | `wilcoxon` (one-sample and paired, exact / enumerated / asymptotic, `zero_method="wilcox"`) | ✅ `hypothesis::wilcoxon`, `wilcoxon_paired` (this PR); `pratt`/`zsplit` ⬜ |
-| `kruskal`, `friedmanchisquare`, sign test | ⬜ |
+| `kruskal`, `friedmanchisquare`, sign test | ✅ `hypothesis::kruskal`, `friedmanchisquare`; the sign test is `binomtest(k, n, 0.5)` |
 | `chisquare` (with `f_exp`, `ddof`), `chi2_contingency` (Pearson, Yates), `contingency.expected_freq` | ✅ `hypothesis::chisquare`, `chi2_contingency`, `expected_freq` (this PR); `lambda_` ⬜ |
-| `fisher_exact`, `binomtest`, McNemar | ⬜ |
+| `fisher_exact` (2×2 and r×c), `contingency.odds_ratio` (conditional and sample, with intervals), `binomtest` with `proportion_ci` (exact, Wilson, Wilson-cc), statsmodels `mcnemar` | ✅ `hypothesis::fisher_exact`, `fisher_exact_rxc` (exact enumeration, up to 2²⁵ tables), `odds_ratio`, `binomtest`, `mcnemar` |
 | `shapiro` | ✅ `hypothesis::shapiro` (this PR) |
 | `ks_1samp` / `kstest`, `ks_2samp` (exact and asymptotic, location and sign) | ✅ `hypothesis::ks_1samp`, `ks_2samp` (this PR) |
 | `kstwo`, `ksone`, `kstwobign` survival functions | ✅ `kolmogorov_smirnov_sf`, `smirnov_sf`, `kolmogorov_sf` (this PR) |
-| `anderson`, `jarque_bera`, `normaltest` | ⬜ |
-| `levene`, `bartlett`, `fligner` | ⬜ |
-| `false_discovery_control`, Bonferroni/Holm (statsmodels `multipletests`), `tukey_hsd` | ⬜ |
+| `anderson` (`norm`, `expon`, `logistic`, `gumbel_r`, `gumbel_l`; `method="interpolate"`), `jarque_bera`, `normaltest`, `skewtest`, `kurtosistest` | ✅ `hypothesis::anderson`, `jarque_bera`, `normaltest`, `skewtest`, `kurtosistest`; `weibull_min` and Monte Carlo p-values ⬜ |
+| `levene`, `bartlett`, `fligner` (median, mean and trimmed centers) | ✅ `hypothesis::levene`, `bartlett`, `fligner` |
+| `false_discovery_control` (BH, BY), Bonferroni/Holm (statsmodels `multipletests`) | ✅ `hypothesis::adjust_pvalues` |
+| `tukey_hsd` (with `equal_var=False`: Games–Howell), `confidence_interval` | ✅ `hypothesis::tukey_hsd` |
 | `pearsonr`/`spearmanr`/`kendalltau` with p-values | 🟡 coefficients done, p-values need t / normal (now available) |
 | Effect sizes and power (statsmodels `stats.power`) | ⬜ |
 

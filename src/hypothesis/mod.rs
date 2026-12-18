@@ -13,13 +13,27 @@
 //! | Kolmogorov–Smirnov, one sample | [`ks_1samp`] | `ks_1samp` / `kstest` |
 //! | Kolmogorov–Smirnov, two samples | [`ks_2samp`] | `ks_2samp` |
 //! | Shapiro–Wilk | [`shapiro`] | `shapiro` |
+//! | Two-way ANOVA (Type I / II / III) | [`anova_twoway`] | statsmodels `anova_lm` |
+//! | Tukey HSD, Games–Howell | [`tukey_hsd`] | `tukey_hsd` |
+//! | Kruskal–Wallis H | [`kruskal`] | `kruskal` |
+//! | Friedman | [`friedmanchisquare`] | `friedmanchisquare` |
+//! | Fisher's exact (2×2, r×c) | [`fisher_exact`], [`fisher_exact_rxc`] | `fisher_exact` |
+//! | McNemar | [`mcnemar`] | statsmodels `mcnemar` |
+//! | Odds ratio (conditional, sample) with intervals | [`odds_ratio`] | `contingency.odds_ratio` |
+//! | Exact binomial, proportion intervals | [`binomtest`] | `binomtest` |
+//! | Anderson–Darling | [`anderson`] | `anderson(method="interpolate")` |
+//! | D'Agostino skewness / kurtosis / omnibus | [`skewtest`], [`kurtosistest`], [`normaltest`] | same |
+//! | Jarque–Bera | [`jarque_bera`] | `jarque_bera` |
+//! | Bartlett, Levene (Brown–Forsythe), Fligner–Killeen | [`bartlett`], [`levene`], [`fligner`] | same |
+//! | Bonferroni, Holm, Benjamini–Hochberg / –Yekutieli | [`adjust_pvalues`] | `false_discovery_control`, `multipletests` |
 //!
 //! Every test returns its statistic and p-value; the t-tests also give the
 //! estimate, its standard error and a confidence interval. Tests with a
 //! direction take an [`Alternative`], and the rank and KS tests take a
 //! [`Method`] that picks an exact or asymptotic p-value with SciPy's
 //! `"auto"` rules by default. The results match SciPy to about 1e-12 (see
-//! `tests/hypothesis.rs`).
+//! `tests/hypothesis.rs`); the tests added later are checked against
+//! 512-bit references instead (`tests/hypothesis_extra.rs`).
 //!
 //! ## Performance
 //!
@@ -53,25 +67,47 @@
 // are bounded by slice lengths (at most `isize::MAX`).
 #![allow(clippy::cast_possible_wrap)]
 
+mod anderson;
 mod anova;
+mod binom;
 mod chi2;
+mod fisher;
+mod fisher_rxc;
 mod kolmogorov;
+mod kruskal;
 mod ks;
+mod mcnemar;
+mod multitest;
+mod normality;
 mod rank;
 mod shapiro;
 mod ttest;
+mod tukey;
+mod twoway;
+mod variance;
 
 pub use crate::alternative::Alternative;
+pub use anderson::{anderson, anderson_with, Anderson, AndersonDist};
 pub use anova::{f_oneway, Anova};
+pub use binom::{binomtest, BinomTest, ProportionCi};
 pub use chi2::{chi2_contingency, chi2_contingency_with, chisquare, expected_freq, ChiSquareTest};
+pub use fisher::{fisher_exact, odds_ratio, FisherExact, OddsRatio, OddsRatioKind, Table2x2};
+pub use fisher_rxc::{fisher_exact_rxc, fisher_exact_rxc_with};
 pub use kolmogorov::{kolmogorov_sf, kolmogorov_smirnov_sf, smirnov_sf};
+pub use kruskal::{friedmanchisquare, friedmanchisquare_with, kruskal, kruskal_with};
 pub use ks::{ks_1samp, ks_1samp_with, ks_2samp, ks_2samp_with, KsTest};
+pub use mcnemar::{mcnemar, McNemarMethod, McNemarTest};
+pub use multitest::{adjust_pvalues, adjust_pvalues_with, PAdjust};
+pub use normality::{jarque_bera, kurtosistest, normaltest, skewtest, ZTest};
 pub use rank::{
     mannwhitneyu, mannwhitneyu_with, wilcoxon, wilcoxon_paired, wilcoxon_paired_with,
     wilcoxon_with, RankTest,
 };
 pub use shapiro::{shapiro, shapiro_with, Shapiro};
 pub use ttest::{ttest_1samp, ttest_ind, ttest_rel, TTest, Variances};
+pub use tukey::{tukey_hsd, tukey_hsd_with, TukeyPair};
+pub use twoway::{anova_twoway, anova_twoway_with, AnovaRow, SumSquares, TwoWayAnova};
+pub use variance::{bartlett, fligner, fligner_with, levene, levene_with, Center, FTest};
 
 use crate::special::erfc;
 
