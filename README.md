@@ -39,7 +39,7 @@ let p = ferrostat::special::gamma_p(2.5, 1.0)?; // regularized incomplete gamma
 | `special` | gamma, ln-gamma, digamma, beta, ln-beta, regularized incomplete gamma and beta and their inverses, erf, erfc and their inverses, factorials, binomial coefficients |
 | `numeric` | Root finding (bisection, Brent, Newton), adaptive Gauss–Legendre integration (finite and infinite ranges), minimization (Brent, Nelder–Mead, BFGS, Newton), numerical gradient and Hessian |
 | `distributions` | Normal, LogNormal, Uniform, Exponential, Gamma, Beta, χ², Student-t, F, Laplace, Binomial, Poisson, Bernoulli and categorical with one SciPy-style API (density, CDF, survival, quantiles, moments, entropy, sampling, fits); Dirichlet and multivariate normal; closed-form KL divergences that keep their precision when the two are close |
-| `hypothesis` | t-tests (one-sample, Student, Welch, paired) with confidence intervals, one-way ANOVA, χ² goodness of fit and independence, Mann–Whitney U, Wilcoxon signed-rank, Kolmogorov–Smirnov (one and two sample) and Shapiro–Wilk, matching `scipy.stats` including its exact p-values; reusable `Workspace` for zero allocation |
+| `hypothesis` | t-tests (one-sample, Student, Welch, paired) with confidence intervals, one-way ANOVA, χ² goodness of fit and independence, Mann–Whitney U, Wilcoxon signed-rank, Kolmogorov–Smirnov (one and two sample), Shapiro–Wilk, two-way ANOVA (Type I/II/III), Tukey HSD and Games–Howell, Kruskal–Wallis, Friedman, Fisher's exact test (2×2 with odds-ratio intervals, and r×c), McNemar, the exact binomial test, Anderson–Darling, D'Agostino and Jarque–Bera normality tests, Bartlett, Levene and Fligner–Killeen, and Bonferroni/Holm/BH/BY p-value adjustment, matching `scipy.stats` including its exact p-values; reusable `Workspace` for zero allocation |
 | `descriptive` | Arithmetic, geometric, harmonic, weighted and trimmed means; median (low, high, grouped); mode and multimode; variance, standard deviation, range, IQR, MAD, CV, SEM; all 9 quantile definitions and percentile rank; moments, skewness and kurtosis (biased and unbiased); z-scores; covariance, Pearson, Spearman and Kendall τ-b; covariance and correlation matrices; frequency tables, histograms (Sturges, Scott, Freedman–Diaconis), entropy; `describe`; `OnlineStats` |
 | `bigfloat` (feature) | `BigFloat<L>`: arbitrary-precision binary floating point with a `64·L`-bit significand (`F128`, `F256`, `F512`, `F1024`), `Copy` and allocation-free. Correctly rounded `+ − × ÷` and conversions; `sqrt`, `exp`, `ln`, `pow`, trigonometric and hyperbolic functions, π and ln 2 to within a few units in the last place; decimal parsing and printing; plus gamma, ln-gamma, digamma, trigamma, beta, erf/erfc, regularized incomplete gamma and beta, and all their inverses |
 
@@ -117,6 +117,8 @@ cargo run --release --features bigfloat --example gen_reference -- data > tests/
 cargo run --release --features bigfloat --example gen_reference -- distributions > tests/reference/distributions.rs
 cargo run --release --features bigfloat --example gen_reference -- resampling > tests/reference/resampling.rs
 cargo run --release --features bigfloat --example gen_reference -- hypothesis > tests/reference/hypothesis.rs
+cargo run --release --features bigfloat --example gen_reference -- hypothesis_extra > tests/reference/hypothesis_extra.rs
+cargo run --release --features bigfloat --example gen_reference -- hypothesis_more > tests/reference/hypothesis_more.rs
 rustfmt --edition 2021 tests/reference/*.rs
 
 # Measure accuracy in ulps against 512-bit references

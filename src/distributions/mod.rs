@@ -43,6 +43,7 @@ mod mvn;
 pub(crate) mod normal;
 mod poisson;
 mod student_t;
+mod studentized_range;
 mod uniform;
 
 pub use bernoulli::Bernoulli;
@@ -61,6 +62,7 @@ pub use mvn::MultivariateNormal;
 pub use normal::Normal;
 pub use poisson::Poisson;
 pub use student_t::StudentT;
+pub use studentized_range::StudentizedRange;
 pub use uniform::Uniform;
 
 use crate::error::{invalid, Result};
