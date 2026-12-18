@@ -58,6 +58,19 @@ impl MultiheadAttention {
     /// Attention of queries `x` (`[batch, tq, embed]`) over keys and
     /// values `ctx` (`[batch, tk, embed]`).
     pub fn attend<T: Float>(&mut self, tape: &mut Tape<T>, x: Var, ctx: Var) -> Result<Var> {
+        self.attend_masked(tape, x, ctx, None)
+    }
+
+    /// As [`attend`](Self::attend), hiding the keys whose entry of `keep`
+    /// (`batch · tk` flags, row-major) is false, such as padding. Every
+    /// query needs at least one key kept.
+    pub fn attend_masked<T: Float>(
+        &mut self,
+        tape: &mut Tape<T>,
+        x: Var,
+        ctx: Var,
+        keep: Option<&[bool]>,
+    ) -> Result<Var> {
         let (b, tq) = self.bt(tape, x)?;
         let (bk, tk) = self.bt(tape, ctx)?;
         if b != bk {
@@ -87,6 +100,27 @@ impl MultiheadAttention {
                     T::NEG_INFINITY
                 } else {
                     T::ZERO
+                }
+            })?;
+            s = tape.add(s, m)?;
+        }
+        if let Some(keep) = keep {
+            if keep.len() != b * tk {
+                return Err(StatError::DimensionMismatch {
+                    expected: b * tk,
+                    found: keep.len(),
+                });
+            }
+            if keep.chunks(tk).any(|r| !r.contains(&true)) {
+                return Err(StatError::InvalidParameter(
+                    "every row must keep at least one key",
+                ));
+            }
+            let m = tape.input_fn(&[b, 1, 1, tk], |i| {
+                if keep.get(i).copied().unwrap_or(false) {
+                    T::ZERO
+                } else {
+                    T::NEG_INFINITY
                 }
             })?;
             s = tape.add(s, m)?;
@@ -221,18 +255,25 @@ impl TransformerBlock {
     }
 }
 
-impl<T: Float> Module<T> for TransformerBlock {
-    fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+impl TransformerBlock {
+    /// The block with attention hidden from keys whose `keep` flag
+    /// (`batch · time`) is false, such as padding.
+    pub fn forward_masked<T: Float>(
+        &mut self,
+        tape: &mut Tape<T>,
+        x: Var,
+        keep: Option<&[bool]>,
+    ) -> Result<Var> {
         if self.norm_first {
             let n = self.norm1.forward(tape, x)?;
-            let a = self.attn.forward(tape, n)?;
+            let a = self.attn.attend_masked(tape, n, n, keep)?;
             let a = self.drop(tape, a)?;
             let x = tape.add(x, a)?;
             let n = self.norm2.forward(tape, x)?;
             let f = self.ff(tape, n)?;
             tape.add(x, f)
         } else {
-            let a = self.attn.forward(tape, x)?;
+            let a = self.attn.attend_masked(tape, x, x, keep)?;
             let a = self.drop(tape, a)?;
             let s = tape.add(x, a)?;
             let x = self.norm1.forward(tape, s)?;
@@ -240,6 +281,12 @@ impl<T: Float> Module<T> for TransformerBlock {
             let s = tape.add(x, f)?;
             self.norm2.forward(tape, s)
         }
+    }
+}
+
+impl<T: Float> Module<T> for TransformerBlock {
+    fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+        self.forward_masked(tape, x, None)
     }
     fn params(&self) -> Vec<Var> {
         let mut p = <MultiheadAttention as Module<T>>::params(&self.attn);

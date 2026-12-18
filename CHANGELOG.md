@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased: text (phase 9b)
+
+- `text::Tokenizer`: BERT's WordPiece tokenizer, cased or uncased, with
+  Unicode 15.1 tables for punctuation, controls, whitespace and accent
+  stripping (NFD) and CJK splitting. It gives the same words, tokens and
+  ids as Hugging Face's `BertTokenizer` on every reference case (accents,
+  ligatures, Hangul, emoji, controls, over-long words). It streams with no
+  allocation once warm: 10 000 texts in 12.9 ms on one core, 3.2 ms with
+  `encode_batch` on four.
+- `text::build_vocab` (mimir's `BuildVocab`) and `text::Bert`: word,
+  position and segment embeddings, post-norm GELU encoder layers with
+  padding masked from attention, a tanh pooler and a classifier head;
+  `BertConfig::{BASE, MINI, TINY}` (BERT-base: 109 482 240 parameters).
+- nn: `MultiheadAttention::attend_masked` and
+  `TransformerBlock::forward_masked` hide chosen keys.
+
 ## Unreleased: vision (phase 9a)
 
 - `vision`: ResNet-18/34/50 (v1.5), MobileNetV2 and the Vision

@@ -429,6 +429,49 @@ fn main() {
                 tape.backward(l)
             });
         }
+        // WordPiece over 10 000 reviews, then BERT-mini forward and
+        // backward on 16 texts of 128 tokens.
+        let words = [
+            "the", "movie", "wasn't", "Great", "plot", "café", "acting", "terribly", "boring!",
+        ];
+        let n = if big { 10_000 } else { 100 };
+        let texts: Vec<String> = (0..n)
+            .map(|i| {
+                (0..24)
+                    .map(|j| words[(i * 7 + j * 3) % 9])
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        if let Ok(v) = ferrostat::text::build_vocab(&texts, 200) {
+            let tok = ferrostat::text::Tokenizer::new(&v);
+            let mut row = Vec::with_capacity(32);
+            b.run("wordpiece_encode_10k_texts", n as u64, || {
+                for t in &texts {
+                    row.clear();
+                    tok.encode_into(black_box(t), 32, &mut row);
+                }
+                row.len()
+            });
+            let mut rows = vec![0u32; n * 32];
+            b.run("wordpiece_encode_batch_10k_texts", n as u64, || {
+                tok.encode_batch(black_box(&texts), 32, &mut rows)
+            });
+        }
+        let (bs, len) = if big { (16, 128) } else { (2, 16) };
+        let mut tape = Tape::<f32>::new();
+        let cfg = ferrostat::text::BertConfig::MINI;
+        let ids: Vec<u32> = (0..bs * len).map(|i| (i * 37 % 1000) as u32 + 5).collect();
+        if let Ok(mut bert) = ferrostat::text::Bert::new(&mut tape, cfg, 1005, 2, &mut rng) {
+            let y = vec![1usize; bs];
+            b.run("bert_mini_fwd_bwd_16x128", (bs * len) as u64, || {
+                tape.reset();
+                let z = bert.logits(&mut tape, &ids, bs)?;
+                let l = tape.cross_entropy(z, &y)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+        }
     }
 
     b.group("predict");

@@ -547,3 +547,61 @@ fn neural_network_training_steps_never_allocate() {
     step(&mut tape);
     assert_eq!(allocations(|| step(&mut tape)), 0);
 }
+
+#[test]
+fn text_encoding_and_bert_training_never_allocate() {
+    use ferrostat::nn::optim::Optimizer;
+    use ferrostat::tensor::Tape;
+    use ferrostat::text::{build_vocab, Bert, BertConfig, Tokenizer};
+    let texts: Vec<String> = (0..300)
+        .map(|i| format!("Café number {i} wasn't GREAT, said 我们 user{}!", i % 7))
+        .collect();
+    let tok = Tokenizer::new(&build_vocab(&texts, 300).unwrap());
+    let mut row = Vec::with_capacity(32);
+    let mut rows = vec![0u32; texts.len() * 16];
+    for t in &texts {
+        row.clear();
+        tok.encode_into(t, 32, &mut row);
+    }
+    tok.encode_batch(&texts, 16, &mut rows).unwrap();
+    assert_eq!(
+        allocations(|| {
+            for t in &texts {
+                row.clear();
+                tok.encode_into(t, 32, &mut row);
+            }
+        }),
+        0
+    );
+    assert_eq!(
+        allocations(|| tok.encode_batch(&texts, 16, &mut rows).unwrap()),
+        0
+    );
+    let mut rng = Rng::seed_from_u64(8);
+    let mut tape = Tape::<f32>::new();
+    let cfg = BertConfig {
+        dim: 16,
+        depth: 2,
+        heads: 2,
+        hidden: 32,
+        max_len: 16,
+        ..BertConfig::TINY
+    };
+    let mut bert = Bert::new(&mut tape, cfg, tok.len(), 2, &mut rng).unwrap();
+    let ids = &rows[..8 * 16];
+    let y = [0usize, 1, 0, 1, 1, 0, 0, 1];
+    let mut opt = Optimizer::adamw(1e-3);
+    let mut step = |tape: &mut Tape<f32>| {
+        tape.reset();
+        let z = bert.logits(tape, ids, 8).unwrap();
+        let l = tape.cross_entropy(z, &y).unwrap();
+        tape.zero_grad();
+        tape.backward(l).unwrap();
+        opt.step(tape).unwrap();
+    };
+    // The buffer pool settles within a few steps.
+    for _ in 0..4 {
+        step(&mut tape);
+    }
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}
