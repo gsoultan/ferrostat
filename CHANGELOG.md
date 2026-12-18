@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased: large language models (phase 9e)
+
+- `llm::LlmConfig`: decoder-only transformers of the Llama family, with
+  grouped-query attention, RoPE on halves or interleaved pairs (partial
+  and linearly scaled), and the options of Qwen 2 (query, key and value
+  biases), Qwen 3 (per-head norms) and Gemma 2/3 (scaled embeddings,
+  tanh-GELU, post-norms, sliding-window local layers with their own RoPE
+  base, soft-capped scores and logits). `param_count` gives Llama 2 7B's
+  6 738 415 616 and Llama 3 8B's 8 030 261 248.
+- `Llm`: weights as tape parameters; `logits`, `hidden`, `head`, `loss`
+  (causal LM with per-token learn masks, only learned positions through
+  the head) and `score`. Logits of Llama, Qwen 2 and Gemma configurations
+  match an independent numpy implementation of Hugging Face's forward
+  pass to 1e-12; gradients match finite differences.
+- `Decoder`: token-by-token generation with key and value caches, reading
+  the tape's weights, column-parallel matrix-vector products, no
+  allocation per token; matches the full forward pass to 1e-12. A 40M
+  parameter model decodes about 60 tokens/s on 4 cores.
+- `Sampler`: greedy, temperature, top-k (heap) and top-p sampling,
+  seeded, allocation-free after its first draw; draws follow the kept
+  softmax.
+- LoRA: `add_lora` (rank, alpha, targets, base frozen), `adapters`,
+  `save_adapters` / `load_adapters` and `merge_lora`. `nn::checkpoint`
+  gains `save_params` / `load_params` for any set of parameters.
+
 ## Unreleased: reinforcement learning (phase 9d)
 
 - `rl`: an `Env` trait that writes observations into the caller's buffer,

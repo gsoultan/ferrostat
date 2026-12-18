@@ -566,6 +566,61 @@ fn main() {
         }
     }
 
+    b.group("llm");
+    {
+        use ferrostat::llm::{Decoder, Llm, LlmConfig, Sampler};
+        use ferrostat::tensor::Tape;
+        let big = !cfg!(debug_assertions);
+        // About 40M parameters: 8 blocks of 512 features, 8 query and 4
+        // key-value heads, a 32 000-token vocabulary.
+        let cfg = if big {
+            LlmConfig {
+                tied: true,
+                ..LlmConfig::llama(32_000, 512, 512, 1376, 8, 8, 4)
+            }
+        } else {
+            LlmConfig::tiny(500)
+        };
+        let mut tape = Tape::<f32>::new();
+        if let Ok(llm) = Llm::new(&mut tape, cfg, &mut Rng::seed_from_u64(1)) {
+            if let Ok(mut dec) = Decoder::<f32>::new(&llm, 128) {
+                let mut s = Sampler::new(0.8, 40, 0.95, 3).ok();
+                let mut out = Vec::with_capacity(128);
+                let prompt: Vec<u32> = (1..17).collect();
+                b.run("llm_40m_decode_128_tokens", 128, || {
+                    dec.reset();
+                    out.clear();
+                    match &mut s {
+                        Some(s) => dec.generate(&tape, &llm, &prompt, 112, s, None, &mut out),
+                        None => Ok(()),
+                    }
+                });
+            }
+        }
+        let logits: Vec<f32> = (0..32_000)
+            .map(|i| ((i * 7919) % 1000) as f32 / 100.0)
+            .collect();
+        if let Ok(mut s) = Sampler::new(0.8, 40, 0.95, 3) {
+            b.run("sample_top_k_top_p_32k_vocab", 1, || s.sample(&logits));
+        }
+        let tcfg = LlmConfig {
+            tied: true,
+            ..LlmConfig::llama(1000, 64, 128, 344, 4, 4, 2)
+        };
+        let mut tape = Tape::<f32>::new();
+        if let Ok(mut llm) = Llm::new(&mut tape, tcfg, &mut Rng::seed_from_u64(2)) {
+            let toks: Vec<u32> = (0..8 * 64).map(|i| (i * 31 % 1000) as u32).collect();
+            let mut opt = ferrostat::nn::optim::Optimizer::adamw(1e-3);
+            b.run("llm_train_step_8x64_tokens", toks.len() as u64, || {
+                tape.reset();
+                let l = llm.loss(&mut tape, &toks, 8, None)?;
+                tape.zero_grad();
+                tape.backward(l)?;
+                opt.step(&mut tape)
+            });
+        }
+    }
+
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
     let log = LogisticRegression::new().l2(1e-4).fit(&x, &y).ok();

@@ -156,6 +156,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Vision: ResNet-18/34/50, MobileNetV2, ViT, U-Net, a CenterNet-style detector, box utilities (IoU, NMS, GIoU loss, mAP), mean IoU.
 - [x] Audio: FFT of any length, WAV in and out, resampling, spectrogram, mel filterbank, log mel spectrogram, MFCC, a CNN sound classifier.
 - [x] Reinforcement learning: PPO, DQN (double Q, target network), CartPole and Chain environments, fitted Q-iteration and doubly robust off-policy evaluation from logs.
+- [x] Large language models: Llama/Qwen/Gemma-style decoders (GQA, RoPE, sliding windows, soft caps), training loss with learn masks, KV-cache decoding, top-k/top-p sampling, LoRA fine-tuning, save and merge.
 - [x] Text: BERT's WordPiece tokenizer (matches Hugging Face), vocabulary building, BERT encoder and classifier with padding masks.
 - [ ] Tensors, later: second derivatives, FFT, linear-algebra gradients, vmap/JVP, half precision, quantized weights.
 - [x] AutoML: search over boosted trees, forests, linear models, SVMs, k-NN and naive Bayes by cross-validated log loss or RMSE (held-out fifth past 20 000 rows), with greedy ensemble selection (Caruana et al. 2004).

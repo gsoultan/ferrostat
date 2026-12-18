@@ -101,6 +101,7 @@ mod error;
 pub mod forecast;
 pub mod hypothesis;
 pub mod linalg;
+pub mod llm;
 pub mod metrics;
 pub mod ml;
 pub mod nn;

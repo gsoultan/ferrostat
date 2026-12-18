@@ -712,3 +712,48 @@ fn reinforcement_learning_agents_act_without_allocating() {
         0
     );
 }
+
+#[test]
+fn llm_decoding_sampling_and_lora_training_never_allocate() {
+    use ferrostat::llm::{Decoder, Llm, LlmConfig, LoraConfig, Sampler};
+    use ferrostat::nn::optim::Optimizer;
+    use ferrostat::tensor::Tape;
+    let cfg = LlmConfig {
+        gemma: true,
+        head_norms: true,
+        window: 4,
+        local_every: 2,
+        attn_softcap: 20.0,
+        final_softcap: 10.0,
+        ..LlmConfig::tiny(100)
+    };
+    let mut tape = Tape::<f32>::new();
+    let mut llm = Llm::new(&mut tape, cfg, &mut Rng::seed_from_u64(4)).unwrap();
+    llm.add_lora(&mut tape, LoraConfig::default()).unwrap();
+    let mut dec = Decoder::<f32>::new(&llm, 64).unwrap();
+    let mut sampler = Sampler::new(0.9, 20, 0.9, 1).unwrap();
+    let mut out = Vec::with_capacity(64);
+    let prompt = [3u32, 14, 15, 92, 65];
+    let mut run = |dec: &mut Decoder<f32>, out: &mut Vec<u32>, tape: &Tape<f32>| {
+        dec.reset();
+        out.clear();
+        dec.generate(tape, &llm, &prompt, 40, &mut sampler, None, out)
+            .unwrap();
+    };
+    run(&mut dec, &mut out, &tape);
+    assert_eq!(allocations(|| run(&mut dec, &mut out, &tape)), 0);
+    let toks: Vec<u32> = (0..4 * 24).map(|i| (i * 37 % 100) as u32).collect();
+    let learn: Vec<bool> = (0..toks.len()).map(|i| i % 24 > 8).collect();
+    let mut opt = Optimizer::adamw(1e-3);
+    let mut step = |tape: &mut Tape<f32>| {
+        tape.reset();
+        let l = llm.loss(tape, &toks, 4, Some(&learn)).unwrap();
+        tape.zero_grad();
+        tape.backward(l).unwrap();
+        opt.step(tape).unwrap();
+    };
+    for _ in 0..4 {
+        step(&mut tape);
+    }
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}

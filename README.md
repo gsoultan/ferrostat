@@ -70,6 +70,7 @@ let accuracy = metrics::accuracy(&y_test, &labels)?;
 | `text` | BERT's WordPiece tokenizer (same tokens as Hugging Face's `BertTokenizer`; allocation-free, parallel batches), vocabulary building, and a BERT encoder with a classifier head (base, mini and tiny shapes) |
 | `audio` | FFT of any length, WAV files (fuzz-safe), band-limited resampling, spectrograms, mel filterbanks, log mels and MFCCs matching torchaudio, and a CNN sound classifier |
 | `rl` | PPO, DQN, CartPole and Chain environments, and offline learning from logs (fitted Q-iteration on boosted trees, doubly robust off-policy estimates) |
+| `llm` | Llama-family decoders (Llama 1–3, Qwen 2/3 and Gemma 2/3 options: GQA, RoPE, sliding windows, soft caps), training with learn masks, KV-cache generation, top-k/top-p sampling, LoRA fine-tuning with adapter save, load and merge |
 | `automl` | automatic model search over boosted trees, random forests, linear models, SVMs, k-NN and naive Bayes: cross-validated log loss or RMSE, random settings, greedy ensemble blends |
 | `preprocessing` | standard and min-max scalers, train/test split, k-fold and stratified k-fold |
 
