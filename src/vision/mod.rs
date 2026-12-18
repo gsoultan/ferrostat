@@ -105,7 +105,7 @@ pub(crate) struct Head {
 }
 
 impl Head {
-    fn new<T: Float>(
+    pub(crate) fn new<T: Float>(
         tape: &mut Tape<T>,
         width: usize,
         classes: usize,
@@ -123,7 +123,7 @@ impl Head {
         })
     }
 
-    fn forward<T: Float>(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+    pub(crate) fn forward<T: Float>(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let x = match &mut self.drop {
             Some(d) => d.forward(tape, x)?,
             None => x,
@@ -131,11 +131,11 @@ impl Head {
         self.linear.forward(tape, x)
     }
 
-    fn params<T: Float>(&self) -> Vec<Var> {
+    pub(crate) fn params<T: Float>(&self) -> Vec<Var> {
         <Linear as Module<T>>::params(&self.linear)
     }
 
-    fn set_training<T: Float>(&mut self, on: bool) {
+    pub(crate) fn set_training<T: Float>(&mut self, on: bool) {
         if let Some(d) = &mut self.drop {
             <Dropout as Module<T>>::set_training(d, on);
         }

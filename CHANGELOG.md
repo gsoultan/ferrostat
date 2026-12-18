@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased: audio (phase 9c)
+
+- `audio::fft`: complex and real FFTs of any length (mixed radix 2, 3, 4,
+  5 and small primes; Bluestein for large prime factors), in place with
+  caller scratch, matching a direct DFT to 1e-13 relative. A 400-point
+  transform takes 3.1 µs.
+- `audio::Clip`: WAV reading (8/16/24/32-bit integer, 32/64-bit float,
+  extensible headers, multi-channel averaged; byte-identical to scipy's
+  files, and fuzzed: malformed files give errors), 16-bit writing,
+  band-limited resampling (mimir's windowed sinc, parallel, trig by
+  rotation: 10 s at 44.1 kHz to 16 kHz in 19 ms) and centred fitting.
+- `Spectrogram`, `filterbank`, `MelSpectrogram` and `Mfcc` matching numpy
+  re-implementations of torchaudio to 1e-9 (filters to 1e-13); a minute
+  of 16 kHz audio becomes log mels in 11 ms.
+- `AudioClassifier`: mimir's four-block CNN on per-clip normalized log
+  mels (4 691 274 parameters at width 1) with head replacement.
+- Everything above allocates nothing once warm, training steps included.
+
 ## Unreleased: text (phase 9b)
 
 - `text::Tokenizer`: BERT's WordPiece tokenizer, cased or uncased, with

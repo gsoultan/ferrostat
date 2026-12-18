@@ -605,3 +605,70 @@ fn text_encoding_and_bert_training_never_allocate() {
     }
     assert_eq!(allocations(|| step(&mut tape)), 0);
 }
+
+#[test]
+fn audio_features_and_classifier_training_never_allocate() {
+    use ferrostat::audio::{
+        AudioClassifier, Clip, Complex, Fft, Mel, MelSpectrogram, Mfcc, RealFft,
+    };
+    use ferrostat::nn::optim::Optimizer;
+    use ferrostat::tensor::Tape;
+    let mut rng = Rng::seed_from_u64(9);
+    let waves: Vec<f32> = (0..8 * 4000)
+        .map(|_| (rng.standard_normal() * 0.3) as f32)
+        .collect();
+    for n in [400, 1009, 1024] {
+        let f = Fft::new(n).unwrap();
+        let mut x = vec![Complex::new(1.0, 0.5); n];
+        let mut s = vec![Complex::default(); f.scratch_len()];
+        assert_no_alloc!(
+            f.forward(&mut x, &mut s).unwrap(),
+            f.inverse(&mut x, &mut s).unwrap()
+        );
+        let r = RealFft::new(n).unwrap();
+        let input = vec![0.25; n];
+        let mut out = vec![Complex::default(); r.bins()];
+        let mut s = vec![Complex::default(); r.scratch_len()];
+        assert_no_alloc!(r.forward(&input, &mut out, &mut s).unwrap());
+    }
+    let cfg = Mel {
+        mels: 32,
+        fft: 256,
+        hop: 128,
+        ..Mel::new(8000)
+    };
+    let mut mel = MelSpectrogram::new(cfg).unwrap();
+    let frames = cfg.frames(4000);
+    let mut m = vec![0.0f32; 8 * 32 * frames];
+    let mut c = vec![0.0f32; 8 * 13 * frames];
+    let mfcc = Mfcc::new(32, 13).unwrap();
+    mel.forward_into(&waves, 8, &mut m).unwrap();
+    assert_no_alloc!(
+        mel.forward_into(&waves, 8, &mut m).unwrap(),
+        mfcc.forward_into(&m, 8, &mut c).unwrap()
+    );
+    let clip = Clip::new(waves[..4000].to_vec(), 8000).unwrap();
+    let mut out = Vec::new();
+    clip.resample_into(16000, &mut out).unwrap();
+    let mut fitted = vec![0.0f32; 3000];
+    assert_no_alloc!(
+        clip.resample_into(16000, &mut out).unwrap(),
+        clip.fit_into(&mut fitted)
+    );
+    let mut tape = Tape::<f32>::new();
+    let mut net = AudioClassifier::new(&mut tape, 3, cfg, 0.125, &mut rng).unwrap();
+    let y = [0usize, 1, 2, 0, 1, 2, 0, 1];
+    let mut opt = Optimizer::adam(1e-3);
+    let mut step = |tape: &mut Tape<f32>| {
+        tape.reset();
+        let z = net.forward(tape, &waves, 8).unwrap();
+        let l = tape.cross_entropy(z, &y).unwrap();
+        tape.zero_grad();
+        tape.backward(l).unwrap();
+        opt.step(tape).unwrap();
+    };
+    for _ in 0..4 {
+        step(&mut tape);
+    }
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}

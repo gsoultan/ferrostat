@@ -89,6 +89,7 @@
 #![forbid(unsafe_code)]
 
 mod alternative;
+pub mod audio;
 pub mod automl;
 #[cfg(feature = "bigfloat")]
 pub mod bigfloat;

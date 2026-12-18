@@ -474,6 +474,62 @@ fn main() {
         }
     }
 
+    b.group("audio");
+    {
+        use ferrostat::audio::{AudioClassifier, Clip, Complex, Fft, Mel, MelSpectrogram};
+        use ferrostat::tensor::Tape;
+        let mut rng = Rng::seed_from_u64(11);
+        let big = !cfg!(debug_assertions);
+        for n in [400usize, 1009, 4096] {
+            if let Ok(f) = Fft::new(n) {
+                let mut x = vec![Complex::new(0.5, -0.25); n];
+                let mut s = vec![Complex::default(); f.scratch_len()];
+                b.run(&format!("fft_{n}"), n as u64, || {
+                    f.forward(black_box(&mut x), &mut s)
+                });
+            }
+        }
+        // Log mel spectrograms of 64 one-second clips at 16 kHz.
+        let clips = if big { 64 } else { 2 };
+        let waves: Vec<f32> = (0..clips * 16_000)
+            .map(|i| ((i * 7919 % 1000) as f32 / 500.0 - 1.0) * 0.3)
+            .collect();
+        let cfg = Mel::new(16_000);
+        if let Ok(mut mel) = MelSpectrogram::new(cfg) {
+            let mut out = vec![0.0f32; clips * 64 * cfg.frames(16_000)];
+            b.run("log_mel_64_clips_1s_16k", (clips * 16_000) as u64, || {
+                mel.forward_into(black_box(&waves), clips, &mut out)
+            });
+        }
+        // Ten seconds of 44.1 kHz audio down to 16 kHz.
+        let secs = if big { 10 } else { 1 };
+        if let Ok(c) = Clip::new(
+            (0..secs * 44_100)
+                .map(|i| (i as f32 * 0.01).sin())
+                .collect(),
+            44_100,
+        ) {
+            let mut out = Vec::new();
+            b.run("resample_10s_44k_to_16k", (secs * 44_100) as u64, || {
+                c.resample_into(16_000, &mut out)
+            });
+        }
+        // Classifier (width 0.25) forward and backward on 32 one-second clips.
+        let bs = if big { 32 } else { 2 };
+        let mut tape = Tape::<f32>::new();
+        if let Ok(mut net) = AudioClassifier::new(&mut tape, 10, cfg, 0.25, &mut rng) {
+            let y = vec![3usize; bs];
+            let w = &waves[..bs * 16_000];
+            b.run("audio_classifier_fwd_bwd_32x1s", bs as u64, || {
+                tape.reset();
+                let z = net.forward(&mut tape, w, bs)?;
+                let l = tape.cross_entropy(z, &y)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+        }
+    }
+
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();
     let log = LogisticRegression::new().l2(1e-4).fit(&x, &y).ok();
