@@ -9,6 +9,8 @@
 //!     > tests/reference/distributions.rs
 //! cargo run --release --features bigfloat --example gen_reference -- resampling \
 //!     > tests/reference/resampling.rs
+//! cargo run --release --features bigfloat --example gen_reference -- hypothesis \
+//!     > tests/reference/hypothesis.rs
 //! rustfmt --edition 2021 tests/reference/*.rs
 //! ```
 //!
@@ -30,6 +32,8 @@
 
 mod data;
 mod dist;
+mod hyp_inputs;
+mod hypothesis;
 mod inputs;
 mod mp;
 mod resampling;
@@ -40,8 +44,9 @@ fn main() {
         "data" => data::run(),
         "distributions" => dist::run(),
         "resampling" => resampling::run(),
+        "hypothesis" => hypothesis::run(),
         _ => {
-            eprintln!("usage: gen_reference data|distributions|resampling");
+            eprintln!("usage: gen_reference data|distributions|resampling|hypothesis");
             std::process::exit(2);
         }
     }
