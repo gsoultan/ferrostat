@@ -36,28 +36,45 @@
 //! | [`RandomForestClassifier`], [`RandomForestRegressor`] | bagged trees | `RandomForestClassifier`, `RandomForestRegressor` |
 //! | [`GradientBoostingClassifier`], [`GradientBoostingRegressor`] | boosted trees | XGBoost / LightGBM / `HistGradientBoosting*` |
 //! | [`IsolationForest`] | anomaly detection | `IsolationForest` |
+//! | [`GaussianMixture`] | soft clustering, density | `GaussianMixture` |
+//! | [`Dbscan`] | density clustering | `DBSCAN` |
+//! | [`AgglomerativeClustering`] | hierarchical clustering | `AgglomerativeClustering`, SciPy `linkage` |
+//! | [`LocalOutlierFactor`] | anomaly detection | `LocalOutlierFactor` |
+//! | [`Pca`] | dimensionality reduction | `PCA` |
 //!
 //! Trees grow on histograms of binned features; see the tree types' docs for
 //! the details.
 
+mod agglomerative;
+mod dbscan;
+mod gmm;
+mod kdtree;
 mod kmeans;
 mod knn;
 mod linear;
+mod lof;
 mod logistic;
+mod moments;
 mod naive_bayes;
 pub(crate) mod par;
+mod pca;
 mod tree;
 
+pub use agglomerative::{AgglomerativeClustering, FittedAgglomerative, Linkage, Merge};
+pub use dbscan::{Dbscan, FittedDbscan};
+pub use gmm::{CovarianceType, FittedGaussianMixture, GaussianMixture};
 pub use kmeans::{FittedKMeans, KMeans};
 pub use knn::{
     Distance, FittedKnnClassifier, FittedKnnRegressor, KnnClassifier, KnnRegressor, Weights,
 };
 pub use linear::{FittedLinearRegression, LinearRegression};
+pub use lof::{FittedLof, LocalOutlierFactor};
 pub use logistic::{FittedLogisticRegression, LogisticRegression, Solver};
 pub use naive_bayes::{
     BernoulliNb, FittedBernoulliNb, FittedGaussianNb, FittedMultinomialNb, GaussianNb,
     MultinomialNb,
 };
+pub use pca::{FittedPca, Pca};
 pub use tree::{
     ClassCriterion, DecisionTreeClassifier, DecisionTreeRegressor, FittedDecisionTreeClassifier,
     FittedDecisionTreeRegressor, FittedGradientBoostingClassifier, FittedGradientBoostingRegressor,

@@ -309,6 +309,11 @@ fn ml_prediction_never_allocates() {
             .unwrap();
         let iso = IsolationForest::new(10).fit(&tx, &mut r).unwrap();
         let mut flags = vec![false; n];
+        let pca = Pca::new(3).fit(&x).unwrap();
+        let mut scores = Matrix::zeros(n, 3);
+        let mut back = Matrix::zeros(n, 4);
+        let gmm = GaussianMixture::new(3).fit(&tx, &mut r).unwrap();
+        let lof = LocalOutlierFactor::new(10).fit(&tx).unwrap();
 
         let mut run = || {
             lin.predict_into(&x, &mut values).unwrap();
@@ -331,6 +336,13 @@ fn ml_prediction_never_allocates() {
             gbr.predict_into(&x, &mut values).unwrap();
             iso.predict_into(&x, &mut flags).unwrap();
             iso.score_samples_into(&x, &mut values).unwrap();
+            pca.transform_into(&x, &mut scores).unwrap();
+            pca.inverse_transform_into(&scores, &mut back).unwrap();
+            gmm.predict_into(&x, &mut labels).unwrap();
+            gmm.predict_proba_into(&x, &mut proba).unwrap();
+            gmm.score_samples_into(&x, &mut values).unwrap();
+            lof.predict_into(&x, &mut flags).unwrap();
+            lof.score_samples_into(&x, &mut values).unwrap();
         };
         run(); // warm up the thread pool
         assert_eq!(allocations(&mut run), 0, "n = {n}");

@@ -26,7 +26,7 @@ impl Distance {
     /// squared, the Minkowski sum before the root), cheaper to compute and
     /// ordering neighbours the same way.
     #[inline]
-    fn reduced(self, a: &[f64], b: &[f64]) -> f64 {
+    pub(crate) fn reduced(self, a: &[f64], b: &[f64]) -> f64 {
         match self {
             Distance::Euclidean => super::sq_dist(a, b),
             Distance::Manhattan => a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum(),
@@ -36,7 +36,7 @@ impl Distance {
     }
 
     #[inline]
-    fn finish(self, reduced: f64) -> f64 {
+    pub(crate) fn finish(self, reduced: f64) -> f64 {
         match self {
             Distance::Euclidean => reduced.sqrt(),
             Distance::Minkowski(p) => reduced.powf(1.0 / p),
@@ -44,7 +44,33 @@ impl Distance {
         }
     }
 
-    fn check(self) -> Result<()> {
+    /// The reduced form of a distance: the inverse of [`finish`](Self::finish).
+    #[inline]
+    pub(crate) fn reduce(self, dist: f64) -> f64 {
+        match self {
+            Distance::Euclidean => dist * dist,
+            Distance::Minkowski(p) => dist.powf(p),
+            Distance::Manhattan | Distance::Chebyshev => dist,
+        }
+    }
+
+    /// The reduced distance from `q` to the nearest point of the box
+    /// `[lo, hi]`: a lower bound for every point inside it.
+    #[inline]
+    pub(crate) fn reduced_to_box(self, q: &[f64], lo: &[f64], hi: &[f64]) -> f64 {
+        let gaps = q
+            .iter()
+            .zip(lo.iter().zip(hi))
+            .map(|(&v, (&l, &h))| (l - v).max(v - h).max(0.0));
+        match self {
+            Distance::Euclidean => gaps.map(|g| g * g).sum(),
+            Distance::Manhattan => gaps.sum(),
+            Distance::Chebyshev => gaps.fold(0.0, f64::max),
+            Distance::Minkowski(p) => gaps.map(|g| g.powf(p)).sum(),
+        }
+    }
+
+    pub(crate) fn check(self) -> Result<()> {
         match self {
             Distance::Minkowski(p) if !(p >= 1.0 && p.is_finite()) => Err(
                 StatError::InvalidParameter("Minkowski p must be finite and >= 1"),

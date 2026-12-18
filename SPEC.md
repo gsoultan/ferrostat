@@ -131,7 +131,9 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Anomaly detection: isolation forest.
 - [ ] Supervised: linear SVM.
 - [x] Unsupervised: k-means (greedy k-means++, Hamerly-accelerated Lloyd).
-- [ ] Unsupervised: DBSCAN, hierarchical clustering, Gaussian mixture models, PCA.
+- [x] Unsupervised: DBSCAN, hierarchical clustering (Ward, complete, average, single), Gaussian mixture models, PCA.
+- [x] Anomaly detection: local outlier factor.
+- [x] Clustering metrics: silhouette, Calinski–Harabasz, Davies–Bouldin.
 - [x] Preprocessing: standard and min-max scalers, train/test split.
 - [ ] Preprocessing: one-hot encoding.
 - [x] Model selection: k-fold and stratified k-fold.
@@ -167,6 +169,9 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 | Logistic regression | Newton (IRLS) / proximal Newton with coordinate descent for L1; FISTA beyond 1 000 parameters; log-sum-exp for stability |
 | Lasso | Coordinate descent with soft-thresholding on the Gram matrix |
 | Decision trees, forests, boosting | Features binned once into ≤ 256 quantile bins (one byte per value); per-node histograms built in parallel across features, the larger child by subtraction; best-first growth; exact CART midpoint thresholds; XGBoost's second-order gain for boosting |
+| Neighbourhoods (DBSCAN, LOF) | k-d tree with per-node bounding boxes, median splits on the widest dimension, any Minkowski distance |
+| Hierarchical clustering | Nearest-neighbour chain: on centroids for Ward (O(n) memory), on the condensed matrix with Lance–Williams updates for complete and average; Prim's MST for single |
+| Gaussian mixture | EM from a k-means start; Cholesky factors per component; parallel E- and M-steps summed in fixed blocks |
 | Isolation forest | Random subsamples of 256 rows, random feature and threshold per node, height limit ⌈log₂ ψ⌉ |
 | k-means | Greedy k-means++ initialization, Lloyd iterations accelerated by Hamerly's bounds |
 

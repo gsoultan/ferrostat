@@ -103,6 +103,37 @@ fn main() {
     b.run("isolation_forest_100", rows, || {
         IsolationForest::new(100).fit(black_box(&x), &mut Rng::seed_from_u64(5))
     });
+    b.run("pca_5", rows, || Pca::new(5).fit(black_box(&x)));
+    b.run("gaussian_mixture_3_full", rows, || {
+        GaussianMixture::new(3).fit(black_box(&x), &mut Rng::seed_from_u64(6))
+    });
+    b.run("gaussian_mixture_3_diag", rows, || {
+        GaussianMixture::new(3)
+            .covariance_type(CovarianceType::Diag)
+            .fit(black_box(&x), &mut Rng::seed_from_u64(6))
+    });
+    // Neighbourhood methods on 100 000 rows of 3 features (k-d trees suit
+    // low dimensions), hierarchical clustering and silhouette on 10 000.
+    let small_n = 100_000.min(ROWS);
+    let low = Matrix::from_vec(small_n, 3, x.as_slice()[..small_n * 3].to_vec());
+    if let Ok(low) = low {
+        b.run("dbscan_100k_3d", small_n as u64, || {
+            Dbscan::new(0.1, 10).fit(black_box(&low))
+        });
+        b.run("lof_100k_3d_k20", small_n as u64, || {
+            LocalOutlierFactor::new(20).fit(black_box(&low))
+        });
+    }
+    let h_n = 10_000.min(ROWS);
+    let h = Matrix::from_vec(h_n, FEATURES, x.as_slice()[..h_n * FEATURES].to_vec());
+    if let Ok(h) = h {
+        b.run("ward_10k", h_n as u64, || {
+            AgglomerativeClustering::new(8).fit(black_box(&h))
+        });
+        b.run("silhouette_10k", h_n as u64, || {
+            ferrostat::metrics::silhouette_score(black_box(&h), &y[..h_n])
+        });
+    }
 
     b.group("predict");
     let lin = LinearRegression::new().fit(&x, &t).ok();

@@ -1,5 +1,5 @@
-//! Scores for classification and regression models, as in scikit-learn's
-//! `metrics` module.
+//! Scores for classification, regression and clustering models, as in
+//! scikit-learn's `metrics` module.
 //!
 //! Everything here runs in one pass over its inputs and allocates nothing,
 //! except [`confusion_matrix`] (which returns the matrix; use
@@ -349,4 +349,178 @@ pub fn r2(y_true: &[f64], y_pred: &[f64]) -> Result<f64> {
     } else {
         1.0 - ss_res / ss_tot
     })
+}
+
+// ---------------------------------------------------------------------------
+// Clustering
+
+/// The number of clusters in `labels` (largest label plus one), checking
+/// that between 2 and `n − 1` of them are used, as scikit-learn requires.
+fn cluster_count(x: &Matrix, labels: &[usize]) -> Result<usize> {
+    check_pair(x.rows(), labels.len())?;
+    check_finite(x.as_slice())?;
+    let k = labels.iter().copied().max().unwrap_or(0).saturating_add(1);
+    let mut used = 0;
+    crate::ml::with_scratch(k, false, |seen| {
+        for &l in labels {
+            if !seen[l] {
+                seen[l] = true;
+                used += 1;
+            }
+        }
+    })?;
+    if used < 2 || used > x.rows() - 1 {
+        return Err(StatError::InvalidParameter(
+            "need between 2 and n - 1 distinct cluster labels",
+        ));
+    }
+    Ok(k)
+}
+
+/// Writes each row's silhouette coefficient `(b − a)/max(a, b)` into
+/// `out`, where `a` is the row's mean Euclidean distance to the rest of its
+/// cluster and `b` the smallest mean distance to another cluster; rows
+/// alone in their cluster score 0 (scikit-learn's `silhouette_samples`).
+///
+/// Takes `O(n²·d)` time on all cores and allocates nothing for up to 32
+/// clusters.
+pub fn silhouette_samples_into(x: &Matrix, labels: &[usize], out: &mut [f64]) -> Result<()> {
+    let k = cluster_count(x, labels)?;
+    check_pair(x.rows(), out.len())?;
+    crate::ml::with_scratch(k, 0usize, |sizes| -> Result<()> {
+        for &l in labels {
+            sizes[l] += 1;
+        }
+        let sizes = &*sizes;
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        crate::ml::par::rows(out, 1, x.rows() * x.cols(), |first, block| {
+            let r = crate::ml::with_scratch(k, 0.0, |sums| {
+                for (j, o) in block.iter_mut().enumerate() {
+                    let i = first + j;
+                    let own = labels[i];
+                    if sizes[own] <= 1 {
+                        *o = 0.0;
+                        continue;
+                    }
+                    sums.iter_mut().for_each(|v| *v = 0.0);
+                    let row = x.row(i);
+                    for (m, &l) in labels.iter().enumerate() {
+                        sums[l] += crate::ml::sq_dist(row, x.row(m)).sqrt();
+                    }
+                    let a = sums[own] / (sizes[own] - 1) as f64;
+                    let mut b = f64::INFINITY;
+                    for (c, (&s, &size)) in sums.iter().zip(sizes).enumerate() {
+                        if c != own && size > 0 {
+                            b = b.min(s / size as f64);
+                        }
+                    }
+                    let m = a.max(b);
+                    *o = if m > 0.0 { (b - a) / m } else { 0.0 };
+                }
+            });
+            if r.is_err() {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        if failed.into_inner() {
+            return Err(StatError::InvalidParameter("allocation too large"));
+        }
+        Ok(())
+    })?
+}
+
+/// The mean silhouette coefficient of all rows (scikit-learn's
+/// `silhouette_score`): near 1 for dense, well separated clusters, near 0
+/// for overlapping ones. Allocates the per-row scores.
+pub fn silhouette_score(x: &Matrix, labels: &[usize]) -> Result<f64> {
+    let mut s = crate::ml::try_vec(x.rows(), 0.0)?;
+    silhouette_samples_into(x, labels, &mut s)?;
+    Ok(s.iter().sum::<f64>() / s.len() as f64)
+}
+
+/// Cluster centroids (`k × d`) and sizes.
+fn centroids(x: &Matrix, labels: &[usize], k: usize) -> Result<(Matrix, Vec<f64>)> {
+    let d = x.cols();
+    let mut c = Matrix::try_zeros(k, d)?;
+    let mut size = crate::ml::try_vec(k, 0.0)?;
+    for (i, &l) in labels.iter().enumerate() {
+        size[l] += 1.0;
+        for (a, v) in c.row_mut(l).iter_mut().zip(x.row(i)) {
+            *a += v;
+        }
+    }
+    for (l, &s) in size.iter().enumerate() {
+        if s > 0.0 {
+            c.row_mut(l).iter_mut().for_each(|v| *v /= s);
+        }
+    }
+    Ok((c, size))
+}
+
+/// The Calinski–Harabasz index (variance ratio criterion): between-cluster
+/// dispersion over within-cluster dispersion, each divided by its degrees
+/// of freedom. Higher is better. Allocates `O(k·d)`.
+pub fn calinski_harabasz(x: &Matrix, labels: &[usize]) -> Result<f64> {
+    let k = cluster_count(x, labels)?;
+    let (c, size) = centroids(x, labels, k)?;
+    let n = x.rows();
+    let mut overall = crate::ml::try_vec(x.cols(), 0.0)?;
+    for (l, &s) in size.iter().enumerate() {
+        for (o, v) in overall.iter_mut().zip(c.row(l)) {
+            *o += s * v;
+        }
+    }
+    overall.iter_mut().for_each(|v| *v /= n as f64);
+    let used = size.iter().filter(|&&s| s > 0.0).count();
+    let mut between = 0.0;
+    for (l, &s) in size.iter().enumerate() {
+        if s > 0.0 {
+            between += s * crate::ml::sq_dist(c.row(l), &overall);
+        }
+    }
+    let within: f64 = (0..n)
+        .map(|i| crate::ml::sq_dist(x.row(i), c.row(labels[i])))
+        .sum();
+    if within == 0.0 {
+        return Ok(1.0);
+    }
+    Ok(between * (n - used) as f64 / (within * (used - 1) as f64))
+}
+
+/// The Davies–Bouldin index: the mean, over clusters, of the worst ratio of
+/// summed within-cluster scatter to centroid separation. Lower is better;
+/// 0 is the minimum. Allocates `O(k·d)`.
+pub fn davies_bouldin(x: &Matrix, labels: &[usize]) -> Result<f64> {
+    let k = cluster_count(x, labels)?;
+    let (c, size) = centroids(x, labels, k)?;
+    let mut scatter = crate::ml::try_vec(k, 0.0)?;
+    for (i, &l) in labels.iter().enumerate() {
+        scatter[l] += crate::ml::sq_dist(x.row(i), c.row(l)).sqrt();
+    }
+    for (s, &n) in scatter.iter_mut().zip(&size) {
+        if n > 0.0 {
+            *s /= n;
+        }
+    }
+    let used: Vec<usize> = (0..k).filter(|&l| size[l] > 0.0).collect();
+    let mut total = 0.0;
+    for &a in &used {
+        let mut worst: f64 = 0.0;
+        for &b in &used {
+            if a == b {
+                continue;
+            }
+            let sep = crate::ml::sq_dist(c.row(a), c.row(b)).sqrt();
+            // Coincident centroids count as infinitely far apart, as in
+            // scikit-learn.
+            let r = if sep > 0.0 {
+                (scatter[a] + scatter[b]) / sep
+            } else {
+                0.0
+            };
+            worst = worst.max(r);
+        }
+        total += worst;
+    }
+    Ok(total / used.len() as f64)
 }

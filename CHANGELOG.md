@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased: machine learning, phase 3 (unsupervised)
+
+- `Pca` (fixed count, all, or a variance fraction; whitening;
+  `inverse_transform`), with scikit-learn's component signs.
+- `GaussianMixture` with `CovarianceType::{Full, Tied, Diag, Spherical}`:
+  EM from k-means, `reg_covar`, `n_init`, `predict_proba`,
+  `score_samples`, BIC and AIC.
+- `Dbscan` and `LocalOutlierFactor` (training scores, `contamination`,
+  novelty scoring), on a new k-d tree for any Minkowski distance.
+- `AgglomerativeClustering` with Ward, complete, average and single
+  linkage, returning SciPy-style merges.
+- `metrics::{silhouette_samples_into, silhouette_score,
+  calinski_harabasz, davies_bouldin}`.
+
 ## Unreleased: machine learning, phase 2 (trees)
 
 - `DecisionTreeClassifier` (Gini or entropy) and `DecisionTreeRegressor`
