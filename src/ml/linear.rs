@@ -392,6 +392,30 @@ pub struct FittedLinearRegression {
 }
 
 impl FittedLinearRegression {
+    /// The model whose coefficients and intercept are the weighted means
+    /// of `models`' (alike when `weights` is `None`; they need not sum to
+    /// 1): how linear models fit on separate shares of the rows, as on
+    /// several machines, become one. The models must have the same
+    /// features.
+    pub fn merge(models: &[&Self], weights: Option<&[f64]>) -> Result<Self> {
+        let w = super::tree::merge_weights(models.len(), weights)?;
+        let d = models[0].coefficients.len();
+        let mut coefficients = try_vec(d, 0.0)?;
+        let mut intercept = 0.0;
+        for (m, &wi) in models.iter().zip(&w) {
+            check_len(d, m.coefficients.len())?;
+            for (c, v) in coefficients.iter_mut().zip(&m.coefficients) {
+                *c += wi * v;
+            }
+            intercept += wi * m.intercept;
+        }
+        Ok(Self {
+            coefficients,
+            intercept,
+            iterations: models.iter().map(|m| m.iterations).max().unwrap_or(0),
+        })
+    }
+
     /// The prediction for one row. Never allocates.
     pub fn predict_one(&self, row: &[f64]) -> Result<f64> {
         check_len(self.coefficients.len(), row.len())?;

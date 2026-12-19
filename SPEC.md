@@ -161,6 +161,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [ ] Tensors, later: second derivatives, FFT, linear-algebra gradients, vmap/JVP, half precision, quantized weights.
 - [x] AutoML: search over boosted trees, forests, linear models, SVMs, k-NN and naive Bayes by cross-validated log loss or RMSE (held-out fifth past 20 000 rows), with greedy ensemble selection (Caruana et al. 2004).
 - [x] Multi-core fitting and prediction on looma.
+- [x] Fitting on shares of the rows: gradient boosting across processes from shared histogram sums (a `Group` trait), and merging forests, boosted ensembles and linear models fit apart.
 - [ ] Model save/load in our own format.
 
 ### 8. Numerical foundation (v0.1, public)

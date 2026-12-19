@@ -193,6 +193,7 @@ impl TreeParams {
             min_split: self.min_samples_split as f64,
             node_features: self.max_features.resolve(d)?,
             allow_equal: true,
+            hist_budget: super::grow::HIST_BUDGET,
         })
     }
 }
@@ -603,6 +604,7 @@ impl DecisionTreeClassifier {
             crit: &crit,
             raw: Some(x),
             config,
+            shared: super::group::Shared(None),
         };
         let (mut trees, importances) = grow_forest(&grower, 1, false, self.seed)?;
         let tree = trees
@@ -702,6 +704,7 @@ impl DecisionTreeRegressor {
             crit: &crit,
             raw: Some(x),
             config,
+            shared: super::group::Shared(None),
         };
         let (mut trees, importances) = grow_forest(&grower, 1, false, self.seed)?;
         let tree = trees
@@ -827,6 +830,7 @@ impl RandomForestClassifier {
             crit: &crit,
             raw: Some(x),
             config,
+            shared: super::group::Shared(None),
         };
         let (trees, importances) =
             grow_forest(&grower, self.n_trees, self.bootstrap, rng.next_u64())?;
@@ -922,6 +926,7 @@ impl RandomForestRegressor {
             crit: &crit,
             raw: Some(x),
             config,
+            shared: super::group::Shared(None),
         };
         let (trees, importances) =
             grow_forest(&grower, self.n_trees, self.bootstrap, rng.next_u64())?;
@@ -953,3 +958,101 @@ impl FittedRandomForestRegressor {
 }
 
 impl_regressor!(FittedRandomForestRegressor);
+
+macro_rules! impl_forest_merge {
+    ($fitted:ident, $($classes:ident)?) => {
+        impl $fitted {
+            /// One forest that answers with the weighted mean of what
+            /// `models` answer: all their trees side by side, each model's
+            /// scaled so that it weighs `weights[i]` (alike when `None`;
+            /// they need not sum to 1). This is how forests grown on
+            /// separate shares of the rows, as on several machines, become
+            /// one. The models must have the same features (and classes).
+            pub fn merge(models: &[&Self], weights: Option<&[f64]>) -> Result<Self> {
+                let w = super::merge_weights(models.len(), weights)?;
+                let first = models[0];
+                for m in models {
+                    check_len(first.n_features, m.n_features)?;
+                    $(check_len(first.$classes, m.$classes)?;)?
+                }
+                let total: usize = models.iter().map(|m| m.trees.len()).sum();
+                let mut trees = Vec::new();
+                trees
+                    .try_reserve(total)
+                    .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
+                for (m, &wi) in models.iter().zip(&w) {
+                    // The merged forest divides by `total`; model i's mean
+                    // divided by its own count.
+                    let s = wi * total as f64 / m.trees.len().max(1) as f64;
+                    for t in &m.trees {
+                        let mut t = t.clone();
+                        t.scale(s);
+                        trees.push(t);
+                    }
+                }
+                let importances = super::merge_importances(
+                    first.n_features,
+                    models.iter().map(|m| m.importances.as_slice()),
+                    &w,
+                );
+                Ok(Self {
+                    trees,
+                    $($classes: first.$classes,)?
+                    n_features: first.n_features,
+                    importances,
+                })
+            }
+        }
+    };
+}
+
+impl_forest_merge!(FittedRandomForestClassifier, n_classes);
+impl_forest_merge!(FittedRandomForestRegressor,);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Past the histogram budget, open nodes keep no histogram and build
+    /// theirs from their rows: with integer targets every sum is exact,
+    /// so the tree is the very one grown with every histogram kept.
+    #[test]
+    fn a_tight_histogram_budget_grows_the_same_tree() {
+        let (n, d) = (3000, 6);
+        let mut rng = Rng::seed_from_u64(11);
+        let data: Vec<f64> = (0..n * d)
+            .map(|_| (rng.below(200).unwrap_or(0)) as f64)
+            .collect();
+        let x = Matrix::from_vec(n, d, data).unwrap();
+        let mut y: Vec<f64> = (0..n)
+            .map(|i| ((x[(i, 0)] as usize * 7 + x[(i, 3)] as usize * 3) % 50) as f64)
+            .collect();
+        // A whole-number mean keeps every centered statistic whole.
+        let sum: f64 = y.iter().sum();
+        y[0] += (n as f64 - sum % n as f64) % n as f64;
+        let grow = |budget: usize| {
+            let params = DecisionTreeRegressor::new();
+            let mut config = params.params.config(n, d).unwrap();
+            config.hist_budget = budget;
+            let (stats, mean) = reg_stats(&y).unwrap();
+            let bins = Bins::new(&x, 256).unwrap();
+            let crit = MseCrit {
+                min_leaf: 1.0,
+                offset: mean,
+            };
+            let grower = Grower {
+                bins: &bins,
+                stats: &stats,
+                crit: &crit,
+                raw: Some(&x),
+                config,
+                shared: crate::ml::tree::group::Shared(None),
+            };
+            grow_forest(&grower, 1, false, 1).unwrap().0
+        };
+        let full = grow(super::super::grow::HIST_BUDGET);
+        let tight = grow(1);
+        assert!(full[0].nodes.len() > 1000);
+        assert_eq!(full, tight);
+    }
+}

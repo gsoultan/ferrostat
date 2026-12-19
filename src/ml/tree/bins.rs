@@ -37,6 +37,17 @@ impl Bins {
                 "bins must be between 2 and 256",
             ));
         }
+        Self::with_cuts(x, Self::cuts(x, max_bins)?)
+    }
+
+    /// Each feature's cuts for at most `max_bins` bins, from the rows of
+    /// `x` (sampled evenly past 200 000).
+    pub fn cuts(x: &Matrix, max_bins: usize) -> Result<Vec<Vec<f64>>> {
+        if !(2..=256).contains(&max_bins) {
+            return Err(StatError::InvalidParameter(
+                "bins must be between 2 and 256",
+            ));
+        }
         let (n, d) = x.shape();
         let mut cuts: Vec<Vec<f64>> = Vec::new();
         cuts.try_reserve_exact(d)
@@ -47,6 +58,20 @@ impl Bins {
                 *c = feature_cuts(x, first + j, max_bins);
             }
         });
+        Ok(cuts)
+    }
+
+    /// Bins the columns of `x` at the given cuts (at most 255 a feature,
+    /// increasing).
+    pub fn with_cuts(x: &Matrix, cuts: Vec<Vec<f64>>) -> Result<Self> {
+        let (n, d) = x.shape();
+        if cuts.len() != d
+            || cuts
+                .iter()
+                .any(|c| c.len() > 255 || c.windows(2).any(|w| !(w[0] < w[1])))
+        {
+            return Err(StatError::InvalidParameter("invalid bin cuts"));
+        }
         let len = n
             .checked_mul(d)
             .ok_or(StatError::InvalidParameter("allocation too large"))?;

@@ -23,8 +23,57 @@
 mod bins;
 mod boost;
 mod decision;
+mod group;
 mod grow;
 mod isolation;
+
+use crate::error::{Result, StatError};
+
+/// The weights of `n` models to merge, scaled to sum to 1 (`None`: alike).
+pub(crate) fn merge_weights(n: usize, weights: Option<&[f64]>) -> Result<Vec<f64>> {
+    if n == 0 {
+        return Err(StatError::EmptyInput);
+    }
+    let mut w = match weights {
+        Some(w) if w.len() != n => {
+            return Err(StatError::DimensionMismatch {
+                expected: n,
+                found: w.len(),
+            })
+        }
+        Some(w) => w.to_vec(),
+        None => vec![1.0; n],
+    };
+    if w.iter().any(|v| !(v.is_finite() && *v >= 0.0)) {
+        return Err(StatError::InvalidParameter(
+            "merge weights must be finite and ≥ 0",
+        ));
+    }
+    let total: f64 = w.iter().sum();
+    if !(total > 0.0 && total.is_finite()) {
+        return Err(StatError::InvalidParameter("the models weigh nothing"));
+    }
+    w.iter_mut().for_each(|v| *v /= total);
+    Ok(w)
+}
+
+/// The weighted mean of the models' importances, or empty if any has none.
+pub(crate) fn merge_importances<'a>(
+    d: usize,
+    imps: impl Iterator<Item = &'a [f64]>,
+    w: &[f64],
+) -> Vec<f64> {
+    let mut out = vec![0.0; d];
+    for (imp, &wi) in imps.zip(w) {
+        if imp.len() != d {
+            return Vec::new();
+        }
+        for (o, v) in out.iter_mut().zip(imp) {
+            *o += wi * v;
+        }
+    }
+    out
+}
 
 pub use boost::{
     FittedGradientBoostingClassifier, FittedGradientBoostingRegressor, GradientBoostingClassifier,
@@ -35,4 +84,5 @@ pub use decision::{
     FittedDecisionTreeRegressor, FittedRandomForestClassifier, FittedRandomForestRegressor,
     MaxFeatures, RandomForestClassifier, RandomForestRegressor,
 };
+pub use group::Group;
 pub use isolation::{FittedIsolationForest, IsolationForest};
