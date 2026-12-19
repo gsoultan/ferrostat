@@ -44,6 +44,20 @@ pub(crate) trait Criterion: Sync {
     fn pure(&self, _s: &[f64]) -> bool {
         false
     }
+    /// How many orders of a node's categories a split on categories tries.
+    fn orders(&self) -> usize {
+        1
+    }
+    /// The key category statistics `s` sort by in order `o`: the best
+    /// split into a set and the rest is a cut of that order (Fisher, 1958,
+    /// for one output). By default the mean of the second statistic.
+    fn cat_key(&self, s: &[f64], _o: usize) -> f64 {
+        if s[0] > 0.0 {
+            s[1] / s[0]
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Growth limits.
@@ -64,6 +78,12 @@ pub(crate) struct GrowConfig {
     /// nodes keep none and build theirs from their rows when split, so a
     /// forest's deep trees never hold more histograms than the table.
     pub hist_budget: usize,
+    /// The fraction of the tree's features each depth may use, drawn once
+    /// per depth (XGBoost's `colsample_bylevel`); 1 draws none.
+    pub level_frac: f64,
+    /// With `level_frac` below 1, the fraction of a depth's features each
+    /// node considers (XGBoost's `colsample_bynode`).
+    pub node_frac: f64,
 }
 
 /// The default [`GrowConfig::hist_budget`]: 64 MiB.
@@ -72,40 +92,161 @@ pub(crate) const HIST_BUDGET: usize = 64 << 20;
 /// Marks a leaf in [`Node::feature`].
 pub(crate) const LEAF: u32 = u32::MAX;
 
+/// Marks a node that splits on a threshold in [`Node::set`].
+pub(crate) const NO_SET: u16 = u16::MAX;
+
 /// A node of a fitted tree. A leaf has `feature == LEAF` and keeps its leaf
-/// index in `left`.
+/// index in `left`. A split on a threshold sends `value ≤ threshold` left;
+/// a split on categories (`set` is not [`NO_SET`]; `threshold` is unused,
+/// −∞) sends the categories of its set left. Missing values (NaN) go left when
+/// `miss_left`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Node {
     pub feature: u32,
     pub bin: u8,
+    pub miss_left: bool,
+    pub set: u16,
     pub threshold: f64,
     pub left: u32,
     pub right: u32,
 }
 
-/// A fitted tree: nodes, and `width` values per leaf.
+// Three nodes to a 64-byte cache line and a bit: walking trees is bound by
+// memory.
+const _: () = assert!(std::mem::size_of::<Node>() == 24);
+
+impl Node {
+    /// A leaf holding leaf index `l`.
+    pub const fn leaf(l: u32) -> Self {
+        Self {
+            feature: LEAF,
+            bin: 0,
+            miss_left: false,
+            set: NO_SET,
+            threshold: 0.0,
+            left: l,
+            right: 0,
+        }
+    }
+}
+
+/// The categories a node sends left, as bits by code. With `width` above
+/// 0 the feature is the first of `width` one-hot columns, category `c`
+/// being column `feature + c` set (above 0.5).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct CatSet {
+    pub bits: Vec<u64>,
+    pub width: u32,
+}
+
+impl CatSet {
+    /// Whether category `c` is in the set.
+    #[inline]
+    pub fn has(&self, c: usize) -> bool {
+        self.bits
+            .get(c >> 6)
+            .is_some_and(|w| w >> (c & 63) & 1 == 1)
+    }
+
+    /// The category of `row` read from column `f`: `None` when missing, a
+    /// code past every set (so not in it) when not a category code.
+    #[inline]
+    pub fn code(&self, row: &[f64], f: usize) -> Option<usize> {
+        if self.width > 0 {
+            let w = self.width as usize;
+            return row
+                .get(f..f + w)
+                .and_then(|r| r.iter().position(|&v| v > 0.5));
+        }
+        let v = row[f];
+        if v.is_nan() {
+            None
+        } else if v >= 0.0 && v < (1u64 << 32) as f64 && v == v.trunc() {
+            Some(v as usize)
+        } else {
+            Some(usize::MAX)
+        }
+    }
+}
+
+/// A fitted tree: nodes, `width` values per leaf, and the category sets of
+/// its category splits.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Tree {
     pub nodes: Vec<Node>,
     pub values: Vec<f64>,
     pub width: usize,
+    pub sets: Vec<CatSet>,
+    /// No category split and no node sending missing values left, so the
+    /// walk is one compare a node.
+    pub plain: bool,
 }
 
 impl Tree {
+    /// A tree from its parts.
+    pub fn new(nodes: Vec<Node>, values: Vec<f64>, width: usize, sets: Vec<CatSet>) -> Self {
+        let plain = sets.is_empty() && nodes.iter().all(|n| n.feature == LEAF || !n.miss_left);
+        Self {
+            nodes,
+            values,
+            width,
+            sets,
+            plain,
+        }
+    }
+
     /// The leaf a raw row falls in.
     #[inline]
     pub fn leaf(&self, row: &[f64]) -> usize {
         let mut i = 0;
+        if self.plain {
+            loop {
+                let n = &self.nodes[i];
+                if n.feature == LEAF {
+                    return n.left as usize;
+                }
+                i = if row[n.feature as usize] <= n.threshold {
+                    n.left as usize
+                } else {
+                    n.right as usize
+                };
+            }
+        }
         loop {
             let n = &self.nodes[i];
             if n.feature == LEAF {
                 return n.left as usize;
             }
-            i = if row[n.feature as usize] <= n.threshold {
+            let f = n.feature as usize;
+            let left = if n.set == NO_SET {
+                let v = row[f];
+                // NaN fails both tests: `v ≤ t` sends it right, `!(v > t)`
+                // left.
+                if n.miss_left {
+                    !(v > n.threshold)
+                } else {
+                    v <= n.threshold
+                }
+            } else {
+                self.cat_left(n, row)
+            };
+            i = if left {
                 n.left as usize
             } else {
                 n.right as usize
             };
+        }
+    }
+
+    /// Whether category split `n` sends `row` left (kept out of the walk's
+    /// loop, which splits on amounts far more often).
+    #[cold]
+    #[inline(never)]
+    fn cat_left(&self, n: &Node, row: &[f64]) -> bool {
+        let s = &self.sets[n.set as usize];
+        match s.code(row, n.feature as usize) {
+            Some(c) => s.has(c),
+            None => n.miss_left,
         }
     }
 
@@ -118,7 +259,16 @@ impl Tree {
             if n.feature == LEAF {
                 return n.left as usize;
             }
-            k = if bins.cols[n.feature as usize * bins.n + i] <= n.bin {
+            let f = n.feature as usize;
+            let c = bins.cols[f * bins.n + i];
+            let left = if n.set == NO_SET && c <= n.bin {
+                true
+            } else if c as usize == bins.miss_code(f) {
+                n.miss_left
+            } else {
+                n.set != NO_SET && self.sets[n.set as usize].has(c as usize)
+            };
+            k = if left {
                 n.left as usize
             } else {
                 n.right as usize
@@ -194,8 +344,39 @@ struct Split {
     gain: f64,
     feature: usize,
     bin: usize,
+    miss_left: bool,
+    /// The categories sent left, for a split on categories.
+    set: Option<Vec<u64>>,
     left: Vec<f64>,
 }
+
+/// Which rows a split sends left, by code.
+#[derive(Clone, Copy)]
+struct Rule<'s> {
+    bin: usize,
+    miss: usize,
+    miss_left: bool,
+    set: Option<&'s [u64]>,
+}
+
+impl Rule<'_> {
+    #[inline]
+    fn left(&self, c: u8) -> bool {
+        let c = c as usize;
+        if c == self.miss {
+            self.miss_left
+        } else if let Some(s) = self.set {
+            s.get(c >> 6).is_some_and(|w| w >> (c & 63) & 1 == 1)
+        } else {
+            c <= self.bin
+        }
+    }
+}
+
+/// Added to each category's Hessian before boosting orders categories by
+/// gradient over Hessian, so a rare one does not sort to an end on a few
+/// rows (LightGBM's `cat_smooth`).
+pub(crate) const CAT_SMOOTH: f64 = 10.0;
 
 struct Cand {
     node: usize,
@@ -245,9 +426,9 @@ impl<C: Criterion> Grower<'_, C> {
             .try_reserve(rows.len())
             .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
         work.idx.extend_from_slice(rows);
-        let subtract =
-            self.config.node_features == 0 || self.config.node_features >= features.len();
+        let subtract = self.subtracts(features);
         let hist_len = features.len() * self.bins.max_bins * dim;
+        let mut levels: Vec<Vec<u32>> = Vec::new();
         // How many open nodes may keep a histogram (at least the two
         // children of one split, so subtraction always works on a level).
         let max_held = (self.config.hist_budget / (hist_len.max(1) * 8)).max(2);
@@ -263,13 +444,8 @@ impl<C: Criterion> Grower<'_, C> {
         let mut count = [work.idx.len() as f64];
         self.shared.sum(&mut sums)?;
         self.shared.sum(&mut count)?;
-        let mut nodes = vec![Node {
-            feature: LEAF,
-            bin: 0,
-            threshold: 0.0,
-            left: 0,
-            right: 0,
-        }];
+        let mut nodes = vec![Node::leaf(0)];
+        let mut sets: Vec<CatSet> = Vec::new();
         let mut root = Cand {
             node: 0,
             start: 0,
@@ -292,7 +468,7 @@ impl<C: Criterion> Grower<'_, C> {
             )?;
             root.hist = Some(h);
         }
-        self.evaluate(&mut root, features, rng, work)?;
+        self.evaluate(&mut root, features, rng, work, &mut levels)?;
         if root.hist.is_some() {
             held += 1;
         }
@@ -317,27 +493,58 @@ impl<C: Criterion> Grower<'_, C> {
             if c.hist.is_some() {
                 held -= 1;
             }
-            let Some(split) = c.split.take() else { break };
-            let mid = self.partition(work, c.start, c.end, split.feature, split.bin);
+            let Some(mut split) = c.split.take() else {
+                break;
+            };
+            let f = split.feature;
+            let rule = Rule {
+                bin: split.bin,
+                miss: self.bins.miss_code(f),
+                miss_left: split.miss_left,
+                set: split.set.as_deref(),
+            };
+            let mid = self.partition(work, c.start, c.end, f, rule);
             let mut counts = [(mid - c.start) as f64, (c.end - mid) as f64];
             self.shared.sum(&mut counts)?;
-            importance[split.feature] += split.gain;
+            importance[f] += split.gain;
             let (left_node, right_node) = (nodes.len(), nodes.len() + 1);
-            nodes[c.node] = Node {
-                feature: split.feature as u32,
-                bin: split.bin as u8,
-                threshold: match self.raw {
+            let threshold = if split.set.is_some() {
+                f64::NEG_INFINITY
+            } else if split.bin >= self.bins.cuts[f].len() {
+                // Every value left, missing values right.
+                f64::INFINITY
+            } else {
+                match self.raw {
                     Some(x) => {
-                        let f = split.feature;
                         let below = work.idx[c.start..mid].iter().map(|&i| x[(i as usize, f)]);
                         let above = work.idx[mid..c.end].iter().map(|&i| x[(i as usize, f)]);
+                        // NaN is neither: max and min skip it.
                         midpoint(
                             below.fold(f64::NEG_INFINITY, f64::max),
                             above.fold(f64::INFINITY, f64::min),
                         )
                     }
-                    None => self.bins.cuts[split.feature][split.bin],
-                },
+                    None => self.bins.cuts[f][split.bin],
+                }
+            };
+            let set = match split.set.take() {
+                Some(bits) => {
+                    if sets.len() >= usize::from(NO_SET) {
+                        return Err(StatError::InvalidParameter(
+                            "more than 65 534 category splits in one tree",
+                        ));
+                    }
+                    sets.push(CatSet { bits, width: 0 });
+                    (sets.len() - 1) as u16
+                }
+                None => NO_SET,
+            };
+            nodes[c.node] = Node {
+                feature: f as u32,
+                bin: split.bin.min(255) as u8,
+                miss_left: split.miss_left,
+                set,
+                threshold,
                 left: left_node as u32,
                 right: right_node as u32,
             };
@@ -415,7 +622,7 @@ impl<C: Criterion> Grower<'_, C> {
                 }
             }
             for mut child in [left, right] {
-                self.evaluate(&mut child, features, rng, work)?;
+                self.evaluate(&mut child, features, rng, work, &mut levels)?;
                 if child.split.is_some() {
                     if child.hist.is_some() {
                         if held >= max_held {
@@ -448,23 +655,20 @@ impl<C: Criterion> Grower<'_, C> {
         for (l, c) in done.iter().enumerate() {
             self.crit
                 .leaf(&c.sums, c.lo, c.hi, &mut values[l * width..(l + 1) * width]);
-            nodes[c.node] = Node {
-                feature: LEAF,
-                bin: 0,
-                threshold: 0.0,
-                left: l as u32,
-                right: 0,
-            };
+            nodes[c.node] = Node::leaf(l as u32);
             leaf_rows.push((c.start, c.end));
         }
         Ok(Grown {
-            tree: Tree {
-                nodes,
-                values,
-                width,
-            },
+            tree: Tree::new(nodes, values, width, sets),
             leaf_rows,
         })
+    }
+
+    /// Whether nodes keep histograms over all of `features`, so a child's
+    /// can be its parent's less its sibling's.
+    fn subtracts(&self, features: &[u32]) -> bool {
+        self.config.level_frac >= 1.0
+            && (self.config.node_features == 0 || self.config.node_features >= features.len())
     }
 
     fn splittable(&self, c: &Cand) -> bool {
@@ -481,6 +685,7 @@ impl<C: Criterion> Grower<'_, C> {
         features: &[u32],
         rng: &mut Rng,
         work: &mut GrowWork,
+        levels: &mut Vec<Vec<u32>>,
     ) -> Result<()> {
         c.split = None;
         if !self.splittable(c) {
@@ -491,9 +696,7 @@ impl<C: Criterion> Grower<'_, C> {
             c.hist = Some(h);
             return Ok(());
         }
-        let subtract =
-            self.config.node_features == 0 || self.config.node_features >= features.len();
-        if subtract {
+        if self.subtracts(features) {
             // A node whose parent kept no histogram (over the budget):
             // build its own over every feature, and keep it for its
             // children's subtraction.
@@ -512,16 +715,28 @@ impl<C: Criterion> Grower<'_, C> {
             return Ok(());
         }
         // Draw this node's features, then histogram only those.
-        let k = self.config.node_features.min(features.len());
+        let (from, k) = if self.config.level_frac < 1.0 {
+            // Each depth draws its features once, before its first node.
+            while levels.len() <= c.depth {
+                let m = ((self.config.level_frac * features.len() as f64).ceil() as usize)
+                    .clamp(1, features.len());
+                let mut lv = Vec::new();
+                lv.try_reserve_exact(features.len())
+                    .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
+                lv.extend_from_slice(features);
+                draw(&mut lv, m, rng);
+                levels.push(lv);
+            }
+            let lv = &levels[c.depth];
+            let k = ((self.config.node_frac * lv.len() as f64).ceil() as usize).clamp(1, lv.len());
+            (lv.as_slice(), k)
+        } else {
+            (features, self.config.node_features.min(features.len()))
+        };
         let mut sampled = std::mem::take(&mut work.sampled);
         sampled.clear();
-        sampled.extend_from_slice(features);
-        for j in 0..k {
-            let r = j + (rng.next_u64() % (sampled.len() - j) as u64) as usize;
-            sampled.swap(j, r);
-        }
-        sampled.truncate(k);
-        sampled.sort_unstable();
+        sampled.extend_from_slice(from);
+        draw(&mut sampled, k, rng);
         let mut h = take_buf(&mut work.pool, k * self.bins.max_bins * self.crit.dim())?;
         if let Err(e) = self.hist(
             &work.idx[c.start..c.end],
@@ -551,56 +766,26 @@ impl<C: Criterion> Grower<'_, C> {
         let b = self.bins.max_bins;
         let parent = self.crit.score(&c.sums, c.lo, c.hi);
         let best = &mut best[..feats.len()];
-        let cuts = &self.bins.cuts;
-        let crit = self.crit;
-        let sums = &c.sums;
-        let (lo, hi) = (c.lo, c.hi);
-        let empty = 1e-12 * c.sums[0].abs();
+        let (bins, crit) = (self.bins, self.crit);
         par::rows(best, 1, b * dim * 2, |first, block| {
             for (j, out) in block.iter_mut().enumerate() {
                 let pos = first + j;
                 let f = feats[pos] as usize;
-                let nb = cuts[f].len() + 1;
                 let h = &hist[pos * b * dim..(pos + 1) * b * dim];
-                *out = with_scratch(2 * dim, 0.0, |buf| {
-                    let (left, right) = buf.split_at_mut(dim);
-                    let mut best = (f64::NEG_INFINITY, 0);
-                    let m = crit.monotone(f);
-                    for bin in 0..nb.saturating_sub(1) {
-                        let blk = &h[bin * dim..(bin + 1) * dim];
-                        // An empty bin leaves the split as it was at the
-                        // previous bin, which has already been scored.
-                        if blk.iter().all(|&v| v == 0.0) {
-                            continue;
-                        }
-                        for (l, v) in left.iter_mut().zip(blk) {
-                            *l += v;
-                        }
-                        for ((r, s), l) in right.iter_mut().zip(sums).zip(left.iter()) {
-                            *r = s - l;
-                        }
-                        // An empty side (up to rounding from subtraction)
-                        // is no split.
-                        if left[0] <= empty
-                            || right[0] <= empty
-                            || !crit.valid(left)
-                            || !crit.valid(right)
-                        {
-                            continue;
-                        }
-                        if m != 0 {
-                            let wl = crit.weight(left, lo, hi);
-                            let wr = crit.weight(right, lo, hi);
-                            if (m > 0 && wl > wr) || (m < 0 && wl < wr) {
-                                continue;
-                            }
-                        }
-                        let gain = crit.score(left, lo, hi) + crit.score(right, lo, hi) - parent;
-                        if gain > best.0 {
-                            best = (gain, bin);
-                        }
+                *out = with_scratch(3 * dim, 0.0, |buf| {
+                    let ctx = SearchCtx {
+                        crit,
+                        sums: &c.sums,
+                        lo: c.lo,
+                        hi: c.hi,
+                        parent,
+                        empty: 1e-12 * c.sums[0].abs(),
+                    };
+                    if bins.kinds.is_cat(f) {
+                        ctx.best_cat(bins, f, h, buf)
+                    } else {
+                        ctx.best_amount(bins, f, h, buf)
                     }
-                    best
                 })
                 .unwrap_or((f64::NEG_INFINITY, 0));
             }
@@ -612,25 +797,52 @@ impl<C: Criterion> Grower<'_, C> {
             self.config.min_gain
         };
         let mut pick: Option<(f64, usize, usize)> = None;
-        for (pos, &(gain, bin)) in best.iter().enumerate() {
+        for (pos, &(gain, code)) in best.iter().enumerate() {
             if gain > floor && gain.is_finite() && pick.is_none_or(|p| gain > p.0) {
-                pick = Some((gain, pos, bin));
+                pick = Some((gain, pos, code));
             }
         }
-        let Some((gain, pos, bin)) = pick else {
+        let Some((gain, pos, code)) = pick else {
             return Ok(None);
         };
-        let mut left = try_vec(dim, 0.0)?;
+        let f = feats[pos] as usize;
         let h = &hist[pos * b * dim..(pos + 1) * b * dim];
-        for k in 0..=bin {
-            for (l, v) in left.iter_mut().zip(&h[k * dim..(k + 1) * dim]) {
+        let block = |k: usize| &h[k * dim..(k + 1) * dim];
+        let mut left = try_vec(dim, 0.0)?;
+        let miss_left = code & 1 == 1;
+        let (bin, set) = if self.bins.kinds.is_cat(f) {
+            let (o, cut) = (code >> 10, (code >> 1) & 511);
+            let mut ord = [(0.0, 0u16); 256];
+            let n = cat_order(self.crit, self.bins, f, h, o, &mut ord);
+            let mut bits = try_vec(self.bins.cuts[f].len().div_ceil(64).max(1), 0u64)?;
+            for &(_, cat) in &ord[..(cut + 1).min(n)] {
+                let cat = cat as usize;
+                for (l, v) in left.iter_mut().zip(block(cat)) {
+                    *l += v;
+                }
+                bits[cat >> 6] |= 1 << (cat & 63);
+            }
+            (0, Some(bits))
+        } else {
+            let bin = code >> 1;
+            for k in 0..=bin {
+                for (l, v) in left.iter_mut().zip(block(k)) {
+                    *l += v;
+                }
+            }
+            (bin, None)
+        };
+        if miss_left {
+            for (l, v) in left.iter_mut().zip(block(self.bins.miss_code(f))) {
                 *l += v;
             }
         }
         Ok(Some(Split {
             gain,
-            feature: feats[pos] as usize,
+            feature: f,
             bin,
+            miss_left,
+            set,
             left,
         }))
     }
@@ -759,8 +971,8 @@ impl<C: Criterion> Grower<'_, C> {
         }
     }
 
-    /// Stable partition of `idx[start..end]` into rows with
-    /// `bin(feature) ≤ bin` then the rest; returns the boundary. Large
+    /// Stable partition of `idx[start..end]` into the rows `rule` sends
+    /// left then the rest; returns the boundary. Large
     /// ranges are cut into chunks partitioned in parallel, then joined.
     fn partition(
         &self,
@@ -768,11 +980,28 @@ impl<C: Criterion> Grower<'_, C> {
         start: usize,
         end: usize,
         feature: usize,
-        bin: usize,
+        rule: Rule<'_>,
+    ) -> usize {
+        if rule.set.is_none() && !self.bins.kinds.missing[feature] {
+            // Thresholds on a feature with no missing code: one compare.
+            let b = rule.bin;
+            self.partition_by(work, start, end, feature, move |c| c as usize <= b)
+        } else {
+            self.partition_by(work, start, end, feature, move |c| rule.left(c))
+        }
+    }
+
+    fn partition_by(
+        &self,
+        work: &mut GrowWork,
+        start: usize,
+        end: usize,
+        feature: usize,
+        rule: impl Fn(u8) -> bool + Sync + Copy,
     ) -> usize {
         let col = self.bins.column(feature);
         let m = end - start;
-        let goes_left = |i: u32| col[i as usize] as usize <= bin;
+        let goes_left = |i: u32| rule(col[i as usize]);
         let chunks = (m / PARTITION_CHUNK).clamp(1, MAX_HIST_BLOCKS);
         if chunks == 1 || looma::current_num_threads() <= 1 {
             let mut write = start;
@@ -828,6 +1057,170 @@ impl<C: Criterion> Grower<'_, C> {
         }
         start + total_left
     }
+}
+
+/// What a node's split search reads, for one feature at a time.
+struct SearchCtx<'a, C: Criterion> {
+    crit: &'a C,
+    sums: &'a [f64],
+    lo: f64,
+    hi: f64,
+    parent: f64,
+    /// A side with no more weight than this is empty (up to rounding).
+    empty: f64,
+}
+
+impl<C: Criterion> SearchCtx<'_, C> {
+    /// Scores the split sending the rows of statistics `left` left, with
+    /// monotone rule `m`, and keeps it in `best` as `code` if it gains more.
+    #[inline]
+    fn try_split(
+        &self,
+        left: &[f64],
+        right: &mut [f64],
+        m: i8,
+        best: &mut (f64, usize),
+        code: usize,
+    ) {
+        for ((r, s), l) in right.iter_mut().zip(self.sums).zip(left) {
+            *r = s - l;
+        }
+        let crit = self.crit;
+        if left[0] <= self.empty
+            || right[0] <= self.empty
+            || !crit.valid(left)
+            || !crit.valid(right)
+        {
+            return;
+        }
+        let (lo, hi) = (self.lo, self.hi);
+        if m != 0 {
+            let wl = crit.weight(left, lo, hi);
+            let wr = crit.weight(right, lo, hi);
+            if (m > 0 && wl > wr) || (m < 0 && wl < wr) {
+                return;
+            }
+        }
+        let gain = crit.score(left, lo, hi) + crit.score(right, lo, hi) - self.parent;
+        if gain > best.0 {
+            *best = (gain, code);
+        }
+    }
+
+    /// The missing values' statistics of feature `f`, if the node has any.
+    fn missing<'h>(&self, bins: &Bins, f: usize, h: &'h [f64]) -> Option<&'h [f64]> {
+        let dim = self.crit.dim();
+        let at = bins.miss_code(f) * dim;
+        bins.kinds.missing[f]
+            .then(|| &h[at..at + dim])
+            .filter(|m| m.iter().any(|&v| v != 0.0))
+    }
+
+    /// The best threshold of amount feature `f`, as `(gain, 2·bin + miss)`
+    /// where `miss` is 1 when missing values go left.
+    fn best_amount(&self, bins: &Bins, f: usize, h: &[f64], buf: &mut [f64]) -> (f64, usize) {
+        let dim = self.crit.dim();
+        let nb = bins.cuts[f].len() + 1;
+        let (left, rest) = buf.split_at_mut(dim);
+        let (right, with) = rest.split_at_mut(dim);
+        let miss = self.missing(bins, f, h);
+        // With missing values, the last bin is a split too: every value
+        // left, the missing ones right.
+        let last = if miss.is_some() { nb } else { nb - 1 };
+        let m = self.crit.monotone(f);
+        let mut best = (f64::NEG_INFINITY, 0);
+        for bin in 0..last {
+            let blk = &h[bin * dim..(bin + 1) * dim];
+            // An empty bin leaves the split as it was at the previous bin,
+            // which has already been scored.
+            if blk.iter().all(|&v| v == 0.0) {
+                continue;
+            }
+            for (l, v) in left.iter_mut().zip(blk) {
+                *l += v;
+            }
+            self.try_split(left, right, m, &mut best, 2 * bin);
+            if let Some(mb) = miss {
+                for ((w, l), v) in with.iter_mut().zip(left.iter()).zip(mb) {
+                    *w = l + v;
+                }
+                self.try_split(with, right, m, &mut best, 2 * bin + 1);
+            }
+        }
+        best
+    }
+
+    /// The best split of categorical feature `f` into a set and the rest,
+    /// as `(gain, order << 10 | cut << 1 | miss)`: the set is the first
+    /// `cut + 1` categories of the node's categories in that order.
+    fn best_cat(&self, bins: &Bins, f: usize, h: &[f64], buf: &mut [f64]) -> (f64, usize) {
+        let dim = self.crit.dim();
+        let (left, rest) = buf.split_at_mut(dim);
+        let (right, with) = rest.split_at_mut(dim);
+        let miss = self.missing(bins, f, h);
+        let mut ord = [(0.0, 0u16); 256];
+        let mut best = (f64::NEG_INFINITY, 0);
+        for o in 0..self.crit.orders() {
+            let n = cat_order(self.crit, bins, f, h, o, &mut ord);
+            let cuts = if miss.is_some() {
+                n
+            } else {
+                n.saturating_sub(1)
+            };
+            left.iter_mut().for_each(|v| *v = 0.0);
+            for (i, &(_, cat)) in ord[..cuts].iter().enumerate() {
+                let cat = cat as usize;
+                for (l, v) in left.iter_mut().zip(&h[cat * dim..(cat + 1) * dim]) {
+                    *l += v;
+                }
+                let code = (o << 10) | (i << 1);
+                self.try_split(left, right, 0, &mut best, code);
+                if let Some(mb) = miss {
+                    for ((w, l), v) in with.iter_mut().zip(left.iter()).zip(mb) {
+                        *w = l + v;
+                    }
+                    self.try_split(with, right, 0, &mut best, code | 1);
+                }
+            }
+        }
+        best
+    }
+}
+
+/// The categories of feature `f` with rows in the node, by order `o`'s key
+/// (then by code) into `ord`; returns how many.
+fn cat_order<C: Criterion>(
+    crit: &C,
+    bins: &Bins,
+    f: usize,
+    h: &[f64],
+    o: usize,
+    ord: &mut [(f64, u16); 256],
+) -> usize {
+    let dim = crit.dim();
+    let k = bins.cuts[f].len() + 1;
+    let mut n = 0;
+    for cat in 0..k.min(256) {
+        let blk = &h[cat * dim..(cat + 1) * dim];
+        if blk.iter().all(|&v| v == 0.0) {
+            continue;
+        }
+        ord[n] = (crit.cat_key(blk, o), cat as u16);
+        n += 1;
+    }
+    ord[..n].sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    n
+}
+
+/// Keeps `k` of `v` drawn at random (a partial Fisher–Yates shuffle), in
+/// increasing order.
+fn draw(v: &mut Vec<u32>, k: usize, rng: &mut Rng) {
+    for j in 0..k.min(v.len()) {
+        let r = j + (rng.next_u64() % (v.len() - j) as u64) as usize;
+        v.swap(j, r);
+    }
+    v.truncate(k);
+    v.sort_unstable();
 }
 
 /// A zeroed buffer of `len` values from the pool, or a new one.

@@ -83,11 +83,12 @@ pub use svm::{
     Svr,
 };
 pub use tree::{
-    ClassCriterion, DecisionTreeClassifier, DecisionTreeRegressor, FittedDecisionTreeClassifier,
-    FittedDecisionTreeRegressor, FittedGradientBoostingClassifier, FittedGradientBoostingRegressor,
-    FittedIsolationForest, FittedRandomForestClassifier, FittedRandomForestRegressor,
-    GradientBoostingClassifier, GradientBoostingRegressor, Group, IsolationForest, Loss,
-    MaxFeatures, RandomForestClassifier, RandomForestRegressor,
+    load_xgboost, xgboost_params, Category, ClassCriterion, DecisionTreeClassifier,
+    DecisionTreeRegressor, FittedDecisionTreeClassifier, FittedDecisionTreeRegressor,
+    FittedGradientBoostingClassifier, FittedGradientBoostingRegressor, FittedIsolationForest,
+    FittedRandomForestClassifier, FittedRandomForestRegressor, GradientBoostingClassifier,
+    GradientBoostingRegressor, Group, IsolationForest, Loss, MaxFeatures, RandomForestClassifier,
+    RandomForestRegressor, XgboostConfig, XgboostEstimator, XgboostModel,
 };
 
 use crate::error::{Result, StatError};

@@ -6,6 +6,10 @@
 //! LightGBM and XGBoost's `hist` method. A bin `b` holds the values
 //! `cuts[b − 1] < v ≤ cuts[b]`, so a split "bin ≤ b" is the raw test
 //! "value ≤ cuts[b]" and fitted trees predict from raw rows.
+//!
+//! A feature with missing values (NaN) keeps one more code, one past its
+//! last bin, for them. A feature of categories holds whole-number codes
+//! `0..k`, each its own bin.
 
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
@@ -13,6 +17,63 @@ use crate::ml::{par, try_vec};
 
 /// Rows used to place the cuts; larger tables are sampled evenly.
 const CUT_SAMPLE: usize = 200_000;
+
+/// The most categories a categorical feature may have: codes `0..=254`,
+/// so that with a code for missing values every code fits in a byte.
+pub const MAX_CATEGORIES: usize = 255;
+
+/// How each feature is read: how many categories it has (0 for an
+/// amount) and whether it has missing values.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Kinds {
+    pub cats: Vec<u16>,
+    pub missing: Vec<bool>,
+}
+
+impl Kinds {
+    /// The kinds of `x`'s columns, `cats` listing the features of category
+    /// codes. Rejects ±∞ anywhere and a code that is not a whole number in
+    /// `0..=254`; NaN is a missing value.
+    pub fn scan(x: &Matrix, cats: &[usize]) -> Result<Self> {
+        let (n, d) = x.shape();
+        let mut k = Self {
+            cats: try_vec(d, 0u16)?,
+            missing: try_vec(d, false)?,
+        };
+        for &f in cats {
+            if f >= d {
+                return Err(StatError::InvalidParameter(
+                    "a categorical feature is past the last column",
+                ));
+            }
+            // At least one category, so the feature counts as categorical.
+            k.cats[f] = 1;
+        }
+        for i in 0..n {
+            for (f, &v) in x.row(i).iter().enumerate() {
+                if v.is_nan() {
+                    k.missing[f] = true;
+                } else if v.is_infinite() {
+                    return Err(StatError::InvalidParameter("infinite value in the rows"));
+                } else if k.cats[f] > 0 {
+                    if !(v >= 0.0 && v < MAX_CATEGORIES as f64 && v == v.trunc()) {
+                        return Err(StatError::InvalidParameter(
+                            "category codes must be whole numbers from 0 to 254",
+                        ));
+                    }
+                    k.cats[f] = k.cats[f].max(v as u16 + 1);
+                }
+            }
+        }
+        Ok(k)
+    }
+
+    /// Whether feature `f` holds categories.
+    #[inline]
+    pub fn is_cat(&self, f: usize) -> bool {
+        self.cats.get(f).is_some_and(|&c| c > 0)
+    }
+}
 
 /// The binned training table.
 pub(crate) struct Bins {
@@ -25,24 +86,29 @@ pub(crate) struct Bins {
     pub cols: Vec<u8>,
     /// Per feature, the upper edge of every bin but the last.
     pub cuts: Vec<Vec<f64>>,
-    /// The largest number of bins of any feature.
+    /// The largest number of codes of any feature, the missing one
+    /// included.
     pub max_bins: usize,
+    /// Each feature's categories (0 for an amount) and whether it has a
+    /// code for missing values.
+    pub kinds: Kinds,
 }
 
 impl Bins {
-    /// Bins the columns of `x` into at most `max_bins` (2 to 256) bins.
-    pub fn new(x: &Matrix, max_bins: usize) -> Result<Self> {
+    /// Bins the columns of `x`, of the given kinds, into at most
+    /// `max_bins` (2 to 256) codes each, the missing code included.
+    pub fn new(x: &Matrix, max_bins: usize, kinds: &Kinds) -> Result<Self> {
         if !(2..=256).contains(&max_bins) {
             return Err(StatError::InvalidParameter(
                 "bins must be between 2 and 256",
             ));
         }
-        Self::with_cuts(x, Self::cuts(x, max_bins)?)
+        Self::with_cuts(x, Self::cuts(x, max_bins, kinds)?, kinds.clone())
     }
 
-    /// Each feature's cuts for at most `max_bins` bins, from the rows of
-    /// `x` (sampled evenly past 200 000).
-    pub fn cuts(x: &Matrix, max_bins: usize) -> Result<Vec<Vec<f64>>> {
+    /// Each feature's cuts for at most `max_bins` codes, from the rows of
+    /// `x` (sampled evenly past 200 000). A category is its own bin.
+    pub fn cuts(x: &Matrix, max_bins: usize, kinds: &Kinds) -> Result<Vec<Vec<f64>>> {
         if !(2..=256).contains(&max_bins) {
             return Err(StatError::InvalidParameter(
                 "bins must be between 2 and 256",
@@ -55,22 +121,38 @@ impl Bins {
         cuts.resize_with(d, Vec::new);
         par::rows(&mut cuts, 1, n.min(CUT_SAMPLE) * 8, |first, block| {
             for (j, c) in block.iter_mut().enumerate() {
-                *c = feature_cuts(x, first + j, max_bins);
+                let f = first + j;
+                *c = match kinds.cats.get(f) {
+                    Some(&k) if k > 0 => (0..k - 1).map(|c| f64::from(c) + 0.5).collect(),
+                    _ => {
+                        let miss = kinds.missing.get(f).copied().unwrap_or(false);
+                        feature_cuts(x, f, max_bins - usize::from(miss))
+                    }
+                };
             }
         });
         Ok(cuts)
     }
 
-    /// Bins the columns of `x` at the given cuts (at most 255 a feature,
-    /// increasing).
-    pub fn with_cuts(x: &Matrix, cuts: Vec<Vec<f64>>) -> Result<Self> {
+    /// Bins the columns of `x` at the given cuts (increasing, and at most
+    /// 255 codes a feature with the missing one).
+    pub fn with_cuts(x: &Matrix, cuts: Vec<Vec<f64>>, kinds: Kinds) -> Result<Self> {
         let (n, d) = x.shape();
         if cuts.len() != d
-            || cuts
-                .iter()
-                .any(|c| c.len() > 255 || c.windows(2).any(|w| !(w[0] < w[1])))
+            || kinds.cats.len() != d
+            || kinds.missing.len() != d
+            || cuts.iter().zip(&kinds.missing).any(|(c, &m)| {
+                c.len() + usize::from(m) > 255 || c.windows(2).any(|w| !(w[0] < w[1]))
+            })
         {
             return Err(StatError::InvalidParameter("invalid bin cuts"));
+        }
+        for i in 0..n {
+            for (&v, &m) in x.row(i).iter().zip(&kinds.missing) {
+                if v.is_nan() && !m {
+                    return Err(StatError::NaNInput);
+                }
+            }
         }
         let len = n
             .checked_mul(d)
@@ -80,7 +162,12 @@ impl Bins {
         par::rows(&mut codes, d, d * 8, |first, block| {
             for (j, row) in block.chunks_exact_mut(d).enumerate() {
                 for (f, (code, &v)) in row.iter_mut().zip(x.row(first + j)).enumerate() {
-                    *code = bin_of(&cuts_ref[f], v);
+                    *code = if v.is_nan() {
+                        // One past the last bin.
+                        cuts_ref[f].len() as u8 + 1
+                    } else {
+                        bin_of(&cuts_ref[f], v)
+                    };
                 }
             }
         });
@@ -93,7 +180,12 @@ impl Bins {
                 }
             }
         });
-        let max_bins = cuts.iter().map(|c| c.len() + 1).max().unwrap_or(1);
+        let max_bins = cuts
+            .iter()
+            .zip(&kinds.missing)
+            .map(|(c, &m)| c.len() + 1 + usize::from(m))
+            .max()
+            .unwrap_or(1);
         Ok(Self {
             n,
             d,
@@ -101,6 +193,7 @@ impl Bins {
             cols,
             cuts,
             max_bins,
+            kinds,
         })
     }
 }
@@ -110,6 +203,13 @@ impl Bins {
     #[inline]
     pub fn column(&self, f: usize) -> &[u8] {
         &self.cols[f * self.n..(f + 1) * self.n]
+    }
+
+    /// The code of feature `f`'s missing values, past its last bin; it is
+    /// used only when the feature has some.
+    #[inline]
+    pub fn miss_code(&self, f: usize) -> usize {
+        self.cuts[f].len() + 1
     }
 }
 
@@ -127,10 +227,14 @@ fn feature_cuts(x: &Matrix, f: usize, max_bins: usize) -> Vec<f64> {
     let take = n.min(CUT_SAMPLE);
     let mut sample: Vec<f64> = Vec::with_capacity(take);
     if take == n {
-        sample.extend((0..n).map(|i| x[(i, f)]));
+        sample.extend((0..n).map(|i| x[(i, f)]).filter(|v| !v.is_nan()));
     } else {
         // Evenly spaced rows: deterministic and covers the whole table.
-        sample.extend((0..take).map(|k| x[(k * n / take, f)]));
+        sample.extend(
+            (0..take)
+                .map(|k| x[(k * n / take, f)])
+                .filter(|v| !v.is_nan()),
+        );
     }
     sample.sort_unstable_by(f64::total_cmp);
     sample.dedup_by(|a, b| *a == *b);
