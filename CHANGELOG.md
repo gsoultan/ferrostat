@@ -22,6 +22,15 @@
   builds its histograms from its rows, so a forest's deep trees never
   hold more than the table. A tight budget grows the identical tree.
 
+## Unreleased: looma 0.3 and multi-core resampling
+
+- looma upgraded from 0.2 to 0.3 (still dependency-free; no code changes
+  were needed).
+- `resampling::Looma` runs the `_par` bootstrap and permutation functions
+  on looma's global pool, and `resampling::Parallel` is implemented for any
+  `looma::ThreadPool`. Results stay bit-identical to the single-threaded
+  functions, and warmed-up calls never allocate.
+
 ## Unreleased: large language models (phase 9e)
 
 - `llm::LlmConfig`: decoder-only transformers of the Llama family, with
