@@ -592,10 +592,9 @@ fn tree_inputs_are_checked() {
     inf[(3, 1)] = f64::INFINITY;
     let empty = Matrix::zeros(0, 3);
 
-    assert_eq!(
-        DecisionTreeClassifier::new().fit(&nan, &y),
-        Err(StatError::NaNInput)
-    );
+    // NaN in a feature is a missing value; ±∞ is refused.
+    assert!(DecisionTreeClassifier::new().fit(&nan, &y).is_ok());
+    assert!(DecisionTreeClassifier::new().fit(&inf, &y).is_err());
     assert!(DecisionTreeRegressor::new().fit(&inf, &t).is_err());
     assert_eq!(
         DecisionTreeRegressor::new().fit(&empty, &[]),
@@ -681,7 +680,8 @@ fn tree_inputs_are_checked() {
     // Prediction checks shapes and values.
     let m = DecisionTreeClassifier::new().fit(&x, &y).unwrap();
     assert!(m.predict(&data(5, 2, 1)).is_err());
-    assert_eq!(m.predict(&nan), Err(StatError::NaNInput));
+    assert!(m.predict(&nan).is_ok());
+    assert!(m.predict(&inf).is_err());
     let mut out = vec![0usize; 3];
     assert!(m.predict_into(&x, &mut out).is_err());
     let mut proba = Matrix::zeros(50, 3);
@@ -1101,4 +1101,55 @@ fn data_like(x: &Matrix) -> Matrix {
         .iter_mut()
         .for_each(|v| *v = (*v - 24.5) / 14.4);
     z
+}
+
+#[test]
+fn a_group_shares_missing_values_and_categories() {
+    let n = 3000;
+    let mut rng = Rng::seed_from_u64(31);
+    let mut x = Matrix::zeros(n, 3);
+    for i in 0..n {
+        x[(i, 0)] = rng.below(40).unwrap() as f64;
+        // Only member 1 (odd rows) has missing values, and category 5.
+        x[(i, 1)] = if i % 2 == 1 && i % 7 == 0 {
+            f64::NAN
+        } else {
+            rng.below(30).unwrap() as f64
+        };
+        x[(i, 2)] = if i % 2 == 1 && i % 11 == 0 {
+            5.0
+        } else {
+            rng.below(5).unwrap() as f64
+        };
+    }
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let c = [0.0, 2.0, -1.0, 2.0, 0.5, 4.0][x[(i, 2)] as usize];
+            x[(i, 0)] * 0.1
+                + if x[(i, 1)].is_nan() {
+                    3.0
+                } else {
+                    x[(i, 1)] * 0.05
+                }
+                + c
+        })
+        .collect();
+    let model = GradientBoostingRegressor::new(12)
+        .max_depth(4)
+        .categorical(&[Category::codes(2)]);
+    let want = model
+        .fit(&x, &y, &mut Rng::seed_from_u64(1))
+        .unwrap()
+        .predict(&x)
+        .unwrap();
+    let ms = in_group(2, usize::MAX, |m| {
+        let (xs, ys) = (share(&x, m.rank, 2), share_of(&y, m.rank, 2));
+        model
+            .fit_shared(&xs, &ys, None, m, &mut Rng::seed_from_u64(1))
+            .unwrap()
+    });
+    assert_eq!(ms[0], ms[1]);
+    for (g, w) in ms[0].predict(&x).unwrap().iter().zip(&want) {
+        assert!((g - w).abs() < 1e-9, "{g} vs {w}");
+    }
 }
