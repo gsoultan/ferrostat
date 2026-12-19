@@ -27,8 +27,9 @@
 //!
 //! Each function has a `_par` twin (for example [`bootstrap_par`]) that
 //! spreads the resamples over the threads of any runner implementing
-//! [`Parallel`], such as a looma thread pool. ferrostat itself depends on
-//! nothing; [`Serial`] is the built-in single-threaded runner. Each thread
+//! [`Parallel`]: [`Looma`] for looma's global pool (ferrostat's one
+//! dependency), any `looma::ThreadPool`, or [`Serial`] for the calling
+//! thread only. Each thread
 //! fills a fixed block of resamples with its own reusable scratch, so the
 //! results are bit-identical to the serial functions for any thread count,
 //! and warmed-up calls never allocate. Jobs smaller than
@@ -64,7 +65,7 @@ pub use bootstrap::{
     bootstrap_two_sample_par, jackknife, BootstrapConfig, BootstrapResult, CiMethod,
     JackknifeResult,
 };
-pub use parallel::{Parallel, Serial, PARALLEL_MIN_WORK};
+pub use parallel::{Looma, Parallel, Serial, PARALLEL_MIN_WORK};
 pub use permutation::{
     permutation_test_correlation, permutation_test_correlation_par, permutation_test_paired,
     permutation_test_paired_par, permutation_test_two_sample, permutation_test_two_sample_par,

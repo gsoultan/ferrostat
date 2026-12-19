@@ -117,10 +117,12 @@ fn dot(a: &mut [f64], b: &mut [f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(p, q)| p * q).sum()
 }
 
-const RUNNERS: usize = 6;
+const RUNNERS: usize = 8;
 
 fn runner(i: usize) -> Box<dyn Parallel> {
     match i {
+        6 => Box::new(Looma),
+        7 => Box::new(looma::ThreadPool::builder().num_threads(3).build().unwrap()),
         0 => Box::new(Serial),
         1 => Box::new(Threads(2)),
         2 => Box::new(Threads(3)),

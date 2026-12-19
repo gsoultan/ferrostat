@@ -22,29 +22,9 @@ fn mean(s: &[f64]) -> f64 {
     s.iter().sum::<f64>() / s.len() as f64
 }
 
-/// A stand-in multi-threaded runner made of scoped threads. It spawns
-/// threads on every call, so it is slower to start than a real pool such
-/// as looma; the numbers are a floor on the parallel speed-up.
-struct Scoped(usize);
-
-impl Parallel for Scoped {
-    fn max_threads(&self) -> usize {
-        self.0
-    }
-    fn broadcast(&self, f: &(dyn Fn(usize, usize) + Sync)) {
-        let n = self.0;
-        std::thread::scope(|s| {
-            for i in 1..n {
-                s.spawn(move || f(i, n));
-            }
-            f(0, n);
-        });
-    }
-}
-
 fn main() {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let exec = Scoped(threads);
+    let threads = looma::current_num_threads();
+    let exec = Looma;
     let mut b = Bencher::from_args();
     let mut rng = Rng::seed_from_u64(1);
     let mut ws = Workspace::with_capacity(1000, 1000, RESAMPLES);
