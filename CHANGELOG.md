@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased: models fit on shares of the rows (mimir PRs 60 and 61)
+
+- `GradientBoostingRegressor::fit_shared` and
+  `GradientBoostingClassifier::fit_shared`: several processes boost one
+  model together, each from its own share of the rows, as XGBoost and
+  LightGBM train across machines. A `Group` trait (`rank`, `size`, an
+  in-place `sum`) carries the sums over whatever links the members:
+  member 0's bin cuts go to all, the base score, classes, node counts,
+  histograms and early-stopping loss are the group's, and columns are
+  drawn from a stream every member shares. Every member gets the same
+  model; a group of one is bit for bit a plain fit, and two or four
+  members match one process to 1e-9. Quantile and absolute-error losses
+  are refused; a failed sum ends the fit with its error.
+- `merge` on `FittedRandomForestRegressor`/`Classifier`,
+  `FittedGradientBoostingRegressor`/`Classifier`, `FittedLinearRegression`
+  and `FittedLogisticRegression`: one model answering with the weighted
+  mean of models fit on separate shares (forests: all trees, each model's
+  scaled; boosting: the mean raw score; linear: the mean weights).
+- Trees: the open nodes' histograms are capped at 64 MiB; past it a node
+  builds its histograms from its rows, so a forest's deep trees never
+  hold more than the table. A tight budget grows the identical tree.
+
 ## Unreleased: large language models (phase 9e)
 
 - `llm::LlmConfig`: decoder-only transformers of the Llama family, with

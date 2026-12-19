@@ -1,6 +1,7 @@
 //! Gradient-boosted trees, in the style of XGBoost and LightGBM.
 
 use super::bins::Bins;
+use super::group::{Group, Shared};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Tree};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
@@ -54,11 +55,13 @@ impl Obj {
         matches!(self, Self::Poisson | Self::Gamma | Self::Tweedie(_))
     }
 
-    fn check_targets(self, y: &[f64]) -> Result<()> {
+    /// Checks the targets; a member of a group may hold only zeros of a
+    /// Poisson or Tweedie target (`shared`), the group's mean is checked.
+    fn check_targets(self, y: &[f64], shared: bool) -> Result<()> {
         check_finite(y)?;
         match self {
             Self::Poisson | Self::Tweedie(_) => {
-                if y.iter().any(|&v| v < 0.0) || y.iter().all(|&v| v == 0.0) {
+                if y.iter().any(|&v| v < 0.0) || !shared && y.iter().all(|&v| v == 0.0) {
                     return Err(StatError::InvalidParameter(
                         "Poisson and Tweedie targets must be >= 0 and not all 0",
                     ));
@@ -460,6 +463,122 @@ impl Booster {
     }
 }
 
+impl Booster {
+    /// The booster answering with the weighted mean of `bs`' raw scores:
+    /// their trees side by side, each scaled by its model's weight, and
+    /// the weighted mean of their bases.
+    fn merge(bs: &[&Booster], weights: Option<&[f64]>) -> Result<Booster> {
+        let w = super::merge_weights(bs.len(), weights)?;
+        let first = bs[0];
+        for b in bs {
+            check_len(first.n_features, b.n_features)?;
+            check_len(first.outputs, b.outputs)?;
+        }
+        let total: usize = bs.iter().map(|b| b.trees.len()).sum();
+        let mut trees = Vec::new();
+        trees
+            .try_reserve(total)
+            .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
+        let mut base = vec![0.0; first.outputs];
+        for (b, &wi) in bs.iter().zip(&w) {
+            for (o, v) in base.iter_mut().zip(&b.base) {
+                *o += wi * v;
+            }
+            for t in &b.trees {
+                let mut t = t.clone();
+                t.scale(wi);
+                trees.push(t);
+            }
+        }
+        let rounds = total / first.outputs.max(1);
+        Ok(Booster {
+            trees,
+            base,
+            outputs: first.outputs,
+            n_features: first.n_features,
+            importances: super::merge_importances(
+                first.n_features,
+                bs.iter().map(|b| b.importances.as_slice()),
+                &w,
+            ),
+            best_round: rounds.saturating_sub(1),
+        })
+    }
+}
+
+/// Member 0's bin cuts, given to every member: every member must bin alike
+/// for the sums of a bin to be of the same values.
+fn shared_bins(x: &Matrix, max_bins: usize, shared: Shared<'_>) -> Result<Bins> {
+    let cuts = Bins::cuts(x, max_bins)?;
+    let mut lens: Vec<f64> = cuts.iter().map(|c| c.len() as f64).collect();
+    shared.broadcast(&mut lens)?;
+    let lens: Vec<usize> = lens
+        .iter()
+        .map(|v| v.round().clamp(0.0, 255.0) as usize)
+        .collect();
+    let total: usize = lens.iter().sum();
+    let mut flat = try_vec(total, 0.0)?;
+    if cuts.iter().map(Vec::len).sum::<usize>() == total {
+        for (o, v) in flat.iter_mut().zip(cuts.iter().flatten()) {
+            *o = *v;
+        }
+    }
+    shared.broadcast(&mut flat)?;
+    let mut at = 0;
+    let mut out = Vec::with_capacity(lens.len());
+    for &n in &lens {
+        out.push(flat[at..at + n].to_vec());
+        at += n;
+    }
+    Bins::with_cuts(x, out)
+}
+
+/// The constant raw score that best fits the whole group's targets.
+fn shared_base(obj: Obj, y: &[f64], shared: Shared<'_>) -> Result<Vec<f64>> {
+    let mut s = [y.iter().sum::<f64>(), y.len() as f64];
+    shared.sum(&mut s)?;
+    let n = s[1];
+    let mean = s[0] / n;
+    Ok(match obj {
+        Obj::Squared => {
+            // A second pass removes the first's rounding, as alone.
+            let mut r = [y.iter().map(|v| v - mean).sum::<f64>()];
+            shared.sum(&mut r)?;
+            vec![mean + r[0] / n]
+        }
+        Obj::Poisson | Obj::Gamma | Obj::Tweedie(_) => {
+            if !(mean > 0.0) {
+                return Err(StatError::InvalidParameter(
+                    "the group's targets must not all be 0",
+                ));
+            }
+            vec![mean.ln()]
+        }
+        Obj::Logistic(_) => {
+            let p = mean.clamp(1e-15, 1.0 - 1e-15);
+            vec![(p / (1.0 - p)).ln()]
+        }
+        Obj::Softmax(k) => {
+            let mut counts = try_vec(k, 0.0)?;
+            for &v in y {
+                if let Some(c) = counts.get_mut(v as usize) {
+                    *c += 1.0;
+                }
+            }
+            shared.sum(&mut counts)?;
+            counts
+                .iter()
+                .map(|&c: &f64| (c.max(1e-15) / n).ln())
+                .collect()
+        }
+        Obj::Quantile(_) => {
+            return Err(StatError::InvalidParameter(
+                "quantile losses can't be boosted by a group",
+            ))
+        }
+    })
+}
+
 /// Draws `k` of `0..n` without replacement, in increasing order
 /// (selection sampling, Knuth's Algorithm S).
 fn sample_sorted(n: usize, k: usize, rng: &mut Rng, out: &mut Vec<u32>) {
@@ -486,6 +605,7 @@ fn boost(
     y: &[f64],
     val: Validation<'_>,
     rng: &mut Rng,
+    shared: Shared<'_>,
 ) -> Result<Booster> {
     check_train(x)?;
     check_len(x.rows(), y.len())?;
@@ -494,19 +614,33 @@ fn boost(
     }
     let (n, d) = x.shape();
     params.check(d)?;
-    obj.check_targets(y)?;
+    obj.check_targets(y, shared.on())?;
+    if shared.on() && matches!(obj, Obj::Quantile(_)) {
+        return Err(StatError::InvalidParameter(
+            "quantile and absolute-error losses can't be boosted by a group",
+        ));
+    }
     if let Some((xv, yv)) = val {
         check_predict(xv, d)?;
         check_len(xv.rows(), yv.len())?;
-        obj.check_targets(yv)?;
+        obj.check_targets(yv, shared.on())?;
         if xv.rows() == 0 {
             return Err(StatError::EmptyInput);
         }
     }
     let k = obj.outputs();
-    let bins = Bins::new(x, params.max_bins)?;
     let mut buf = Vec::new();
-    let base = obj.base(y, &mut buf)?;
+    let (bins, base) = if shared.on() {
+        (
+            shared_bins(x, params.max_bins, shared)?,
+            shared_base(obj, y, shared)?,
+        )
+    } else {
+        (Bins::new(x, params.max_bins)?, obj.base(y, &mut buf)?)
+    };
+    // Members draw columns alike from a stream of their own; rows each
+    // from their own share.
+    let mut col_rng = shared.on().then(|| Rng::seed_from_u64(rng.next_u64()));
     let max_delta = params
         .max_delta_step
         .unwrap_or(if obj.log_link() { 0.7 } else { 0.0 });
@@ -531,6 +665,7 @@ fn boost(
             node_features
         },
         allow_equal: false,
+        hist_budget: super::grow::HIST_BUDGET,
     };
     let sample_rows = ((params.subsample * n as f64).round() as usize).clamp(1, n);
 
@@ -571,7 +706,12 @@ fn boost(
             sample_sorted(n, sample_rows, rng, &mut rows);
         }
         if tree_features < d {
-            sample_sorted(d, tree_features, rng, &mut features);
+            sample_sorted(
+                d,
+                tree_features,
+                col_rng.as_mut().unwrap_or(rng),
+                &mut features,
+            );
         } else if features.len() != d {
             features.clear();
             features.extend(0..d as u32);
@@ -603,8 +743,13 @@ fn boost(
                 crit: &crit,
                 raw: None,
                 config,
+                shared,
             };
-            let grown = grower.grow(&rows, &features, rng, &mut importance, &mut work)?;
+            let cr = match col_rng.as_mut() {
+                Some(r) => r,
+                None => &mut *rng,
+            };
+            let grown = grower.grow(&rows, &features, cr, &mut importance, &mut work)?;
             let mut tree = grown.tree;
             if let Obj::Quantile(a) = obj {
                 // Refit each leaf to the quantile of its rows' residuals.
@@ -653,12 +798,16 @@ fn boost(
                     }
                 }
             });
-            let loss = val_scores
-                .chunks_exact(k)
-                .zip(yv)
-                .map(|(f, &t)| obj.loss(f, t))
-                .sum::<f64>()
-                / yv.len() as f64;
+            let mut sum = [
+                val_scores
+                    .chunks_exact(k)
+                    .zip(yv)
+                    .map(|(f, &t)| obj.loss(f, t))
+                    .sum::<f64>(),
+                yv.len() as f64,
+            ];
+            shared.sum(&mut sum)?;
+            let loss = sum[0] / sum[1];
             if loss < best_loss {
                 best_loss = loss;
                 best_round = round;
@@ -791,7 +940,7 @@ impl GradientBoostingRegressor {
     ) -> Result<FittedGradientBoostingRegressor> {
         let obj = self.obj()?;
         Ok(FittedGradientBoostingRegressor {
-            b: boost(&self.params, obj, x, y, None, rng)?,
+            b: boost(&self.params, obj, x, y, None, rng, Shared(None))?,
             log_link: obj.log_link(),
         })
     }
@@ -808,7 +957,38 @@ impl GradientBoostingRegressor {
     ) -> Result<FittedGradientBoostingRegressor> {
         let obj = self.obj()?;
         Ok(FittedGradientBoostingRegressor {
-            b: boost(&self.params, obj, x, y, Some((x_val, y_val)), rng)?,
+            b: boost(
+                &self.params,
+                obj,
+                x,
+                y,
+                Some((x_val, y_val)),
+                rng,
+                Shared(None),
+            )?,
+            log_link: obj.log_link(),
+        })
+    }
+
+    /// Boosts one model together with the other members of `group`, each
+    /// from its own share of the rows, as XGBoost and LightGBM train
+    /// across machines (see [`Group`]): every member gets the same model,
+    /// the one boosting all the rows at once would give up to rounding.
+    /// Every member must use the same settings and an `rng` seeded alike.
+    /// `val` is this member's share of a validation set for early
+    /// stopping (all or none of the members give one). Quantile and
+    /// absolute-error losses can't be shared.
+    pub fn fit_shared(
+        &self,
+        x: &Matrix,
+        y: &[f64],
+        val: Option<(&Matrix, &[f64])>,
+        group: &dyn Group,
+        rng: &mut Rng,
+    ) -> Result<FittedGradientBoostingRegressor> {
+        let obj = self.obj()?;
+        Ok(FittedGradientBoostingRegressor {
+            b: boost(&self.params, obj, x, y, val, rng, Shared(Some(group)))?,
             log_link: obj.log_link(),
         })
     }
@@ -823,6 +1003,24 @@ pub struct FittedGradientBoostingRegressor {
 
 impl FittedGradientBoostingRegressor {
     booster_accessors!();
+
+    /// One model that answers with the weighted mean of `models`' raw
+    /// scores (before the log link of Poisson, Gamma and Tweedie losses):
+    /// their trees side by side, each scaled by its model's weight
+    /// (alike when `None`). This is how ensembles boosted on separate
+    /// shares of the rows, as on several machines, become one. The models
+    /// must have the same features and link.
+    pub fn merge(models: &[&Self], weights: Option<&[f64]>) -> Result<Self> {
+        let first = models.first().ok_or(StatError::EmptyInput)?;
+        if models.iter().any(|m| m.log_link != first.log_link) {
+            return Err(StatError::InvalidParameter("models with different links"));
+        }
+        let bs: Vec<&Booster> = models.iter().map(|m| &m.b).collect();
+        Ok(Self {
+            b: Booster::merge(&bs, weights)?,
+            log_link: first.log_link,
+        })
+    }
 
     /// The prediction for one row (the mean for log-link losses, not the
     /// raw log score).
@@ -887,7 +1085,10 @@ impl GradientBoostingClassifier {
     }
 
     fn prepare(&self, y: &[usize]) -> Result<(Obj, Vec<f64>)> {
-        let k = count_classes(y)?;
+        self.prepare_k(count_classes(y)?, y)
+    }
+
+    fn prepare_k(&self, k: usize, y: &[usize]) -> Result<(Obj, Vec<f64>)> {
         if !(self.pos_weight > 0.0 && self.pos_weight.is_finite()) {
             return Err(StatError::InvalidParameter("pos_weight must be > 0"));
         }
@@ -908,7 +1109,7 @@ impl GradientBoostingClassifier {
     ) -> Result<FittedGradientBoostingClassifier> {
         let (obj, yf) = self.prepare(y)?;
         Ok(FittedGradientBoostingClassifier {
-            b: boost(&self.params, obj, x, &yf, None, rng)?,
+            b: boost(&self.params, obj, x, &yf, None, rng, Shared(None))?,
             n_classes: obj.outputs().max(2),
         })
     }
@@ -932,7 +1133,59 @@ impl GradientBoostingClassifier {
         }
         let yv: Vec<f64> = y_val.iter().map(|&c| c as f64).collect();
         Ok(FittedGradientBoostingClassifier {
-            b: boost(&self.params, obj, x, &yf, Some((x_val, &yv)), rng)?,
+            b: boost(
+                &self.params,
+                obj,
+                x,
+                &yf,
+                Some((x_val, &yv)),
+                rng,
+                Shared(None),
+            )?,
+            n_classes: k,
+        })
+    }
+
+    /// Boosts one model together with the other members of `group`, each
+    /// from its own share of the rows (see [`Group`]): every member gets
+    /// the same model, the one boosting all the rows at once would give
+    /// up to rounding. Every member must use the same settings and an
+    /// `rng` seeded alike. The classes are the group's: labels `0..k`
+    /// for the largest label any member holds. `val` is this member's
+    /// share of a validation set for early stopping (all or none of the
+    /// members give one).
+    pub fn fit_shared(
+        &self,
+        x: &Matrix,
+        y: &[usize],
+        val: Option<(&Matrix, &[usize])>,
+        group: &dyn Group,
+        rng: &mut Rng,
+    ) -> Result<FittedGradientBoostingClassifier> {
+        let shared = Shared(Some(group));
+        let top = y.iter().copied().max().ok_or(StatError::EmptyInput)?;
+        let k = shared.max(top)?.saturating_add(1);
+        if k < 2 {
+            return Err(StatError::InvalidParameter(
+                "classification needs at least two classes (labels 0 and 1)",
+            ));
+        }
+        let (obj, yf) = self.prepare_k(k, y)?;
+        let yv: Vec<f64>;
+        let val = match val {
+            Some((xv, cv)) => {
+                if cv.iter().any(|&c| c >= k) {
+                    return Err(StatError::InvalidParameter(
+                        "validation label not seen in training",
+                    ));
+                }
+                yv = cv.iter().map(|&c| c as f64).collect();
+                Some((xv, yv.as_slice()))
+            }
+            None => None,
+        };
+        Ok(FittedGradientBoostingClassifier {
+            b: boost(&self.params, obj, x, &yf, val, rng, shared)?,
             n_classes: k,
         })
     }
@@ -947,6 +1200,22 @@ pub struct FittedGradientBoostingClassifier {
 
 impl FittedGradientBoostingClassifier {
     booster_accessors!();
+
+    /// One model that answers with the weighted mean of `models`' raw
+    /// scores (log-odds or softmax scores), their trees side by side,
+    /// each scaled by its model's weight (alike when `None`). The models
+    /// must have the same features and classes.
+    pub fn merge(models: &[&Self], weights: Option<&[f64]>) -> Result<Self> {
+        let first = models.first().ok_or(StatError::EmptyInput)?;
+        for m in models {
+            check_len(first.n_classes, m.n_classes)?;
+        }
+        let bs: Vec<&Booster> = models.iter().map(|m| &m.b).collect();
+        Ok(Self {
+            b: Booster::merge(&bs, weights)?,
+            n_classes: first.n_classes,
+        })
+    }
 
     /// The class probabilities of one row.
     pub fn predict_proba_one(&self, row: &[f64], out: &mut [f64]) -> Result<()> {

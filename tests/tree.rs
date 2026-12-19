@@ -708,3 +708,397 @@ fn tree_inputs_are_checked() {
     let iso = IsolationForest::new(10).fit(&constant, &mut rng).unwrap();
     assert!(iso.predict(&constant).unwrap().iter().all(|&f| !f));
 }
+
+/// Splits rows `0..n` into two shares by parity.
+fn halves(x: &Matrix, n: usize) -> (Matrix, Matrix) {
+    let rows = |odd: usize| {
+        let r: Vec<Vec<f64>> = (0..n)
+            .filter(|i| i % 2 == odd)
+            .map(|i| x.row(i).to_vec())
+            .collect();
+        Matrix::from_rows(&r).unwrap()
+    };
+    (rows(0), rows(1))
+}
+
+#[test]
+fn merged_models_answer_with_the_weighted_mean() {
+    let n = 600;
+    let x = data(n, 5, 31);
+    let (xa, xb) = halves(&x, n);
+    let y: Vec<f64> = (0..n).map(|i| x[(i, 0)] * 2.0 + x[(i, 1)].sin()).collect();
+    let ya: Vec<f64> = y.iter().step_by(2).copied().collect();
+    let yb: Vec<f64> = y.iter().skip(1).step_by(2).copied().collect();
+    let c = classes(&x, 3);
+    let ca: Vec<usize> = c.iter().step_by(2).copied().collect();
+    let cb: Vec<usize> = c.iter().skip(1).step_by(2).copied().collect();
+    let w = [1.0, 3.0];
+    let mix = |a: f64, b: f64| 0.25 * a + 0.75 * b;
+    let mut rng = Rng::seed_from_u64(2);
+
+    // Forests: 10 trees and 25 trees.
+    let fa = RandomForestRegressor::new(10)
+        .fit(&xa, &ya, &mut rng)
+        .unwrap();
+    let fb = RandomForestRegressor::new(25)
+        .fit(&xb, &yb, &mut rng)
+        .unwrap();
+    let m = FittedRandomForestRegressor::merge(&[&fa, &fb], Some(&w)).unwrap();
+    let (pa, pb, pm) = (
+        fa.predict(&x).unwrap(),
+        fb.predict(&x).unwrap(),
+        m.predict(&x).unwrap(),
+    );
+    for i in 0..n {
+        assert!((pm[i] - mix(pa[i], pb[i])).abs() < 1e-12);
+    }
+    let s: f64 = m.feature_importances().iter().sum();
+    assert!((s - 1.0).abs() < 1e-12);
+    let one = FittedRandomForestRegressor::merge(&[&fa], None).unwrap();
+    assert_eq!(one.predict(&x).unwrap(), pa);
+
+    let ga = RandomForestClassifier::new(10)
+        .fit(&xa, &ca, &mut rng)
+        .unwrap();
+    let gb = RandomForestClassifier::new(15)
+        .fit(&xb, &cb, &mut rng)
+        .unwrap();
+    let m = FittedRandomForestClassifier::merge(&[&ga, &gb], Some(&w)).unwrap();
+    let (qa, qb, qm) = (
+        ga.predict_proba(&x).unwrap(),
+        gb.predict_proba(&x).unwrap(),
+        m.predict_proba(&x).unwrap(),
+    );
+    for (i, ((a, b), q)) in qa
+        .as_slice()
+        .iter()
+        .zip(qb.as_slice())
+        .zip(qm.as_slice())
+        .enumerate()
+    {
+        assert!((q - mix(*a, *b)).abs() < 1e-12, "{i}");
+    }
+
+    // Boosting: the raw scores average.
+    let ba = GradientBoostingRegressor::new(20)
+        .fit(&xa, &ya, &mut rng)
+        .unwrap();
+    let bb = GradientBoostingRegressor::new(35)
+        .fit(&xb, &yb, &mut rng)
+        .unwrap();
+    let m = FittedGradientBoostingRegressor::merge(&[&ba, &bb], Some(&w)).unwrap();
+    assert_eq!(m.n_rounds(), 55);
+    let (pa, pb, pm) = (
+        ba.predict(&x).unwrap(),
+        bb.predict(&x).unwrap(),
+        m.predict(&x).unwrap(),
+    );
+    for i in 0..n {
+        assert!((pm[i] - mix(pa[i], pb[i])).abs() < 1e-10);
+    }
+    let counts: Vec<f64> = y.iter().map(|v| v.abs().round()).collect();
+    let ka: Vec<f64> = counts.iter().step_by(2).copied().collect();
+    let kb: Vec<f64> = counts.iter().skip(1).step_by(2).copied().collect();
+    let pa_ = GradientBoostingRegressor::new(15)
+        .loss(Loss::Poisson)
+        .fit(&xa, &ka, &mut rng)
+        .unwrap();
+    let pb_ = GradientBoostingRegressor::new(15)
+        .loss(Loss::Poisson)
+        .fit(&xb, &kb, &mut rng)
+        .unwrap();
+    let m = FittedGradientBoostingRegressor::merge(&[&pa_, &pb_], Some(&w)).unwrap();
+    let (pa, pb, pm) = (
+        pa_.predict(&x).unwrap(),
+        pb_.predict(&x).unwrap(),
+        m.predict(&x).unwrap(),
+    );
+    for i in 0..n {
+        let want = mix(pa[i].ln(), pb[i].ln()).exp();
+        assert!((pm[i] - want).abs() < 1e-10 * want.max(1.0));
+    }
+    assert!(FittedGradientBoostingRegressor::merge(&[&ba, &pa_], None).is_err());
+
+    let ca_ = GradientBoostingClassifier::new(10)
+        .fit(&xa, &ca, &mut rng)
+        .unwrap();
+    let cb_ = GradientBoostingClassifier::new(12)
+        .fit(&xb, &cb, &mut rng)
+        .unwrap();
+    let m = FittedGradientBoostingClassifier::merge(&[&ca_, &cb_], None).unwrap();
+    let qm = m.predict_proba(&x).unwrap();
+    let mut la = [0.0; 3];
+    let mut lb = [0.0; 3];
+    for i in 0..n {
+        ca_.predict_proba_one(x.row(i), &mut la).unwrap();
+        cb_.predict_proba_one(x.row(i), &mut lb).unwrap();
+        // Softmax of the mean score is the normalized geometric mean.
+        let g: Vec<f64> = la.iter().zip(&lb).map(|(a, b)| (a * b).sqrt()).collect();
+        let s: f64 = g.iter().sum();
+        for k in 0..3 {
+            assert!((qm[(i, k)] - g[k] / s).abs() < 1e-10);
+        }
+    }
+
+    // Bad merges.
+    let narrow = RandomForestRegressor::new(3)
+        .fit(
+            &Matrix::from_rows(&[vec![0.0], vec![1.0]]).unwrap(),
+            &[0.0, 1.0],
+            &mut rng,
+        )
+        .unwrap();
+    assert!(FittedRandomForestRegressor::merge(&[&fa, &narrow], None).is_err());
+    assert!(FittedRandomForestRegressor::merge(&[], None).is_err());
+    assert!(FittedRandomForestRegressor::merge(&[&fa, &fb], Some(&[1.0])).is_err());
+    assert!(FittedRandomForestRegressor::merge(&[&fa, &fb], Some(&[1.0, -1.0])).is_err());
+    assert!(FittedRandomForestRegressor::merge(&[&fa, &fb], Some(&[0.0, 0.0])).is_err());
+    assert!(FittedRandomForestRegressor::merge(&[&fa, &fb], Some(&[f64::NAN, 1.0])).is_err());
+}
+
+#[test]
+fn merged_linear_models_average_their_weights() {
+    let n = 400;
+    let x = data(n, 4, 9);
+    let (xa, xb) = halves(&x, n);
+    let y: Vec<f64> = (0..n)
+        .map(|i| 1.5 * x[(i, 0)] - x[(i, 2)] + 0.3 + 0.1 * x[(i, 3)].sin())
+        .collect();
+    let ya: Vec<f64> = y.iter().step_by(2).copied().collect();
+    let yb: Vec<f64> = y.iter().skip(1).step_by(2).copied().collect();
+    let a = LinearRegression::new().fit(&xa, &ya).unwrap();
+    let b = LinearRegression::new().fit(&xb, &yb).unwrap();
+    let m = FittedLinearRegression::merge(&[&a, &b], Some(&[2.0, 2.0])).unwrap();
+    for j in 0..4 {
+        assert!((m.coefficients[j] - 0.5 * (a.coefficients[j] + b.coefficients[j])).abs() < 1e-15);
+    }
+    assert!((m.intercept - 0.5 * (a.intercept + b.intercept)).abs() < 1e-15);
+    let c = classes(&x, 3);
+    let ca: Vec<usize> = c.iter().step_by(2).copied().collect();
+    let cb: Vec<usize> = c.iter().skip(1).step_by(2).copied().collect();
+    let la = LogisticRegression::new().fit(&xa, &ca).unwrap();
+    let lb = LogisticRegression::new().fit(&xb, &cb).unwrap();
+    let m = FittedLogisticRegression::merge(&[&la, &lb], Some(&[1.0, 3.0])).unwrap();
+    for ((o, a), b) in m
+        .coefficients
+        .as_slice()
+        .iter()
+        .zip(la.coefficients.as_slice())
+        .zip(lb.coefficients.as_slice())
+    {
+        assert!((o - (0.25 * a + 0.75 * b)).abs() < 1e-14);
+    }
+    assert_eq!(m.n_classes, 3);
+    let two = LogisticRegression::new()
+        .fit(&xa, &ca.iter().map(|&k| k.min(1)).collect::<Vec<_>>())
+        .unwrap();
+    assert!(FittedLogisticRegression::merge(&[&la, &two], None).is_err());
+    let narrow = LinearRegression::new()
+        .fit(
+            &Matrix::from_rows(&[vec![0.0], vec![1.0], vec![2.0]]).unwrap(),
+            &[0.0, 1.0, 2.0],
+        )
+        .unwrap();
+    assert!(FittedLinearRegression::merge(&[&a, &narrow], None).is_err());
+}
+
+/// An in-process group of threads: each sum waits for every member, then
+/// adds the members' vectors in rank order, so all get the same sums.
+struct Hub {
+    slots: std::sync::Mutex<Vec<Vec<f64>>>,
+    barrier: std::sync::Barrier,
+    fail_after: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+struct Member {
+    rank: usize,
+    hub: std::sync::Arc<Hub>,
+}
+
+impl Group for Member {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+    fn size(&self) -> usize {
+        self.hub.slots.lock().unwrap().len()
+    }
+    fn sum(&self, v: &mut [f64]) -> ferrostat::Result<()> {
+        let call = self
+            .hub
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call / self.hub.slots.lock().unwrap().len() >= self.hub.fail_after {
+            return Err(StatError::InvalidParameter("link down"));
+        }
+        self.hub.slots.lock().unwrap()[self.rank] = v.to_vec();
+        self.hub.barrier.wait();
+        {
+            let slots = self.hub.slots.lock().unwrap();
+            for (i, o) in v.iter_mut().enumerate() {
+                *o = slots.iter().map(|s| s[i]).fold(0.0, |a, b| a + b);
+            }
+        }
+        self.hub.barrier.wait();
+        Ok(())
+    }
+}
+
+/// Runs `f` on each of `size` members at once, each with its share.
+fn in_group<T: Send>(size: usize, fail_after: usize, f: impl Fn(&Member) -> T + Sync) -> Vec<T> {
+    let hub = std::sync::Arc::new(Hub {
+        slots: std::sync::Mutex::new(vec![Vec::new(); size]),
+        barrier: std::sync::Barrier::new(size),
+        fail_after,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    std::thread::scope(|s| {
+        let hs: Vec<_> = (0..size)
+            .map(|rank| {
+                let m = Member {
+                    rank,
+                    hub: hub.clone(),
+                };
+                let f = &f;
+                s.spawn(move || f(&m))
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+fn share(x: &Matrix, rank: usize, size: usize) -> Matrix {
+    let rows: Vec<Vec<f64>> = (0..x.rows())
+        .filter(|i| i % size == rank)
+        .map(|i| x.row(i).to_vec())
+        .collect();
+    Matrix::from_rows(&rows).unwrap()
+}
+
+fn share_of<T: Copy>(y: &[T], rank: usize, size: usize) -> Vec<T> {
+    y.iter()
+        .enumerate()
+        .filter(|(i, _)| i % size == rank)
+        .map(|(_, &v)| v)
+        .collect()
+}
+
+#[test]
+fn a_group_boosts_the_model_one_process_boosts() {
+    let n = 4000;
+    let mut rng = Rng::seed_from_u64(77);
+    // Whole-number features with 50 values each, all in every share, so
+    // member 0's bins are the table's.
+    let data: Vec<f64> = (0..n * 4).map(|_| rng.below(50).unwrap() as f64).collect();
+    let x = Matrix::from_vec(n, 4, data).unwrap();
+    let y: Vec<f64> = (0..n)
+        .map(|i| (x[(i, 0)] / 10.0).sin() * 3.0 + x[(i, 1)] * 0.1 - (x[(i, 2)] > 25.0) as u8 as f64)
+        .collect();
+    let model = GradientBoostingRegressor::new(15).max_depth(4);
+    let alone = model.fit(&x, &y, &mut Rng::seed_from_u64(1)).unwrap();
+    let want = alone.predict(&x).unwrap();
+
+    // A group of one is the very same fit.
+    let one = in_group(1, usize::MAX, |m| {
+        model
+            .fit_shared(&x, &y, None, m, &mut Rng::seed_from_u64(1))
+            .unwrap()
+    });
+    assert_eq!(one[0].predict(&x).unwrap(), want);
+
+    for size in [2, 4] {
+        let ms = in_group(size, usize::MAX, |m| {
+            let (xs, ys) = (share(&x, m.rank, size), share_of(&y, m.rank, size));
+            model
+                .fit_shared(&xs, &ys, None, m, &mut Rng::seed_from_u64(1))
+                .unwrap()
+        });
+        for m in &ms[1..] {
+            assert_eq!(m, &ms[0]);
+        }
+        assert_eq!(ms[0].n_rounds(), 15);
+        let got = ms[0].predict(&x).unwrap();
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1e-9, "{size}: {g} vs {w}");
+        }
+    }
+
+    // Classes, column sampling and early stopping on validation shares.
+    let c = classes(&data_like(&x), 3);
+    let (xv, cv) = (share(&x, 0, 5), share_of(&c, 0, 5));
+    let clf = GradientBoostingClassifier::new(40)
+        .max_depth(3)
+        .early_stopping(3);
+    let alone = clf
+        .fit_with_validation(&x, &c, &xv, &cv, &mut Rng::seed_from_u64(4))
+        .unwrap();
+    let fit_group = |clf: &GradientBoostingClassifier| {
+        in_group(3, usize::MAX, |m| {
+            let (xs, cs) = (share(&x, m.rank, 3), share_of(&c, m.rank, 3));
+            let (xvs, cvs) = (share(&xv, m.rank, 3), share_of(&cv, m.rank, 3));
+            clf.fit_shared(&xs, &cs, Some((&xvs, &cvs)), m, &mut Rng::seed_from_u64(4))
+                .unwrap()
+        })
+    };
+    let ms = fit_group(&clf);
+    for m in &ms[1..] {
+        assert_eq!(m, &ms[0]);
+    }
+    assert_eq!(ms[0].n_classes(), 3);
+    assert_eq!(ms[0].n_rounds(), alone.n_rounds());
+    let (pa, pg) = (
+        alone.predict_proba(&x).unwrap(),
+        ms[0].predict_proba(&x).unwrap(),
+    );
+    for (a, g) in pa.as_slice().iter().zip(pg.as_slice()) {
+        assert!((a - g).abs() < 1e-9, "{a} vs {g}");
+    }
+    // Columns drawn per node come from a stream all members share.
+    let ms = fit_group(&clf.clone().colsample_bynode(0.5).subsample(0.8));
+    for m in &ms[1..] {
+        assert_eq!(m, &ms[0]);
+    }
+    let acc = ms[0]
+        .predict(&x)
+        .unwrap()
+        .iter()
+        .zip(&c)
+        .filter(|(a, b)| a == b)
+        .count();
+    assert!(acc as f64 > 0.8 * n as f64, "{acc}");
+
+    // Refusals and failures end the fit with an error, never a hang.
+    let q = GradientBoostingRegressor::new(3).loss(Loss::Quantile(0.5));
+    let r = in_group(2, usize::MAX, |m| {
+        q.fit_shared(
+            &share(&x, m.rank, 2),
+            &share_of(&y, m.rank, 2),
+            None,
+            m,
+            &mut Rng::seed_from_u64(1),
+        )
+        .is_err()
+    });
+    assert_eq!(r, [true, true]);
+    let r = in_group(2, 5, |m| {
+        model
+            .fit_shared(
+                &share(&x, m.rank, 2),
+                &share_of(&y, m.rank, 2),
+                None,
+                m,
+                &mut Rng::seed_from_u64(1),
+            )
+            .is_err()
+    });
+    assert_eq!(r, [true, true]);
+}
+
+/// `x` scaled to the spread `classes` expects.
+fn data_like(x: &Matrix) -> Matrix {
+    let mut z = x.clone();
+    z.as_mut_slice()
+        .iter_mut()
+        .for_each(|v| *v = (*v - 24.5) / 14.4);
+    z
+}

@@ -3,6 +3,7 @@
 //! histogram subtraction for siblings, and parallel work across features.
 
 use super::bins::{midpoint, Bins};
+use super::group::Shared;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{par, try_vec, with_scratch};
@@ -59,7 +60,14 @@ pub(crate) struct GrowConfig {
     /// Whether a split that gains exactly `min_gain` (such as the first
     /// split of an XOR pattern, which gains nothing) is still taken.
     pub allow_equal: bool,
+    /// Bytes the open nodes' histograms may hold together. Past it, new
+    /// nodes keep none and build theirs from their rows when split, so a
+    /// forest's deep trees never hold more histograms than the table.
+    pub hist_budget: usize,
 }
+
+/// The default [`GrowConfig::hist_budget`]: 64 MiB.
+pub(crate) const HIST_BUDGET: usize = 64 << 20;
 
 /// Marks a leaf in [`Node::feature`].
 pub(crate) const LEAF: u32 = u32::MAX;
@@ -195,6 +203,8 @@ struct Cand {
     end: usize,
     depth: usize,
     sums: Vec<f64>,
+    /// Rows in the node: the group's, when sums are shared.
+    count: f64,
     lo: f64,
     hi: f64,
     /// Histograms over the tree's features (subtraction mode only).
@@ -213,6 +223,8 @@ pub(crate) struct Grower<'a, C: Criterion> {
     /// without them thresholds are the bin edges.
     pub raw: Option<&'a Matrix>,
     pub config: GrowConfig,
+    /// The group histograms and node sums are added up across.
+    pub shared: Shared<'a>,
 }
 
 impl<C: Criterion> Grower<'_, C> {
@@ -236,6 +248,10 @@ impl<C: Criterion> Grower<'_, C> {
         let subtract =
             self.config.node_features == 0 || self.config.node_features >= features.len();
         let hist_len = features.len() * self.bins.max_bins * dim;
+        // How many open nodes may keep a histogram (at least the two
+        // children of one split, so subtraction always works on a level).
+        let max_held = (self.config.hist_budget / (hist_len.max(1) * 8)).max(2);
+        let mut held = 0usize;
 
         let mut sums = try_vec(dim, 0.0)?;
         for &i in &work.idx {
@@ -244,6 +260,9 @@ impl<C: Criterion> Grower<'_, C> {
                 *t += v;
             }
         }
+        let mut count = [work.idx.len() as f64];
+        self.shared.sum(&mut sums)?;
+        self.shared.sum(&mut count)?;
         let mut nodes = vec![Node {
             feature: LEAF,
             bin: 0,
@@ -257,6 +276,7 @@ impl<C: Criterion> Grower<'_, C> {
             end: work.idx.len(),
             depth: 0,
             sums,
+            count: count[0].round(),
             lo: f64::NEG_INFINITY,
             hi: f64::INFINITY,
             hist: None,
@@ -264,7 +284,7 @@ impl<C: Criterion> Grower<'_, C> {
         };
         if subtract {
             let mut h = take_buf(&mut work.pool, hist_len)?;
-            self.build_hist(
+            self.hist(
                 &work.idx[root.start..root.end],
                 features,
                 &mut h,
@@ -273,6 +293,9 @@ impl<C: Criterion> Grower<'_, C> {
             root.hist = Some(h);
         }
         self.evaluate(&mut root, features, rng, work)?;
+        if root.hist.is_some() {
+            held += 1;
+        }
         let mut open = vec![root];
         let mut done: Vec<Cand> = Vec::new();
         loop {
@@ -291,8 +314,13 @@ impl<C: Criterion> Grower<'_, C> {
             }
             let Some(k) = pick else { break };
             let mut c = open.swap_remove(k);
+            if c.hist.is_some() {
+                held -= 1;
+            }
             let Some(split) = c.split.take() else { break };
             let mid = self.partition(work, c.start, c.end, split.feature, split.bin);
+            let mut counts = [(mid - c.start) as f64, (c.end - mid) as f64];
+            self.shared.sum(&mut counts)?;
             importance[split.feature] += split.gain;
             let (left_node, right_node) = (nodes.len(), nodes.len() + 1);
             nodes[c.node] = Node {
@@ -341,6 +369,7 @@ impl<C: Criterion> Grower<'_, C> {
                 end: mid,
                 depth: c.depth + 1,
                 sums: split.left,
+                count: counts[0].round(),
                 lo: l_lo,
                 hi: l_hi,
                 hist: None,
@@ -352,6 +381,7 @@ impl<C: Criterion> Grower<'_, C> {
                 end: c.end,
                 depth: c.depth + 1,
                 sums: right_sums,
+                count: counts[1].round(),
                 lo: r_lo,
                 hi: r_hi,
                 hist: None,
@@ -363,13 +393,13 @@ impl<C: Criterion> Grower<'_, C> {
                     // Build the smaller child, derive the larger by
                     // subtraction from the parent.
                     let mut small = take_buf(&mut work.pool, hist_len)?;
-                    let left_smaller = left.end - left.start <= right.end - right.start;
+                    let left_smaller = left.count <= right.count;
                     let (s, e) = if left_smaller {
                         (left.start, left.end)
                     } else {
                         (right.start, right.end)
                     };
-                    self.build_hist(&work.idx[s..e], features, &mut small, &mut work.states)?;
+                    self.hist(&work.idx[s..e], features, &mut small, &mut work.states)?;
                     for (p, v) in parent_hist.iter_mut().zip(&small) {
                         *p -= v;
                     }
@@ -387,6 +417,15 @@ impl<C: Criterion> Grower<'_, C> {
             for mut child in [left, right] {
                 self.evaluate(&mut child, features, rng, work)?;
                 if child.split.is_some() {
+                    if child.hist.is_some() {
+                        if held >= max_held {
+                            // Over budget: free it; the node's children
+                            // will be histogrammed from their rows.
+                            child.hist = None;
+                        } else {
+                            held += 1;
+                        }
+                    }
                     open.push(child);
                 } else {
                     if let Some(h) = child.hist.take() {
@@ -431,7 +470,7 @@ impl<C: Criterion> Grower<'_, C> {
     fn splittable(&self, c: &Cand) -> bool {
         c.depth < self.config.max_depth
             && c.sums[0] >= self.config.min_split
-            && c.end - c.start >= 2
+            && c.count >= 2.0
             && !self.crit.pure(&c.sums)
     }
 
@@ -452,6 +491,26 @@ impl<C: Criterion> Grower<'_, C> {
             c.hist = Some(h);
             return Ok(());
         }
+        let subtract =
+            self.config.node_features == 0 || self.config.node_features >= features.len();
+        if subtract {
+            // A node whose parent kept no histogram (over the budget):
+            // build its own over every feature, and keep it for its
+            // children's subtraction.
+            let mut h = take_buf(
+                &mut work.pool,
+                features.len() * self.bins.max_bins * self.crit.dim(),
+            )?;
+            self.hist(
+                &work.idx[c.start..c.end],
+                features,
+                &mut h,
+                &mut work.states,
+            )?;
+            c.split = self.search(c, features, &h, &mut work.best)?;
+            c.hist = Some(h);
+            return Ok(());
+        }
         // Draw this node's features, then histogram only those.
         let k = self.config.node_features.min(features.len());
         let mut sampled = std::mem::take(&mut work.sampled);
@@ -464,7 +523,7 @@ impl<C: Criterion> Grower<'_, C> {
         sampled.truncate(k);
         sampled.sort_unstable();
         let mut h = take_buf(&mut work.pool, k * self.bins.max_bins * self.crit.dim())?;
-        if let Err(e) = self.build_hist(
+        if let Err(e) = self.hist(
             &work.idx[c.start..c.end],
             &sampled,
             &mut h,
@@ -585,6 +644,18 @@ impl<C: Criterion> Grower<'_, C> {
     /// histogram size, never on the thread count), each block fills its own
     /// histogram in parallel, and the blocks are summed in order, so the
     /// result is the same on any machine.
+    /// [`build_hist`](Self::build_hist), added up across the group.
+    fn hist(
+        &self,
+        rows: &[u32],
+        features: &[u32],
+        hist: &mut [f64],
+        states: &mut Vec<f64>,
+    ) -> Result<()> {
+        self.build_hist(rows, features, hist, states)?;
+        self.shared.sum(hist)
+    }
+
     fn build_hist(
         &self,
         rows: &[u32],

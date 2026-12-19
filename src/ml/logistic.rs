@@ -841,6 +841,40 @@ pub struct FittedLogisticRegression {
 }
 
 impl FittedLogisticRegression {
+    /// The model whose coefficients and intercepts are the weighted means
+    /// of `models`' (alike when `weights` is `None`), as mimir's
+    /// `linear.Merge` averages them: how models fit on separate shares of
+    /// the rows become one. The models must have the same features and
+    /// classes.
+    pub fn merge(models: &[&Self], weights: Option<&[f64]>) -> Result<Self> {
+        let w = super::tree::merge_weights(models.len(), weights)?;
+        let first = models[0];
+        let (r, c) = first.coefficients.shape();
+        let mut coefficients = Matrix::zeros(r, c);
+        let mut intercepts = vec![0.0; first.intercepts.len()];
+        for (m, &wi) in models.iter().zip(&w) {
+            check_len(first.n_classes, m.n_classes)?;
+            check_len(c, m.coefficients.cols())?;
+            check_len(r, m.coefficients.rows())?;
+            for (o, v) in coefficients
+                .as_mut_slice()
+                .iter_mut()
+                .zip(m.coefficients.as_slice())
+            {
+                *o += wi * v;
+            }
+            for (o, v) in intercepts.iter_mut().zip(&m.intercepts) {
+                *o += wi * v;
+            }
+        }
+        Ok(Self {
+            coefficients,
+            intercepts,
+            n_classes: first.n_classes,
+            iterations: models.iter().map(|m| m.iterations).max().unwrap_or(0),
+        })
+    }
+
     /// The class probabilities of one row, written into `out` (length
     /// `n_classes`). Never allocates.
     pub fn predict_proba_one(&self, row: &[f64], out: &mut [f64]) -> Result<()> {

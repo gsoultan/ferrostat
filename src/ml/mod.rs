@@ -86,8 +86,8 @@ pub use tree::{
     ClassCriterion, DecisionTreeClassifier, DecisionTreeRegressor, FittedDecisionTreeClassifier,
     FittedDecisionTreeRegressor, FittedGradientBoostingClassifier, FittedGradientBoostingRegressor,
     FittedIsolationForest, FittedRandomForestClassifier, FittedRandomForestRegressor,
-    GradientBoostingClassifier, GradientBoostingRegressor, IsolationForest, Loss, MaxFeatures,
-    RandomForestClassifier, RandomForestRegressor,
+    GradientBoostingClassifier, GradientBoostingRegressor, Group, IsolationForest, Loss,
+    MaxFeatures, RandomForestClassifier, RandomForestRegressor,
 };
 
 use crate::error::{Result, StatError};
