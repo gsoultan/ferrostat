@@ -2,8 +2,8 @@
 name = "ferrostat"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
-description = "Statistics and machine learning for Rust, written from scratch with zero dependencies."
+rust-version = "1.100"
+description = "Statistics and machine learning for Rust, written from scratch: fast, allocation-free, multi-core."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gsoultan/ferrostat"
 readme = "README.md"
@@ -11,6 +11,9 @@ keywords = ["statistics", "math", "linear-algebra", "probability", "machine-lear
 categories = ["mathematics", "science", "algorithms"]
 
 [dependencies]
+# The only dependency, approved by the maintainer: a zero-allocation
+# data-parallel runtime (pure std, no dependencies of its own).
+looma = "0.2"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -70,3 +73,7 @@ required-features = ["bigfloat"]
 [[example]]
 name = "ulp_report"
 required-features = ["bigfloat"]
+
+[[bench]]
+name = "ml"
+harness = false

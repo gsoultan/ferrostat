@@ -1,10 +1,10 @@
 # ferrostat
 
-Statistics and machine learning for Rust, written from scratch with zero dependencies.
+Statistics and machine learning for Rust, written from scratch, with one dependency (looma, for multi-core loops).
 
 ferrostat aims to cover what a standard statistics library offers, in the spirit of SciPy's `stats` module and R's base `stats` package, plus core machine learning, as a native Rust crate for Rust applications. The full scope and milestones are in [SPEC.md](SPEC.md).
 
-> **Status:** v0.1 in progress. The numerical foundation and descriptive statistics are implemented and tested. Distributions, hypothesis tests, regression and machine learning come in later milestones.
+> **Status:** v0.1 in progress. The numerical foundation, descriptive statistics, distributions, hypothesis tests, resampling and the first machine learning estimators are implemented and tested. The rest of mimir's algorithms, deep learning included, follow in later milestones.
 
 ## Example
 
@@ -38,9 +38,43 @@ let p = ferrostat::special::gamma_p(2.5, 1.0)?; // regularized incomplete gamma
 | `random` | Seedable xoshiro256** (seeded by splitmix64), uniform, normal, exponential, gamma and beta sampling, shuffle, sampling without replacement, weighted choice, `jump` for parallel streams |
 | `special` | gamma, ln-gamma, digamma, beta, ln-beta, regularized incomplete gamma and beta and their inverses, erf, erfc and their inverses, factorials, binomial coefficients |
 | `numeric` | Root finding (bisection, Brent, Newton), adaptive Gauss–Legendre integration (finite and infinite ranges), minimization (Brent, Nelder–Mead, BFGS, Newton), numerical gradient and Hessian |
+| `distributions` | Normal, LogNormal, Uniform, Exponential, Gamma, Beta, χ², Student-t, F, Laplace, Binomial, Poisson, Bernoulli and categorical with one SciPy-style API (density, CDF, survival, quantiles, moments, entropy, sampling, fits); Dirichlet and multivariate normal; closed-form KL divergences that keep their precision when the two are close |
 | `hypothesis` | t-tests (one-sample, Student, Welch, paired) with confidence intervals, one-way ANOVA, χ² goodness of fit and independence, Mann–Whitney U, Wilcoxon signed-rank, Kolmogorov–Smirnov (one and two sample), Shapiro–Wilk, two-way ANOVA (Type I/II/III), Tukey HSD and Games–Howell, Kruskal–Wallis, Friedman, Fisher's exact test (2×2 with odds-ratio intervals, and r×c), McNemar, the exact binomial test, Anderson–Darling, D'Agostino and Jarque–Bera normality tests, Bartlett, Levene and Fligner–Killeen, and Bonferroni/Holm/BH/BY p-value adjustment, matching `scipy.stats` including its exact p-values; reusable `Workspace` for zero allocation |
 | `descriptive` | Arithmetic, geometric, harmonic, weighted and trimmed means; median (low, high, grouped); mode and multimode; variance, standard deviation, range, IQR, MAD, CV, SEM; all 9 quantile definitions and percentile rank; moments, skewness and kurtosis (biased and unbiased); z-scores; covariance, Pearson, Spearman and Kendall τ-b; covariance and correlation matrices; frequency tables, histograms (Sturges, Scott, Freedman–Diaconis), entropy; `describe`; `OnlineStats` |
 | `bigfloat` (feature) | `BigFloat<L>`: arbitrary-precision binary floating point with a `64·L`-bit significand (`F128`, `F256`, `F512`, `F1024`), `Copy` and allocation-free. Correctly rounded `+ − × ÷` and conversions; `sqrt`, `exp`, `ln`, `pow`, trigonometric and hyperbolic functions, π and ln 2 to within a few units in the last place; decimal parsing and printing; plus gamma, ln-gamma, digamma, trigamma, beta, erf/erfc, regularized incomplete gamma and beta, and all their inverses |
+
+## Machine learning
+
+```rust
+use ferrostat::linalg::Matrix;
+use ferrostat::ml::{LogisticRegression, Predict, PredictProba};
+use ferrostat::metrics;
+
+let model = LogisticRegression::new().l2(1e-3).fit(&x_train, &y_train)?;
+let mut labels = vec![0; x_test.rows()];
+model.predict_into(&x_test, &mut labels)?;        // no allocation, all cores
+let accuracy = metrics::accuracy(&y_test, &labels)?;
+```
+
+| Module | Contents |
+|---|---|
+| `ml` | `LinearRegression` (OLS, Ridge, Lasso, Elastic Net), `LogisticRegression` (binary and multinomial, L1/L2; Newton, proximal Newton or FISTA), Gaussian, multinomial and Bernoulli naive Bayes, k-NN classifier and regressor, k-means (k-means++, Hamerly-accelerated), CART decision trees (Gini, entropy, squared error), random forests, gradient-boosted trees (XGBoost-style: squared, absolute, quantile, Poisson, Gamma, Tweedie, logistic and softmax losses; L1/L2, gamma, subsampling, monotone constraints, early stopping), isolation forest, Gaussian mixtures (full, tied, diagonal, spherical), DBSCAN and local outlier factor on a k-d tree, agglomerative clustering (Ward, complete, average, single), PCA, support vector machines (SVC and SVR with linear, RBF, polynomial and sigmoid kernels; linear SVC) |
+| `metrics` | accuracy, confusion matrix, precision/recall/F1 (binary, macro, micro, weighted), log loss, ROC AUC, MAE, MSE, RMSE, R², silhouette, Calinski–Harabasz, Davies–Bouldin |
+| `survival` | Kaplan–Meier (Greenwood log-log bands), Harrell's concordance index, Cox proportional hazards (Efron ties, hazard ratios, standard errors, baseline hazard, survival curves), random survival forests |
+| `recommend` | ALS matrix factorization for implicit feedback and ratings, top-n recommendations, similar items, hit rate |
+| `rules` | Apriori frequent itemsets and association rules (support, confidence, lift) |
+| `forecast` | Holt–Winters, Croston (SBA, TSB), a global gradient-boosted forecaster over many series with inputs and holiday events (Lebaran, Harbolnas, any annual date), hierarchical reconciliation (bottom-up, OLS, WLS, MinT) |
+| `tensor` | N-dimensional `f32`/`f64` tensors and reverse-mode autograd on a tape: broadcasting element-wise ops (GELU, SiLU, softplus …), batched matmul, reductions, softmax, reshape/permute/narrow/cat, embedding lookup, fused cross-entropy, layer norm, conv2d, max/avg pooling; every gradient checked against finite differences; training steps allocate nothing after the first |
+| `nn` | neural networks on the tape: `Linear`, `Conv2dLayer`, `Embedding`, `LayerNorm`, `RmsNorm`, `BatchNorm` (1-D/2-D), `Dropout`, activations and pooling layers, `Sequential`; RNN, LSTM and GRU (stacked, batch first); multi-head attention (causal or cross) and transformer blocks (post- or pre-norm); 15 losses (cross-entropy with label smoothing, NLL, BCE, MSE, L1, Huber, smooth L1, KL, Poisson and Gaussian NLL, hinge, focal, margin ranking, triplet, cosine embedding, dice); SGD, Adam, AdamW, RMSprop, Adagrad, Adadelta, Adamax, NAdam, RAdam and Lion with gradient clipping, all with PyTorch's update rules; step, cosine, warm-up, exponential, polynomial and one-cycle schedules; shape-checked checkpoints; zero-allocation mini-batches |
+| `vision` | ResNet-18/34/50, MobileNetV2, Vision Transformer (B/16 and a tiny one) and U-Net with torchvision's layouts and parameter counts; a CenterNet-style detector (on a tiny backbone or a ResNet); boxes, IoU, NMS, GIoU loss, mAP, mean IoU; grouped, depthwise and transposed convolutions and a fused batch norm underneath |
+| `text` | BERT's WordPiece tokenizer (same tokens as Hugging Face's `BertTokenizer`; allocation-free, parallel batches), vocabulary building, and a BERT encoder with a classifier head (base, mini and tiny shapes) |
+| `audio` | FFT of any length, WAV files (fuzz-safe), band-limited resampling, spectrograms, mel filterbanks, log mels and MFCCs matching torchaudio, and a CNN sound classifier |
+| `rl` | PPO, DQN, CartPole and Chain environments, and offline learning from logs (fitted Q-iteration on boosted trees, doubly robust off-policy estimates) |
+| `llm` | Llama-family decoders (Llama 1–3, Qwen 2/3 and Gemma 2/3 options: GQA, RoPE, sliding windows, soft caps), training with learn masks, KV-cache generation, top-k/top-p sampling, LoRA fine-tuning with adapter save, load and merge |
+| `automl` | automatic model search over boosted trees, random forests, linear models, SVMs, k-NN and naive Bayes: cross-validated log loss or RMSE, random settings, greedy ensemble blends |
+| `preprocessing` | standard and min-max scalers, train/test split, k-fold and stratified k-fold |
+
+Every estimator is checked against the exact optimum it claims (normal equations, KKT conditions, zero gradients). Prediction has allocation-free `*_into` forms, every loop over rows runs on all cores through [looma](https://crates.io/crates/looma), and parallel sums are combined in a fixed order, so results are bit-identical whatever the thread count. On a 4-core VM with one million rows of 20 features: OLS fits in 0.13 s, Elastic Net in 0.12 s, binary logistic regression in 0.8 s, predictions run at 16 to 20 million rows per second, a depth-12 decision tree fits in 1.2 s, a 50-tree random forest in 7.3 s, and 100 rounds of gradient boosting in 4.8 s.
 
 ## Arbitrary precision
 
@@ -68,7 +102,7 @@ The feature is pure Rust with no dependencies and is off by default, so it costs
 - **Plain inputs.** Functions take `&[f64]`, so they work with whatever data the application already has.
 - **Reproducible randomness.** Anything random takes an explicit `Rng`, so the same seed gives the same result.
 - **Fast and allocation-free on hot paths.** Reductions never allocate; order statistics use `O(n)` selection with stack scratch for small inputs, and `*_in_place` / `*_sorted` forms avoid copies entirely. A counting-allocator test enforces this.
-- **Zero dependencies.** No third-party crates, not even for tests or benchmarks. All the math is written from scratch. Parallel training will use `std::thread` behind an opt-in feature, and model save/load will use a format of our own.
+- **One approved dependency.** The only crate ferrostat uses is [looma](https://crates.io/crates/looma), a zero-allocation data-parallel runtime with no dependencies of its own, for multi-core loops. All the math is written from scratch, and model save/load will use a format of our own.
 - **Checked against exact references.** Every expected value in the test suite is computed at 512 bits with ferrostat's own arbitrary-precision arithmetic and rounded once to `f64`, so the tests hold the correctly rounded answers. The generator is pure Rust; no Python or third-party tool is involved.
 
 ## Development

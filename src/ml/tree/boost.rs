@@ -1,0 +1,1020 @@
+//! Gradient-boosted trees, in the style of XGBoost and LightGBM.
+
+use super::bins::Bins;
+use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Tree};
+use crate::error::{Result, StatError};
+use crate::linalg::Matrix;
+use crate::ml::{
+    argmax, check_finite, check_len, check_out, check_predict, check_train, count_classes, par,
+    softmax_in_place, try_vec, Predict, PredictProba,
+};
+use crate::random::Rng;
+
+/// The loss a [`GradientBoostingRegressor`] minimizes.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Loss {
+    /// Squared error; predicts the conditional mean (the default).
+    #[default]
+    SquaredError,
+    /// Absolute error; predicts the conditional median.
+    AbsoluteError,
+    /// Pinball loss at `alpha` in `(0, 1)`; predicts the conditional
+    /// `alpha`-quantile.
+    Quantile(f64),
+    /// Poisson deviance with a log link, for counts (`y ≥ 0`, not all 0).
+    Poisson,
+    /// Gamma deviance with a log link, for positive targets.
+    Gamma,
+    /// Tweedie deviance with a log link and variance power `p` in `(1, 2)`,
+    /// for non-negative targets with exact zeros.
+    Tweedie(f64),
+}
+
+/// The objective actually optimized, regressors' and classifiers' alike.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Obj {
+    Squared,
+    Quantile(f64),
+    Poisson,
+    Gamma,
+    Tweedie(f64),
+    Logistic(f64),
+    Softmax(usize),
+}
+
+impl Obj {
+    fn outputs(self) -> usize {
+        match self {
+            Self::Softmax(k) => k,
+            _ => 1,
+        }
+    }
+
+    fn log_link(self) -> bool {
+        matches!(self, Self::Poisson | Self::Gamma | Self::Tweedie(_))
+    }
+
+    fn check_targets(self, y: &[f64]) -> Result<()> {
+        check_finite(y)?;
+        match self {
+            Self::Poisson | Self::Tweedie(_) => {
+                if y.iter().any(|&v| v < 0.0) || y.iter().all(|&v| v == 0.0) {
+                    return Err(StatError::InvalidParameter(
+                        "Poisson and Tweedie targets must be >= 0 and not all 0",
+                    ));
+                }
+            }
+            Self::Gamma if y.iter().any(|&v| v <= 0.0) => {
+                return Err(StatError::InvalidParameter("Gamma targets must be > 0"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The starting raw score of each output.
+    fn base(self, y: &[f64], buf: &mut Vec<f64>) -> Result<Vec<f64>> {
+        let n = y.len() as f64;
+        let mean = y.iter().sum::<f64>() / n;
+        Ok(match self {
+            Self::Squared => vec![mean + y.iter().map(|v| v - mean).sum::<f64>() / n],
+            Self::Quantile(a) => {
+                buf.clear();
+                buf.try_reserve(y.len())
+                    .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
+                buf.extend_from_slice(y);
+                vec![lower_quantile(buf, a)]
+            }
+            Self::Poisson | Self::Gamma | Self::Tweedie(_) => vec![mean.ln()],
+            Self::Logistic(_) => {
+                let p = mean.clamp(1e-15, 1.0 - 1e-15);
+                vec![(p / (1.0 - p)).ln()]
+            }
+            Self::Softmax(k) => {
+                let mut counts = try_vec(k, 0.0)?;
+                for &v in y {
+                    counts[v as usize] += 1.0;
+                }
+                counts
+                    .iter()
+                    .map(|&c: &f64| (c.max(1e-15) / n).ln())
+                    .collect()
+            }
+        })
+    }
+
+    /// Gradient and Hessian of the loss at raw score `f` for target `y`.
+    /// `lse` is the row's log-sum-exp of scores (softmax only).
+    #[inline]
+    fn grad(self, f: f64, y: f64, class: usize, lse: f64) -> (f64, f64) {
+        match self {
+            Self::Squared => (f - y, 1.0),
+            Self::Quantile(a) => (if y > f { -a } else { 1.0 - a }, 1.0),
+            Self::Poisson => {
+                let mu = f.exp();
+                (mu - y, mu.max(1e-16))
+            }
+            Self::Gamma => {
+                let r = y * (-f).exp();
+                (1.0 - r, r.max(1e-16))
+            }
+            Self::Tweedie(p) => {
+                let a = ((1.0 - p) * f).exp();
+                let b = ((2.0 - p) * f).exp();
+                (-y * a + b, (-y * (1.0 - p) * a + (2.0 - p) * b).max(1e-16))
+            }
+            Self::Logistic(w) => {
+                let p = sigmoid(f);
+                let w = if y > 0.5 { w } else { 1.0 };
+                (w * (p - y), w * (p * (1.0 - p)).max(1e-16))
+            }
+            Self::Softmax(_) => {
+                let p = (f - lse).exp();
+                let t = if y as usize == class { 1.0 } else { 0.0 };
+                (p - t, (p * (1.0 - p)).max(1e-16))
+            }
+        }
+    }
+
+    /// The loss of one row given its raw scores (for early stopping).
+    fn loss(self, f: &[f64], y: f64) -> f64 {
+        match self {
+            Self::Squared => (f[0] - y) * (f[0] - y),
+            Self::Quantile(a) => {
+                let r = y - f[0];
+                if r >= 0.0 {
+                    a * r
+                } else {
+                    (a - 1.0) * r
+                }
+            }
+            Self::Poisson => f[0].exp() - y * f[0],
+            Self::Gamma => y * (-f[0]).exp() + f[0],
+            Self::Tweedie(p) => {
+                -y * ((1.0 - p) * f[0]).exp() / (1.0 - p) + ((2.0 - p) * f[0]).exp() / (2.0 - p)
+            }
+            Self::Logistic(_) => {
+                // log(1 + e^f) − y f, stably.
+                let z = f[0];
+                z.max(0.0) + (-z.abs()).exp().ln_1p() - y * z
+            }
+            Self::Softmax(_) => log_sum_exp(f) - f[y as usize],
+        }
+    }
+}
+
+#[inline]
+fn sigmoid(z: f64) -> f64 {
+    if z >= 0.0 {
+        1.0 / (1.0 + (-z).exp())
+    } else {
+        let e = z.exp();
+        e / (1.0 + e)
+    }
+}
+
+#[inline]
+fn log_sum_exp(v: &[f64]) -> f64 {
+    let m = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    m + v.iter().map(|x| (x - m).exp()).sum::<f64>().ln()
+}
+
+/// The smallest value whose share of the values at or below it reaches
+/// `a` (scikit-learn's `_weighted_percentile` with unit weights). Reorders
+/// `v`; `v` must not be empty.
+fn lower_quantile(v: &mut [f64], a: f64) -> f64 {
+    let m = v.len();
+    let k = ((a * m as f64).ceil() as usize).clamp(1, m) - 1;
+    let (_, q, _) = v.select_nth_unstable_by(k, f64::total_cmp);
+    *q
+}
+
+/// Row statistics `[h, g]`: XGBoost's second-order split score with L1,
+/// L2, `max_delta_step` and monotone bounds.
+struct BoostCrit<'a> {
+    lambda: f64,
+    alpha: f64,
+    max_delta: f64,
+    min_child_weight: f64,
+    monotone: &'a [i8],
+}
+
+impl Criterion for BoostCrit<'_> {
+    fn dim(&self) -> usize {
+        2
+    }
+    fn leaf_width(&self) -> usize {
+        1
+    }
+    fn score(&self, s: &[f64], lo: f64, hi: f64) -> f64 {
+        let w = self.weight(s, lo, hi);
+        -(2.0 * (s[1] * w + self.alpha * w.abs()) + (s[0] + self.lambda) * w * w)
+    }
+    fn valid(&self, s: &[f64]) -> bool {
+        s[0] >= self.min_child_weight
+    }
+    fn leaf(&self, s: &[f64], lo: f64, hi: f64, out: &mut [f64]) {
+        out[0] = self.weight(s, lo, hi);
+    }
+    fn monotone(&self, f: usize) -> i8 {
+        self.monotone.get(f).copied().unwrap_or(0)
+    }
+    fn weight(&self, s: &[f64], lo: f64, hi: f64) -> f64 {
+        let (h, g) = (s[0], s[1]);
+        let den = h + self.lambda;
+        if den <= 0.0 {
+            return 0.0;
+        }
+        // Soft-threshold the gradient by alpha (L1).
+        let t = if g > self.alpha {
+            g - self.alpha
+        } else if g < -self.alpha {
+            g + self.alpha
+        } else {
+            0.0
+        };
+        let mut w = -t / den;
+        if self.max_delta > 0.0 {
+            w = w.clamp(-self.max_delta, self.max_delta);
+        }
+        w.clamp(lo, hi)
+    }
+}
+
+/// Settings shared by both boosters.
+#[derive(Debug, Clone, PartialEq)]
+struct BoostParams {
+    n_rounds: usize,
+    learning_rate: f64,
+    max_depth: usize,
+    max_leaves: Option<usize>,
+    min_child_weight: f64,
+    lambda: f64,
+    alpha: f64,
+    gamma: f64,
+    max_delta_step: Option<f64>,
+    subsample: f64,
+    colsample_bytree: f64,
+    colsample_bynode: f64,
+    max_bins: usize,
+    monotone: Vec<i8>,
+    early_stopping: Option<usize>,
+}
+
+impl BoostParams {
+    fn new(n_rounds: usize) -> Self {
+        Self {
+            n_rounds,
+            learning_rate: 0.3,
+            max_depth: 6,
+            max_leaves: None,
+            min_child_weight: 1.0,
+            lambda: 1.0,
+            alpha: 0.0,
+            gamma: 0.0,
+            max_delta_step: None,
+            subsample: 1.0,
+            colsample_bytree: 1.0,
+            colsample_bynode: 1.0,
+            max_bins: 256,
+            monotone: Vec::new(),
+            early_stopping: None,
+        }
+    }
+
+    fn check(&self, d: usize) -> Result<()> {
+        let frac = |v: f64| v > 0.0 && v <= 1.0;
+        if self.n_rounds == 0 {
+            return Err(StatError::InvalidParameter("n_rounds must be >= 1"));
+        }
+        if !(self.learning_rate > 0.0 && self.learning_rate.is_finite()) {
+            return Err(StatError::InvalidParameter("learning_rate must be > 0"));
+        }
+        if self.max_depth == 0 || self.max_leaves.is_some_and(|l| l < 2) {
+            return Err(StatError::InvalidParameter(
+                "max_depth must be >= 1 and max_leaves >= 2",
+            ));
+        }
+        for v in [self.min_child_weight, self.lambda, self.alpha, self.gamma] {
+            if !(v >= 0.0 && v.is_finite()) {
+                return Err(StatError::InvalidParameter(
+                    "min_child_weight, lambda, alpha and gamma must be finite and >= 0",
+                ));
+            }
+        }
+        if self
+            .max_delta_step
+            .is_some_and(|v| !(v >= 0.0 && v.is_finite()))
+        {
+            return Err(StatError::InvalidParameter(
+                "max_delta_step must be finite and >= 0",
+            ));
+        }
+        if !frac(self.subsample) || !frac(self.colsample_bytree) || !frac(self.colsample_bynode) {
+            return Err(StatError::InvalidParameter(
+                "subsample and colsample fractions must be in (0, 1]",
+            ));
+        }
+        if !self.monotone.is_empty() {
+            check_len(d, self.monotone.len())?;
+            if self.monotone.iter().any(|m| !(-1..=1).contains(m)) {
+                return Err(StatError::InvalidParameter(
+                    "monotone constraints must be -1, 0 or 1",
+                ));
+            }
+        }
+        if self.early_stopping == Some(0) {
+            return Err(StatError::InvalidParameter(
+                "early stopping patience must be >= 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+macro_rules! boost_setters {
+    () => {
+        /// Shrinks each tree's output by this factor (default 0.3, as
+        /// XGBoost).
+        pub fn learning_rate(mut self, eta: f64) -> Self {
+            self.params.learning_rate = eta;
+            self
+        }
+
+        /// The deepest a tree may grow (default 6).
+        pub fn max_depth(mut self, depth: usize) -> Self {
+            self.params.max_depth = depth;
+            self
+        }
+
+        /// The most leaves per tree (unlimited by default); with a large
+        /// `max_depth` this is LightGBM's leaf-wise growth.
+        pub fn max_leaves(mut self, leaves: usize) -> Self {
+            self.params.max_leaves = Some(leaves);
+            self
+        }
+
+        /// The least total Hessian a child may have (default 1).
+        pub fn min_child_weight(mut self, w: f64) -> Self {
+            self.params.min_child_weight = w;
+            self
+        }
+
+        /// L2 penalty on leaf values (default 1).
+        pub fn lambda(mut self, l: f64) -> Self {
+            self.params.lambda = l;
+            self
+        }
+
+        /// L1 penalty on leaf values (default 0).
+        pub fn alpha(mut self, a: f64) -> Self {
+            self.params.alpha = a;
+            self
+        }
+
+        /// The least loss reduction a split must bring (default 0).
+        pub fn gamma(mut self, g: f64) -> Self {
+            self.params.gamma = g;
+            self
+        }
+
+        /// Caps every leaf value before shrinkage (0 means no cap; the
+        /// default is no cap, or 0.7 for Poisson, Gamma and Tweedie losses
+        /// as in XGBoost).
+        pub fn max_delta_step(mut self, v: f64) -> Self {
+            self.params.max_delta_step = Some(v);
+            self
+        }
+
+        /// The fraction of rows each tree sees, drawn without replacement
+        /// (default 1).
+        pub fn subsample(mut self, f: f64) -> Self {
+            self.params.subsample = f;
+            self
+        }
+
+        /// The fraction of features each tree may use (default 1).
+        pub fn colsample_bytree(mut self, f: f64) -> Self {
+            self.params.colsample_bytree = f;
+            self
+        }
+
+        /// The fraction of a tree's features each split considers (default 1).
+        pub fn colsample_bynode(mut self, f: f64) -> Self {
+            self.params.colsample_bynode = f;
+            self
+        }
+
+        /// The most bins per feature, 2 to 256 (default 256).
+        pub fn max_bins(mut self, bins: usize) -> Self {
+            self.params.max_bins = bins;
+            self
+        }
+
+        /// Monotone constraints, one per feature: `1` forces predictions to
+        /// rise with the feature, `-1` to fall, `0` leaves it free.
+        pub fn monotone(mut self, constraints: &[i8]) -> Self {
+            self.params.monotone = constraints.to_vec();
+            self
+        }
+
+        /// With a validation set, stops once the validation loss has not
+        /// improved for `patience` rounds and keeps the best round's trees.
+        pub fn early_stopping(mut self, patience: usize) -> Self {
+            self.params.early_stopping = Some(patience);
+            self
+        }
+    };
+}
+
+/// A fitted booster: `outputs` trees per round, round-major.
+#[derive(Debug, Clone, PartialEq)]
+struct Booster {
+    trees: Vec<Tree>,
+    base: Vec<f64>,
+    outputs: usize,
+    n_features: usize,
+    importances: Vec<f64>,
+    best_round: usize,
+}
+
+impl Booster {
+    /// Raw scores of one row into `out` (`outputs` values).
+    #[inline]
+    fn raw_row(&self, row: &[f64], out: &mut [f64]) {
+        out.copy_from_slice(&self.base);
+        for round in self.trees.chunks_exact(self.outputs) {
+            for (o, t) in out.iter_mut().zip(round) {
+                *o += t.predict(row)[0];
+            }
+        }
+    }
+
+    fn raw_into(&self, x: &Matrix, out: &mut [f64]) {
+        let k = self.outputs;
+        par::rows(out, k, self.trees.len() * 8, |first, block| {
+            for (j, o) in block.chunks_exact_mut(k).enumerate() {
+                self.raw_row(x.row(first + j), o);
+            }
+        });
+    }
+}
+
+/// Draws `k` of `0..n` without replacement, in increasing order
+/// (selection sampling, Knuth's Algorithm S).
+fn sample_sorted(n: usize, k: usize, rng: &mut Rng, out: &mut Vec<u32>) {
+    out.clear();
+    let mut need = k;
+    for i in 0..n {
+        if need == 0 {
+            break;
+        }
+        let left = (n - i) as f64;
+        if rng.next_f64() * left < need as f64 {
+            out.push(i as u32);
+            need -= 1;
+        }
+    }
+}
+
+type Validation<'a> = Option<(&'a Matrix, &'a [f64])>;
+
+fn boost(
+    params: &BoostParams,
+    obj: Obj,
+    x: &Matrix,
+    y: &[f64],
+    val: Validation<'_>,
+    rng: &mut Rng,
+) -> Result<Booster> {
+    check_train(x)?;
+    check_len(x.rows(), y.len())?;
+    if x.rows() > u32::MAX as usize {
+        return Err(StatError::InvalidParameter("at most 2^32 - 1 rows"));
+    }
+    let (n, d) = x.shape();
+    params.check(d)?;
+    obj.check_targets(y)?;
+    if let Some((xv, yv)) = val {
+        check_predict(xv, d)?;
+        check_len(xv.rows(), yv.len())?;
+        obj.check_targets(yv)?;
+        if xv.rows() == 0 {
+            return Err(StatError::EmptyInput);
+        }
+    }
+    let k = obj.outputs();
+    let bins = Bins::new(x, params.max_bins)?;
+    let mut buf = Vec::new();
+    let base = obj.base(y, &mut buf)?;
+    let max_delta = params
+        .max_delta_step
+        .unwrap_or(if obj.log_link() { 0.7 } else { 0.0 });
+    let crit = BoostCrit {
+        lambda: params.lambda,
+        alpha: params.alpha,
+        max_delta,
+        min_child_weight: params.min_child_weight,
+        monotone: &params.monotone,
+    };
+    let tree_features = ((params.colsample_bytree * d as f64).ceil() as usize).clamp(1, d);
+    let node_features =
+        ((params.colsample_bynode * tree_features as f64).ceil() as usize).clamp(1, tree_features);
+    let config = GrowConfig {
+        max_depth: params.max_depth,
+        max_leaves: params.max_leaves.unwrap_or(usize::MAX),
+        min_gain: 2.0 * params.gamma,
+        min_split: 0.0,
+        node_features: if node_features >= tree_features {
+            0
+        } else {
+            node_features
+        },
+        allow_equal: false,
+    };
+    let sample_rows = ((params.subsample * n as f64).round() as usize).clamp(1, n);
+
+    let nk = n
+        .checked_mul(k)
+        .ok_or(StatError::InvalidParameter("allocation too large"))?;
+    let mut scores = try_vec(nk, 0.0)?;
+    for row in scores.chunks_exact_mut(k) {
+        row.copy_from_slice(&base);
+    }
+    let mut lse = if k > 1 { try_vec(n, 0.0)? } else { Vec::new() };
+    let mut stats = try_vec(2 * n, 0.0)?;
+    let mut work = GrowWork::new(n, d)?;
+    let mut rows: Vec<u32> = Vec::new();
+    let mut features: Vec<u32> = Vec::new();
+    let mut importance = try_vec(d, 0.0)?;
+    let mut trees: Vec<Tree> = Vec::new();
+    let mut round_trees: Vec<Tree> = Vec::with_capacity(k);
+    let mut val_scores = match val {
+        Some((xv, _)) => {
+            let mut s = try_vec(xv.rows() * k, 0.0)?;
+            for row in s.chunks_exact_mut(k) {
+                row.copy_from_slice(&base);
+            }
+            s
+        }
+        None => Vec::new(),
+    };
+    let patience = params.early_stopping.filter(|_| val.is_some());
+    let (mut best_loss, mut best_round, mut since) = (f64::INFINITY, 0, 0);
+    let all_rows = sample_rows == n;
+    if all_rows {
+        rows.extend(0..n as u32);
+    }
+
+    for round in 0..params.n_rounds {
+        if !all_rows {
+            sample_sorted(n, sample_rows, rng, &mut rows);
+        }
+        if tree_features < d {
+            sample_sorted(d, tree_features, rng, &mut features);
+        } else if features.len() != d {
+            features.clear();
+            features.extend(0..d as u32);
+        }
+        if k > 1 {
+            let sc = &scores;
+            par::rows(&mut lse, 1, 4 * k, |first, block| {
+                for (j, o) in block.iter_mut().enumerate() {
+                    let i = first + j;
+                    *o = log_sum_exp(&sc[i * k..(i + 1) * k]);
+                }
+            });
+        }
+        round_trees.clear();
+        for class in 0..k {
+            let (sc, ls) = (&scores, &lse);
+            par::rows(&mut stats, 2, 16, |first, block| {
+                for (j, s) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let i = first + j;
+                    let l = if k > 1 { ls[i] } else { 0.0 };
+                    let (g, h) = obj.grad(sc[i * k + class], y[i], class, l);
+                    s[0] = h;
+                    s[1] = g;
+                }
+            });
+            let grower = Grower {
+                bins: &bins,
+                stats: &stats,
+                crit: &crit,
+                raw: None,
+                config,
+            };
+            let grown = grower.grow(&rows, &features, rng, &mut importance, &mut work)?;
+            let mut tree = grown.tree;
+            if let Obj::Quantile(a) = obj {
+                // Refit each leaf to the quantile of its rows' residuals.
+                for (l, &(s, e)) in grown.leaf_rows.iter().enumerate() {
+                    buf.clear();
+                    buf.extend(
+                        work.idx[s..e]
+                            .iter()
+                            .map(|&i| y[i as usize] - scores[i as usize * k]),
+                    );
+                    if !buf.is_empty() {
+                        tree.values[l] = lower_quantile(&mut buf, a);
+                    }
+                }
+            }
+            tree.scale(params.learning_rate);
+            // Update this class's scores now: the other classes' gradients
+            // this round read only their own scores and the log-sum-exp
+            // taken at the start of the round.
+            if all_rows {
+                // Every row is in a leaf's range: no tree walks needed.
+                for (l, &(s, e)) in grown.leaf_rows.iter().enumerate() {
+                    let v = tree.values[l];
+                    for &i in &work.idx[s..e] {
+                        scores[i as usize * k + class] += v;
+                    }
+                }
+            } else {
+                let (t, b) = (&tree, &bins);
+                par::rows(&mut scores, k, 8, |first, block| {
+                    for (j, row) in block.chunks_exact_mut(k).enumerate() {
+                        row[class] += t.values[t.leaf_binned(b, first + j)];
+                    }
+                });
+            }
+            round_trees.push(tree);
+        }
+        let mut stop = false;
+        if let (Some((xv, yv)), Some(p)) = (val, patience) {
+            let rt = &round_trees;
+            par::rows(&mut val_scores, k, 8 * k, |first, block| {
+                for (j, row) in block.chunks_exact_mut(k).enumerate() {
+                    let xr = xv.row(first + j);
+                    for (s, t) in row.iter_mut().zip(rt) {
+                        *s += t.predict(xr)[0];
+                    }
+                }
+            });
+            let loss = val_scores
+                .chunks_exact(k)
+                .zip(yv)
+                .map(|(f, &t)| obj.loss(f, t))
+                .sum::<f64>()
+                / yv.len() as f64;
+            if loss < best_loss {
+                best_loss = loss;
+                best_round = round;
+                since = 0;
+            } else {
+                since += 1;
+                stop = since >= p;
+            }
+        } else {
+            best_round = round;
+        }
+        trees
+            .try_reserve(k)
+            .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
+        trees.append(&mut round_trees);
+        if stop {
+            break;
+        }
+    }
+    trees.truncate((best_round + 1) * k);
+    let total: f64 = importance.iter().sum();
+    if total > 0.0 {
+        importance.iter_mut().for_each(|v| *v /= total);
+    }
+    Ok(Booster {
+        trees,
+        base,
+        outputs: k,
+        n_features: d,
+        importances: importance,
+        best_round,
+    })
+}
+
+macro_rules! booster_accessors {
+    () => {
+        /// The number of features the model was trained on.
+        pub fn n_features(&self) -> usize {
+            self.b.n_features
+        }
+
+        /// The number of boosting rounds kept (the best round's, with
+        /// early stopping).
+        pub fn n_rounds(&self) -> usize {
+            self.b.best_round + 1
+        }
+
+        /// Each feature's share of the total split gain; sums to 1 unless
+        /// no split was made.
+        pub fn feature_importances(&self) -> &[f64] {
+            &self.b.importances
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+
+/// Gradient-boosted regression trees with XGBoost's second-order split
+/// score: L1/L2 leaf penalties, minimum split gain, minimum child Hessian,
+/// row and column subsampling, monotone constraints and early stopping, on
+/// histogram (binned) split search.
+///
+/// Leaves of [`Loss::AbsoluteError`] and [`Loss::Quantile`] trees are
+/// refitted to the quantile of their rows' residuals, as scikit-learn does.
+///
+/// ```
+/// use ferrostat::linalg::Matrix;
+/// use ferrostat::ml::{GradientBoostingRegressor, Predict};
+/// use ferrostat::random::Rng;
+///
+/// let x = Matrix::from_rows(&(0..40).map(|i| vec![i as f64]).collect::<Vec<_>>()).unwrap();
+/// let y: Vec<f64> = (0..40).map(|i| if i < 20 { 1.0 } else { 3.0 }).collect();
+/// let m = GradientBoostingRegressor::new(50).lambda(0.0).fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+/// let p = m.predict(&x).unwrap();
+/// assert!((p[0] - 1.0).abs() < 1e-6 && (p[39] - 3.0).abs() < 1e-6);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradientBoostingRegressor {
+    params: BoostParams,
+    loss: Loss,
+}
+
+impl GradientBoostingRegressor {
+    /// `n_rounds` trees of squared error with XGBoost's defaults: learning
+    /// rate 0.3, depth 6, `lambda = 1`, `min_child_weight = 1`.
+    pub fn new(n_rounds: usize) -> Self {
+        Self {
+            params: BoostParams::new(n_rounds),
+            loss: Loss::SquaredError,
+        }
+    }
+
+    boost_setters!();
+
+    /// The loss to minimize.
+    pub fn loss(mut self, loss: Loss) -> Self {
+        self.loss = loss;
+        self
+    }
+
+    fn obj(&self) -> Result<Obj> {
+        Ok(match self.loss {
+            Loss::SquaredError => Obj::Squared,
+            Loss::AbsoluteError => Obj::Quantile(0.5),
+            Loss::Quantile(a) => {
+                if !(a > 0.0 && a < 1.0) {
+                    return Err(StatError::InvalidParameter("quantile must be in (0, 1)"));
+                }
+                Obj::Quantile(a)
+            }
+            Loss::Poisson => Obj::Poisson,
+            Loss::Gamma => Obj::Gamma,
+            Loss::Tweedie(p) => {
+                if !(p > 1.0 && p < 2.0) {
+                    return Err(StatError::InvalidParameter(
+                        "Tweedie power must be in (1, 2)",
+                    ));
+                }
+                Obj::Tweedie(p)
+            }
+        })
+    }
+
+    /// Fits to rows `x` with targets `y`.
+    pub fn fit(
+        &self,
+        x: &Matrix,
+        y: &[f64],
+        rng: &mut Rng,
+    ) -> Result<FittedGradientBoostingRegressor> {
+        let obj = self.obj()?;
+        Ok(FittedGradientBoostingRegressor {
+            b: boost(&self.params, obj, x, y, None, rng)?,
+            log_link: obj.log_link(),
+        })
+    }
+
+    /// Fits, tracking the loss on `(x_val, y_val)` after every round for
+    /// [`early_stopping`](Self::early_stopping).
+    pub fn fit_with_validation(
+        &self,
+        x: &Matrix,
+        y: &[f64],
+        x_val: &Matrix,
+        y_val: &[f64],
+        rng: &mut Rng,
+    ) -> Result<FittedGradientBoostingRegressor> {
+        let obj = self.obj()?;
+        Ok(FittedGradientBoostingRegressor {
+            b: boost(&self.params, obj, x, y, Some((x_val, y_val)), rng)?,
+            log_link: obj.log_link(),
+        })
+    }
+}
+
+/// A fitted [`GradientBoostingRegressor`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FittedGradientBoostingRegressor {
+    b: Booster,
+    log_link: bool,
+}
+
+impl FittedGradientBoostingRegressor {
+    booster_accessors!();
+
+    /// The prediction for one row (the mean for log-link losses, not the
+    /// raw log score).
+    pub fn predict_one(&self, row: &[f64]) -> Result<f64> {
+        check_len(self.b.n_features, row.len())?;
+        check_finite(row)?;
+        let mut f = [0.0];
+        self.b.raw_row(row, &mut f);
+        Ok(if self.log_link { f[0].exp() } else { f[0] })
+    }
+}
+
+impl Predict for FittedGradientBoostingRegressor {
+    type Output = f64;
+    fn predict_into(&self, x: &Matrix, out: &mut [f64]) -> Result<()> {
+        check_predict(x, self.b.n_features)?;
+        check_len(x.rows(), out.len())?;
+        self.b.raw_into(x, out);
+        if self.log_link {
+            out.iter_mut().for_each(|v| *v = v.exp());
+        }
+        Ok(())
+    }
+}
+
+/// Gradient-boosted classification trees: logistic loss for two classes,
+/// softmax (one tree per class per round) for more. Same settings as
+/// [`GradientBoostingRegressor`], plus a weight for the positive class.
+///
+/// ```
+/// use ferrostat::linalg::Matrix;
+/// use ferrostat::ml::{GradientBoostingClassifier, Predict};
+/// use ferrostat::random::Rng;
+///
+/// let x = Matrix::from_rows(&(0..30).map(|i| vec![i as f64]).collect::<Vec<_>>()).unwrap();
+/// let y: Vec<usize> = (0..30).map(|i| i / 10).collect();
+/// let m = GradientBoostingClassifier::new(30).fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+/// assert_eq!(m.predict(&x).unwrap(), y);
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradientBoostingClassifier {
+    params: BoostParams,
+    pos_weight: f64,
+}
+
+impl GradientBoostingClassifier {
+    /// `n_rounds` rounds with XGBoost's defaults.
+    pub fn new(n_rounds: usize) -> Self {
+        Self {
+            params: BoostParams::new(n_rounds),
+            pos_weight: 1.0,
+        }
+    }
+
+    boost_setters!();
+
+    /// Weights class 1's rows by this factor (binary only; XGBoost's
+    /// `scale_pos_weight`, default 1).
+    pub fn pos_weight(mut self, w: f64) -> Self {
+        self.pos_weight = w;
+        self
+    }
+
+    fn prepare(&self, y: &[usize]) -> Result<(Obj, Vec<f64>)> {
+        let k = count_classes(y)?;
+        if !(self.pos_weight > 0.0 && self.pos_weight.is_finite()) {
+            return Err(StatError::InvalidParameter("pos_weight must be > 0"));
+        }
+        let obj = if k == 2 {
+            Obj::Logistic(self.pos_weight)
+        } else {
+            Obj::Softmax(k)
+        };
+        Ok((obj, y.iter().map(|&c| c as f64).collect()))
+    }
+
+    /// Fits to rows `x` with class labels `y` in `0..k`.
+    pub fn fit(
+        &self,
+        x: &Matrix,
+        y: &[usize],
+        rng: &mut Rng,
+    ) -> Result<FittedGradientBoostingClassifier> {
+        let (obj, yf) = self.prepare(y)?;
+        Ok(FittedGradientBoostingClassifier {
+            b: boost(&self.params, obj, x, &yf, None, rng)?,
+            n_classes: obj.outputs().max(2),
+        })
+    }
+
+    /// Fits, tracking the log-loss on `(x_val, y_val)` after every round
+    /// for [`early_stopping`](Self::early_stopping).
+    pub fn fit_with_validation(
+        &self,
+        x: &Matrix,
+        y: &[usize],
+        x_val: &Matrix,
+        y_val: &[usize],
+        rng: &mut Rng,
+    ) -> Result<FittedGradientBoostingClassifier> {
+        let (obj, yf) = self.prepare(y)?;
+        let k = obj.outputs().max(2);
+        if y_val.iter().any(|&c| c >= k) {
+            return Err(StatError::InvalidParameter(
+                "validation label not seen in training",
+            ));
+        }
+        let yv: Vec<f64> = y_val.iter().map(|&c| c as f64).collect();
+        Ok(FittedGradientBoostingClassifier {
+            b: boost(&self.params, obj, x, &yf, Some((x_val, &yv)), rng)?,
+            n_classes: k,
+        })
+    }
+}
+
+/// A fitted [`GradientBoostingClassifier`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FittedGradientBoostingClassifier {
+    b: Booster,
+    n_classes: usize,
+}
+
+impl FittedGradientBoostingClassifier {
+    booster_accessors!();
+
+    /// The class probabilities of one row.
+    pub fn predict_proba_one(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
+        check_len(self.b.n_features, row.len())?;
+        check_len(self.n_classes, out.len())?;
+        check_finite(row)?;
+        self.proba_row(row, out);
+        Ok(())
+    }
+
+    #[inline]
+    fn proba_row(&self, row: &[f64], out: &mut [f64]) {
+        if self.b.outputs == 1 {
+            let mut f = [0.0];
+            self.b.raw_row(row, &mut f);
+            let p = sigmoid(f[0]);
+            out[0] = 1.0 - p;
+            out[1] = p;
+        } else {
+            self.b.raw_row(row, out);
+            softmax_in_place(out);
+        }
+    }
+}
+
+impl Predict for FittedGradientBoostingClassifier {
+    type Output = usize;
+    fn predict_into(&self, x: &Matrix, out: &mut [usize]) -> Result<()> {
+        check_predict(x, self.b.n_features)?;
+        check_len(x.rows(), out.len())?;
+        let k = self.n_classes;
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        par::rows(out, 1, self.b.trees.len() * 8, |first, block| {
+            let r = crate::ml::with_scratch(k, 0.0, |p| {
+                for (j, o) in block.iter_mut().enumerate() {
+                    self.proba_row(x.row(first + j), p);
+                    *o = argmax(p);
+                }
+            });
+            if r.is_err() {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        if failed.into_inner() {
+            return Err(StatError::InvalidParameter("allocation too large"));
+        }
+        Ok(())
+    }
+}
+
+impl PredictProba for FittedGradientBoostingClassifier {
+    fn n_classes(&self) -> usize {
+        self.n_classes
+    }
+    fn predict_proba_into(&self, x: &Matrix, out: &mut Matrix) -> Result<()> {
+        check_predict(x, self.b.n_features)?;
+        check_out(out, x.rows(), self.n_classes)?;
+        let k = self.n_classes;
+        par::rows(
+            out.as_mut_slice(),
+            k,
+            self.b.trees.len() * 8,
+            |first, block| {
+                for (j, o) in block.chunks_exact_mut(k).enumerate() {
+                    self.proba_row(x.row(first + j), o);
+                }
+            },
+        );
+        Ok(())
+    }
+}

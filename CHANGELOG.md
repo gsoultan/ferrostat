@@ -1,5 +1,268 @@
 # Changelog
 
+## Unreleased: large language models (phase 9e)
+
+- `llm::LlmConfig`: decoder-only transformers of the Llama family, with
+  grouped-query attention, RoPE on halves or interleaved pairs (partial
+  and linearly scaled), and the options of Qwen 2 (query, key and value
+  biases), Qwen 3 (per-head norms) and Gemma 2/3 (scaled embeddings,
+  tanh-GELU, post-norms, sliding-window local layers with their own RoPE
+  base, soft-capped scores and logits). `param_count` gives Llama 2 7B's
+  6 738 415 616 and Llama 3 8B's 8 030 261 248.
+- `Llm`: weights as tape parameters; `logits`, `hidden`, `head`, `loss`
+  (causal LM with per-token learn masks, only learned positions through
+  the head) and `score`. Logits of Llama, Qwen 2 and Gemma configurations
+  match an independent numpy implementation of Hugging Face's forward
+  pass to 1e-12; gradients match finite differences.
+- `Decoder`: token-by-token generation with key and value caches, reading
+  the tape's weights, column-parallel matrix-vector products, no
+  allocation per token; matches the full forward pass to 1e-12. A 40M
+  parameter model decodes about 60 tokens/s on 4 cores.
+- `Sampler`: greedy, temperature, top-k (heap) and top-p sampling,
+  seeded, allocation-free after its first draw; draws follow the kept
+  softmax.
+- LoRA: `add_lora` (rank, alpha, targets, base frozen), `adapters`,
+  `save_adapters` / `load_adapters` and `merge_lora`. `nn::checkpoint`
+  gains `save_params` / `load_params` for any set of parameters.
+
+## Unreleased: reinforcement learning (phase 9d)
+
+- `rl`: an `Env` trait that writes observations into the caller's buffer,
+  `Policy`, `evaluate`, Gymnasium's CartPole-v1 (checked step by step
+  against its equations) and mimir's Chain.
+- `Ppo` / `train_ppo`: PPO with GAE, clipped surrogate, value loss,
+  optional entropy bonus and Stable Baselines3's defaults; balances
+  CartPole (≥ 300 of 500 steps) after 40 000 steps.
+- `Dqn` / `train_dqn`: deep Q-learning with replay, double-Q targets, a
+  target network, Huber loss and gradient clipping; walks the chain to
+  its far reward.
+- Offline: `Log`, `Episode`, `record`, `Log::split`, `fitted_q`
+  (fitted Q-iteration on boosted trees with batch-constrained support) and
+  `Q::estimate` (weighted doubly robust off-policy evaluation with fitted
+  Q evaluation and a bootstrap range); on mimir's customer simulation the
+  estimate lands within 4% of the simulated truth.
+- Agents act and train without allocating per step.
+
+## Unreleased: audio (phase 9c)
+
+- `audio::fft`: complex and real FFTs of any length (mixed radix 2, 3, 4,
+  5 and small primes; Bluestein for large prime factors), in place with
+  caller scratch, matching a direct DFT to 1e-13 relative. A 400-point
+  transform takes 3.1 µs.
+- `audio::Clip`: WAV reading (8/16/24/32-bit integer, 32/64-bit float,
+  extensible headers, multi-channel averaged; byte-identical to scipy's
+  files, and fuzzed: malformed files give errors), 16-bit writing,
+  band-limited resampling (mimir's windowed sinc, parallel, trig by
+  rotation: 10 s at 44.1 kHz to 16 kHz in 19 ms) and centred fitting.
+- `Spectrogram`, `filterbank`, `MelSpectrogram` and `Mfcc` matching numpy
+  re-implementations of torchaudio to 1e-9 (filters to 1e-13); a minute
+  of 16 kHz audio becomes log mels in 11 ms.
+- `AudioClassifier`: mimir's four-block CNN on per-clip normalized log
+  mels (4 691 274 parameters at width 1) with head replacement.
+- Everything above allocates nothing once warm, training steps included.
+
+## Unreleased: text (phase 9b)
+
+- `text::Tokenizer`: BERT's WordPiece tokenizer, cased or uncased, with
+  Unicode 15.1 tables for punctuation, controls, whitespace and accent
+  stripping (NFD) and CJK splitting. It gives the same words, tokens and
+  ids as Hugging Face's `BertTokenizer` on every reference case (accents,
+  ligatures, Hangul, emoji, controls, over-long words). It streams with no
+  allocation once warm: 10 000 texts in 12.9 ms on one core, 3.2 ms with
+  `encode_batch` on four.
+- `text::build_vocab` (mimir's `BuildVocab`) and `text::Bert`: word,
+  position and segment embeddings, post-norm GELU encoder layers with
+  padding masked from attention, a tanh pooler and a classifier head;
+  `BertConfig::{BASE, MINI, TINY}` (BERT-base: 109 482 240 parameters).
+- nn: `MultiheadAttention::attend_masked` and
+  `TransformerBlock::forward_masked` hide chosen keys.
+
+## Unreleased: vision (phase 9a)
+
+- `vision`: ResNet-18/34/50 (v1.5), MobileNetV2 and the Vision
+  Transformer with torchvision's parameter counts (11 689 512,
+  21 797 672, 25 557 032, 3 504 872, 86 567 656), U-Net, and a
+  CenterNet-style detector with targets, loss and peak decoding; a
+  `Model` trait for features and head replacement (transfer learning).
+- Boxes: IoU, class-aware NMS, generalized-IoU loss on the tape, COCO-rule
+  mean average precision, mean IoU and per-pixel arg-max for segmentation.
+- Tensors: grouped and depthwise convolutions (`Conv2d::groups`),
+  `conv_transpose2d`, a fused `batch_norm` (one pass forward, one
+  backward; seven times faster than composing it), parallel im2col and
+  col2im, and convolution gradients as register-blocked products.
+  ResNet-18 forward and backward on 32 pictures of 32×32: 4.4 s → 2.1 s.
+- nn: `ConvTranspose2dLayer`, grouped `Conv2dLayer`, `Activation::Relu6`,
+  `TransformerBlock::eps`.
+
+## Unreleased: neural networks (phase 8)
+
+- `nn`: a `Module` trait and layers on the tape: `Linear`, `Conv2dLayer`,
+  `Embedding`, `LayerNorm`, `RmsNorm`, `BatchNorm` (running statistics),
+  `Dropout`, `Activation` (including flatten and pooling) and
+  `Sequential`; `Recurrent` RNN, LSTM and GRU layers (stacked, batch
+  first); `MultiheadAttention` (self, cross, causal) and
+  `TransformerBlock` (post- or pre-norm). Initialization follows PyTorch.
+- `nn::loss`: cross-entropy (label smoothing), NLL, BCE and BCE with
+  logits, MSE, L1, Huber, smooth L1, KL (batch mean), Poisson and
+  Gaussian NLL, hinge, sigmoid focal, margin ranking, triplet, cosine
+  embedding and dice.
+- `nn::optim`: SGD (momentum, dampening, Nesterov), Adam, AdamW, RMSprop,
+  Adagrad, Adadelta, Adamax, NAdam, RAdam and Lion, with weight decay and
+  global-norm gradient clipping, matching PyTorch's update rules to 1e-12
+  over 30 steps; large parameters update on all cores. Schedules: step
+  decay, cosine, warm-up, exponential, polynomial, one-cycle (mimir's
+  formulas).
+- `nn::checkpoint`: save and load parameters; every header field is
+  checked against the network before any value is read.
+- `Tape::input_rows` (mini-batches gathered into pooled buffers) and
+  `Tape::input_fn`; element-wise kernels are now compiled per operation.
+  A full training step with batch norm, dropout, an LSTM, a transformer
+  block and AdamW allocates nothing after the first.
+
+## Unreleased: tensors and autograd (phase 7)
+
+- `tensor::{Tensor, Tape, Var}`: dense `f32`/`f64` tensors (up to 6
+  dimensions) and reverse-mode differentiation. Operations broadcast like
+  NumPy: element-wise math and activations, batched `matmul`, sum, mean,
+  max, logsumexp, softmax, log-softmax, reshape, permute, expand, narrow,
+  cat, `index_select`, fused `cross_entropy`, `layer_norm`, `conv2d`
+  (stride, padding, dilation), max and average pooling.
+- Parameters persist across `Tape::reset`; every other buffer goes to a
+  pool, so a fixed-shape training step allocates nothing after the first.
+- Matrix products use 4-row register blocking and cache blocking; tall
+  products in the backward pass split rows into fixed blocks. Results are
+  bit-identical on any thread count.
+
+## Unreleased: distributions (phase 6)
+
+- `Laplace` (continuous) and `Bernoulli`, `Categorical` (discrete) on the
+  shared `Continuous` / `Discrete` API, with maximum-likelihood fits.
+- `Dirichlet` and `MultivariateNormal`: densities, entropy, moments,
+  allocation-free draws, a parallel `ln_pdf_rows`, and an MLE fit for
+  the multivariate normal.
+- `KlDivergence`: closed-form KL for Normal, MVN, Bernoulli, categorical,
+  Uniform, Exponential, Laplace, Gamma, Beta, Dirichlet and Poisson,
+  written so that nearly equal distributions keep full relative
+  precision; checked against 60-digit mpmath values.
+
+## Unreleased: AutoML (phase 5)
+
+- `automl::AutoMl`: searches boosted trees, random forests, logistic or
+  ridge regression, RBF SVMs (up to 10 000 rows), k-NN (up to 50 000
+  rows) and Gaussian naive Bayes, scored by cross-validated log loss or
+  RMSE (a held-out fifth past 20 000 rows), with a time budget, and
+  fits the winner to every row.
+- `AutoMl::stack(n)`: greedy ensemble selection over the best `n`
+  candidates' out-of-fold answers, kept when 0.5% better.
+
+## Unreleased: forecasting (phase 5)
+
+- `forecast::HoltWinters`: damped-trend smoothing with an additive
+  season. Its tuning reaches an SSE no worse than mimir's on the same
+  series.
+- `forecast::Croston`: SBA and TSB intermittent-demand forecasts,
+  matching mimir's method and parameters.
+- `forecast::GlobalForecaster`: one boosted model over many series, with
+  lags, season and known-ahead inputs, early stopping, and
+  allocation-free recursive forecasts.
+- `forecast::{Event, event_columns, civil_day}`: holiday and sale windows
+  (Lebaran, Harbolnas, annual dates) as inputs.
+- `forecast::Hierarchy`: sums and reconciliation (bottom-up, OLS,
+  structural WLS, MinT), checked against the dense projection.
+
+## Unreleased: recommendations and association rules (phase 5)
+
+- `recommend::Als`: alternating least squares for implicit feedback
+  (Hu, Koren and Volinsky) or ratings (weighted-λ). Allocation-free
+  `recommend_into` and `similar_into`, plus `hit_rate`. 1M events in
+  4.2 s.
+- `rules::Apriori`: frequent itemsets and single-consequent rules with
+  support, confidence and lift. 1M baskets in 0.16 s.
+
+## Unreleased: survival analysis (phase 5)
+
+- `survival::KaplanMeier` with Greenwood variance and log-log confidence
+  bands, quantiles and the median.
+- `survival::concordance_index`: Harrell's C in `O(n log n)` with exact
+  counts.
+- `survival::CoxPh`: Efron ties, optional L2 penalty, hazard ratios,
+  standard errors, Wald p-values, the cumulative baseline hazard and
+  per-row survival curves. It matches lifelines to 1e-12 and fits 1M
+  rows × 20 columns in 1.4 s.
+- `survival::RandomSurvivalForest`: log-rank splits, Nelson–Aalen
+  leaves, mortality risk scores, cumulative hazard and survival curves,
+  and out-of-bag concordance.
+
+## Unreleased: machine learning, phase 4 (support vector machines)
+
+- `Svc` and `Svr` with `Kernel::{Linear, Rbf, Poly, Sigmoid}` and
+  `Gamma::{Scale, Auto, Value}`: libsvm's SMO (second-order working
+  sets, kernel-row cache, parallel gradient updates), one-vs-one voting,
+  `class_weight`, scikit-learn's `dual_coef_`, `support_` and
+  `intercept_`.
+- `LinearSvc` (hinge or squared hinge, one-vs-rest) with a primal Newton
+  solver and liblinear's dual coordinate descent with shrinking.
+- `Svc::probability(true)`: libsvm's Platt scaling (5-fold
+  cross-validated decision values) and pairwise coupling, through
+  `PredictProba`; held-out log loss within 0.01 of scikit-learn's.
+
+## Unreleased: machine learning, phase 3 (unsupervised)
+
+- `Pca` (fixed count, all, or a variance fraction; whitening;
+  `inverse_transform`), with scikit-learn's component signs.
+- `GaussianMixture` with `CovarianceType::{Full, Tied, Diag, Spherical}`:
+  EM from k-means, `reg_covar`, `n_init`, `predict_proba`,
+  `score_samples`, BIC and AIC.
+- `Dbscan` and `LocalOutlierFactor` (training scores, `contamination`,
+  novelty scoring), on a new k-d tree for any Minkowski distance.
+- `AgglomerativeClustering` with Ward, complete, average and single
+  linkage, returning SciPy-style merges.
+- `metrics::{silhouette_samples_into, silhouette_score,
+  calinski_harabasz, davies_bouldin}`.
+
+## Unreleased: machine learning, phase 2 (trees)
+
+- `DecisionTreeClassifier` (Gini or entropy) and `DecisionTreeRegressor`
+  (squared error): CART with `max_depth`, `max_leaves` (best-first growth),
+  `min_samples_split`, `min_samples_leaf`, `min_impurity_decrease`,
+  `max_features`, `max_bins`. With at most `max_bins` distinct values per
+  feature the trees are exactly scikit-learn's, thresholds included.
+- `RandomForestClassifier` and `RandomForestRegressor`: bootstrap samples,
+  per-split feature sampling (`MaxFeatures`), trees grown in parallel on
+  per-tree random streams.
+- `GradientBoostingRegressor` (`Loss::{SquaredError, AbsoluteError,
+  Quantile, Poisson, Gamma, Tweedie}`) and `GradientBoostingClassifier`
+  (logistic or softmax): XGBoost's second-order split gain and leaf values
+  with `lambda`, `alpha`, `gamma`, `min_child_weight`, `max_delta_step`,
+  `subsample`, `colsample_bytree`, `colsample_bynode`, monotone constraints,
+  `pos_weight` and early stopping on a validation set.
+- `IsolationForest`: scikit-learn's `score_samples`, `decision_function`
+  and `contamination`.
+- All of them report feature importances and predict without allocating in
+  their `*_into` forms; fits are bit-identical on any number of threads.
+
+## Unreleased: machine learning, phase 1
+
+### New modules
+
+- `ml`: `LinearRegression` (OLS, Ridge, Lasso, Elastic Net), `LogisticRegression`
+  (binary and multinomial, L1/L2, `Solver::{Auto, Newton, ProximalGradient}`),
+  `GaussianNb`, `MultinomialNb`, `BernoulliNb`, `KnnClassifier`, `KnnRegressor`
+  (Euclidean, Manhattan, Chebyshev, Minkowski; uniform or distance weights),
+  `KMeans` (greedy k-means++, Hamerly-accelerated Lloyd, `n_init`). Traits
+  `Predict`, `PredictProba`, `Transform`, each with an allocation-free
+  `*_into` form.
+- `metrics`: accuracy, confusion matrix, precision/recall/F1 with binary,
+  macro, micro and weighted averages, log loss, ROC AUC, MAE, MSE, RMSE, R².
+- `preprocessing`: `StandardScaler`, `MinMaxScaler`, `train_test_split`,
+  `k_fold`, `stratified_k_fold`, `take_rows`.
+
+### Dependency and toolchain
+
+- ferrostat now depends on [looma](https://crates.io/crates/looma) 0.2 (the
+  one approved dependency) for multi-core loops, which raises the minimum
+  Rust version to 1.100.
+
 ## Unreleased: more hypothesis tests
 
 ### New tests (`hypothesis`)

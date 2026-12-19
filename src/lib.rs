@@ -1,7 +1,7 @@
 //! # ferrostat
 //!
-//! Statistics and machine learning for Rust, written from scratch with zero
-//! dependencies.
+//! Statistics and machine learning for Rust, written from scratch, with one
+//! dependency (looma, for multi-core loops).
 //!
 //! ferrostat aims to cover what a standard statistics library offers (in the
 //! spirit of SciPy's `stats` module and R's base `stats` package), plus core
@@ -37,6 +37,11 @@
 //!   BCa), permutation tests (two-sample, paired, correlation) and the
 //!   jackknife, allocation-free with a reusable workspace and reproducible
 //!   per-resample random streams.
+//!
+//! - [`ml`]: linear and logistic regression (L1/L2), naive Bayes, k-NN and
+//!   k-means, multi-core on looma, with allocation-free prediction.
+//! - [`metrics`] and [`preprocessing`]: scores for classifiers and
+//!   regressors; scalers, splits and cross-validation folds.
 //!
 //! Together with [`descriptive`] this covers everything in Python's
 //! `statistics` module (`NormalDist` is
@@ -84,6 +89,8 @@
 #![forbid(unsafe_code)]
 
 mod alternative;
+pub mod audio;
+pub mod automl;
 #[cfg(feature = "bigfloat")]
 pub mod bigfloat;
 pub mod density;
@@ -91,12 +98,25 @@ pub mod descriptive;
 pub mod distributions;
 mod eft;
 mod error;
+pub mod forecast;
 pub mod hypothesis;
 pub mod linalg;
+pub mod llm;
+pub mod metrics;
+pub mod ml;
+pub mod nn;
 pub mod numeric;
+pub mod preprocessing;
 pub mod random;
+pub mod recommend;
 pub mod resampling;
+pub mod rl;
+pub mod rules;
 pub mod special;
+pub mod survival;
+pub mod tensor;
+pub mod text;
+pub mod vision;
 
 pub use alternative::Alternative;
 pub use error::{Result, StatError};
@@ -110,5 +130,6 @@ pub mod prelude {
     pub use crate::distributions::{Continuous, Discrete};
     pub use crate::error::{Result, StatError};
     pub use crate::linalg::Matrix;
+    pub use crate::ml::{Predict, PredictProba, Transform};
     pub use crate::random::Rng;
 }

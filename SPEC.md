@@ -9,7 +9,7 @@ A **pure Rust** statistics and machine learning library for Rust applications:
 - **From scratch.** All the math is implemented in this crate: no `faer`, `nalgebra` or `statrs`.
 - **No Python.** The library is for Rust applications, with no Python bindings, and its test references are generated in pure Rust too.
 - **Complete.** It should cover everything a standard statistics library offers, the way SciPy's `stats` module and R's base `stats` package do. It uses Rust's full standard library (no `no_std` restriction).
-- **Out of scope:** deep learning (neural networks need their own library) and plotting (that belongs in a crate like `plotters`).
+- **Machine learning parity with mimir.** Every algorithm in the mimir Go framework, deep learning included, is in scope (decision of 2026-12-17; roadmap in the project's `mimir-parity/ROADMAP.md`). Plotting stays out of scope.
 
 ## Design rules
 
@@ -20,9 +20,9 @@ A **pure Rust** statistics and machine learning library for Rust applications:
 - **Builders for configuration**, then `fit`, then `predict`/`transform` (traits `Fit`, `Predict`, `Transform`).
 - **Rich results.** Tests and models return result structs (statistic, p-value, degrees of freedom, confidence interval) that implement `Display`, not bare floats.
 - **Reproducible randomness.** The crate has its own seedable RNG; anything random takes it explicitly.
-- **Zero dependencies, always.** No third-party crates: not as dependencies, optional features, dev-dependencies, tests or benchmarks. Everything needed is built on `std`:
+- **Only approved dependencies.** No third-party crate unless the maintainer names it. The one approved crate is [looma](https://crates.io/crates/looma), a zero-allocation data-parallel runtime with no dependencies of its own; it is always on and runs every multi-core loop. Everything else is built on `std`:
   - Saving and loading trained models uses a small versioned format of our own.
-  - Multi-core training for forests, k-NN and cross-validation uses `std::thread::scope`, behind a `parallel` cargo feature that is off by default.
+- **Performance contract.** Prediction, transforms and metrics have allocation-free `*_into` forms; fits allocate their buffers once and nothing per iteration; parallel sums use a fixed block order, so results are bit-identical on any number of threads; every iterative algorithm has an iteration cap and reports `NoConvergence` instead of hanging.
 - **Trustworthy numbers.** Every function is checked against reference values in the test suite.
 
 ## Usage sketch
@@ -64,6 +64,12 @@ ferrostat/
 ├── timeseries     moving averages, ACF/PACF, ARIMA
 ├── density        kernel density estimation
 ├── ml             supervised and unsupervised estimators
+├── survival       Kaplan–Meier, concordance, Cox PH, random survival forests
+├── recommend      ALS matrix factorization (implicit and explicit feedback)
+├── rules          Apriori frequent itemsets and association rules
+├── forecast       Holt–Winters, Croston, global boosted forecaster, events, hierarchical reconciliation
+├── tensor         tensors and reverse-mode autograd (tape, broadcasting, matmul, conv)
+├── automl         model search over every family, greedy ensemble blends
 ├── preprocessing  scalers, encoders, splitting
 ├── model_selection  cross-validation, grid search
 └── metrics        classification and regression metrics
@@ -89,9 +95,11 @@ ferrostat/
 Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`, `isf`, `mean`, `variance`, `skewness`, `kurtosis`, `entropy`, `sample`, and `fit` from data (maximum likelihood or method of moments).
 
 - [x] Continuous, first batch: Normal (with Python `NormalDist` parity), LogNormal, Uniform, Exponential, Gamma, Beta, χ², Student-t, F.
-- [ ] Continuous, rest: Cauchy, Laplace, Logistic, Weibull, Pareto, Gumbel, Rayleigh, Triangular, Multivariate Normal.
+- [x] mimir's set: Laplace, Multivariate Normal, Dirichlet, and closed-form KL divergences (Normal, MVN, Bernoulli, categorical, Uniform, Exponential, Laplace, Gamma, Beta, Dirichlet, Poisson).
+- [ ] Continuous, rest: Cauchy, Logistic, Weibull, Pareto, Gumbel, Rayleigh, Triangular.
 - [x] Discrete, first batch: Binomial, Poisson.
-- [ ] Discrete, rest: Bernoulli, Geometric, Negative Binomial, Hypergeometric, Discrete Uniform, Categorical, Multinomial.
+- [x] Discrete, mimir's set: Bernoulli, Categorical.
+- [ ] Discrete, rest: Geometric, Negative Binomial, Hypergeometric, Discrete Uniform, Multinomial.
 
 ### 3. Hypothesis testing (v0.3)
 
@@ -111,8 +119,10 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 ### 5. Regression and statistical models (v0.4)
 
 - [ ] OLS with a full summary: coefficients, standard errors, t, p, confidence intervals, R², adjusted R², F-statistic, AIC, BIC.
-- [ ] Weighted least squares, polynomial regression, Ridge, Lasso, Elastic Net.
-- [ ] Logistic regression and GLMs (Poisson, Gamma, Binomial families).
+- [x] Ridge, Lasso, Elastic Net (`ml::LinearRegression`).
+- [ ] Weighted least squares, polynomial regression.
+- [x] Logistic regression, binary and multinomial, L1/L2 (`ml::LogisticRegression`).
+- [ ] GLMs (Poisson, Gamma, Binomial families).
 - [ ] Diagnostics: residuals, leverage, Cook's distance, VIF, Durbin-Watson.
 
 ### 6. Time series and density estimation (v0.5)
@@ -124,12 +134,34 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 
 ### 7. Machine learning (v0.6+)
 
-- [ ] Supervised: k-NN, Gaussian/Multinomial/Bernoulli Naive Bayes, decision tree, random forest, gradient boosting, linear SVM.
-- [ ] Unsupervised: k-means++, DBSCAN, hierarchical clustering, Gaussian mixture models, PCA.
-- [ ] Preprocessing: scalers, one-hot encoding, train/test split.
-- [ ] Model selection: k-fold and stratified cross-validation, grid search.
-- [ ] Metrics: confusion matrix, precision, recall, F1, ROC-AUC, log-loss, MSE, MAE, R².
-- [ ] Model save/load in our own format, and `std::thread::scope` parallelism behind a `parallel` feature.
+- [x] Supervised: k-NN, Gaussian/Multinomial/Bernoulli Naive Bayes.
+- [x] Supervised: decision tree, random forest, gradient boosting (histogram-based).
+- [x] Anomaly detection: isolation forest.
+- [x] Supervised: support vector machines (kernel SVC and SVR, linear SVC).
+- [x] Unsupervised: k-means (greedy k-means++, Hamerly-accelerated Lloyd).
+- [x] Unsupervised: DBSCAN, hierarchical clustering (Ward, complete, average, single), Gaussian mixture models, PCA.
+- [x] Anomaly detection: local outlier factor.
+- [x] Clustering metrics: silhouette, Calinski–Harabasz, Davies–Bouldin.
+- [x] Preprocessing: standard and min-max scalers, train/test split.
+- [ ] Preprocessing: one-hot encoding.
+- [x] Model selection: k-fold and stratified k-fold.
+- [ ] Model selection: grid search.
+- [x] Metrics: confusion matrix, precision, recall, F1, ROC-AUC, log-loss, MSE, MAE, R².
+- [x] Survival analysis: Kaplan–Meier with Greenwood bands, Harrell's concordance, Cox proportional hazards (Efron ties), random survival forests.
+- [x] Recommendations: ALS matrix factorization (Hu–Koren–Volinsky implicit feedback; weighted-λ ratings).
+- [x] Association rules: Apriori with support, confidence and lift.
+- [x] Forecasting: damped Holt–Winters, Croston (SBA, TSB), a global gradient-boosted forecaster with known-ahead inputs and holiday events, hierarchical reconciliation (bottom-up, OLS, structural WLS, MinT).
+- [x] Tensors and autograd: f32/f64 tensors up to 6-D, a tape with pooled buffers, broadcasting element-wise ops, batched matmul, reductions, softmax, shape ops, embedding lookup, fused cross-entropy, layer norm, conv2d, pooling.
+- [x] Neural networks: linear, convolution, embedding, layer/RMS/batch norm, dropout, RNN/LSTM/GRU, multi-head attention and transformer blocks; 15 losses; 10 optimizers with PyTorch's update rules and gradient clipping; learning-rate schedules; parameter checkpoints.
+- [x] Vision: ResNet-18/34/50, MobileNetV2, ViT, U-Net, a CenterNet-style detector, box utilities (IoU, NMS, GIoU loss, mAP), mean IoU.
+- [x] Audio: FFT of any length, WAV in and out, resampling, spectrogram, mel filterbank, log mel spectrogram, MFCC, a CNN sound classifier.
+- [x] Reinforcement learning: PPO, DQN (double Q, target network), CartPole and Chain environments, fitted Q-iteration and doubly robust off-policy evaluation from logs.
+- [x] Large language models: Llama/Qwen/Gemma-style decoders (GQA, RoPE, sliding windows, soft caps), training loss with learn masks, KV-cache decoding, top-k/top-p sampling, LoRA fine-tuning, save and merge.
+- [x] Text: BERT's WordPiece tokenizer (matches Hugging Face), vocabulary building, BERT encoder and classifier with padding masks.
+- [ ] Tensors, later: second derivatives, FFT, linear-algebra gradients, vmap/JVP, half precision, quantized weights.
+- [x] AutoML: search over boosted trees, forests, linear models, SVMs, k-NN and naive Bayes by cross-validated log loss or RMSE (held-out fifth past 20 000 rows), with greedy ensemble selection (Caruana et al. 2004).
+- [x] Multi-core fitting and prediction on looma.
+- [ ] Model save/load in our own format.
 
 ### 8. Numerical foundation (v0.1, public)
 
@@ -146,7 +178,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 | Matrix multiply | Row-major storage, `i-k-j` loop order |
 | General solve | LU with partial pivoting |
 | SPD solve (Ridge, IRLS) | Cholesky |
-| Least squares | Householder QR (never forms XᵀX) |
+| Least squares | Corrected semi-normal equations (parallel Gram + Cholesky + refinement from the rows); Householder QR when cond(XᵀX) > 1e8 |
 | Symmetric eigen (PCA) | Cyclic Jacobi |
 | RNG | xoshiro256**, seeded by splitmix64; Box–Muller normals; Marsaglia–Tsang gamma |
 | ln Γ | Lanczos (g = 7, n = 9) |
@@ -155,10 +187,25 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 | Inverse CDFs | Newton steps safeguarded by bisection |
 | Variance | Corrected two-pass in batch; Welford (with higher moments) when streaming |
 | Quantiles | Hyndman & Fan types 1–9, default type 7 |
-| Logistic regression | IRLS (Newton), log-sum-exp for stability |
-| Lasso | Coordinate descent with soft-thresholding |
-| Decision tree | Sort each feature once, sweep split points with running counts |
-| k-means | k-means++ initialization, Lloyd iterations |
+| Logistic regression | Newton (IRLS) / proximal Newton with coordinate descent for L1; FISTA beyond 1 000 parameters; log-sum-exp for stability |
+| Lasso | Coordinate descent with soft-thresholding on the Gram matrix |
+| Decision trees, forests, boosting | Features binned once into ≤ 256 quantile bins (one byte per value); per-node histograms built in parallel across features, the larger child by subtraction; best-first growth; exact CART midpoint thresholds; XGBoost's second-order gain for boosting |
+| Neighbourhoods (DBSCAN, LOF) | k-d tree with per-node bounding boxes, median splits on the widest dimension, any Minkowski distance |
+| Hierarchical clustering | Nearest-neighbour chain: on centroids for Ward (O(n) memory), on the condensed matrix with Lance–Williams updates for complete and average; Prim's MST for single |
+| Gaussian mixture | EM from a k-means start; Cholesky factors per component; parallel E- and M-steps summed in fixed blocks |
+| Kernel SVM (SVC, SVR) | libsvm's SMO with second-order working-set selection (WSS3), an LRU cache of kernel rows, gradient updates in parallel; one-vs-one for several classes |
+| Linear SVM | Primal Newton with the exact generalized Hessian (squared hinge, rows ≥ features) or liblinear's dual coordinate descent with shrinking; one-vs-rest |
+| Cox proportional hazards | Newton on the Efron partial likelihood over standardized columns, step halving; risk-set sums in two parallel passes (block totals, then each block from its prefix offset); Breslow baseline in Efron's form |
+| Random survival forest | randomForestSRC's rule: log-rank statistic over random cut points of √d random columns, Nelson–Aalen leaves, mortality as risk, out-of-bag concordance |
+| Concordance index | One sort and a Fenwick tree over risk ranks, exact integer counts: O(n log n) |
+| ALS | Exact per-row Cholesky solves; implicit feedback shares YᵀY (parallel Gram in fixed blocks) and adds only each row's extra confidence; events in CSR built by counting sort, duplicates summed |
+| Apriori | Dense renumbering of frequent items; pairs in a triangular count array; larger candidates in a sorted flat array, counted per basket by a prefix-pruned subset walk, in parallel blocks |
+| Holt–Winters | Damped additive trend and season; coordinate pattern search on the one-step SSE, mimir's coarse steps continued to 1e-7 |
+| Global forecaster | Lag, lag-mean, season sine/cosine and input features per step; ferrostat's gradient boosting with early stopping on each series' last steps; recursive forecasts from a ring buffer |
+| AutoML | mimir's schedule: each family's defaults, then random settings from fixed lists; 3-fold CV up to 20 000 rows, else a held-out fifth; boosting stops early on a tenth of each training part; blends kept only when 0.5% better |
+| Reconciliation | Solves (SᵀW⁻¹S) b = SᵀW⁻¹ŷ by Cholesky over the leaves |
+| Isolation forest | Random subsamples of 256 rows, random feature and threshold per node, height limit ⌈log₂ ψ⌉ |
+| k-means | Greedy k-means++ initialization, Lloyd iterations accelerated by Hamerly's bounds |
 
 ## Milestones
 
