@@ -13,17 +13,17 @@ pub const PARALLEL_MIN_WORK: usize = 1 << 15;
 ///
 /// ferrostat has no dependencies, so it does not ship a thread pool. The
 /// `_par` resampling functions take any runner that implements this
-/// trait; [`Serial`] is the built-in single-threaded one, and a thread
-/// pool such as looma plugs in with a few lines:
+/// trait. [`Serial`] is the built-in single-threaded one. [`Looma`] (looma's global
+/// pool) and `looma::ThreadPool` implement it too. Any other pool plugs in with a few lines:
 ///
 /// ```ignore
-/// struct Looma;
-/// impl ferrostat::resampling::Parallel for Looma {
+/// struct MyPool;
+/// impl ferrostat::resampling::Parallel for MyPool {
 ///     fn max_threads(&self) -> usize {
-///         looma::current_num_threads()
+///         my_pool::current_num_threads()
 ///     }
 ///     fn broadcast(&self, f: &(dyn Fn(usize, usize) + Sync)) {
-///         looma::broadcast(|ctx| f(ctx.index(), ctx.num_participants()));
+///         my_pool::broadcast(|ctx| f(ctx.index(), ctx.num_participants()));
 ///     }
 /// }
 /// ```
@@ -48,6 +48,45 @@ impl Parallel for Serial {
 
     fn broadcast(&self, f: &(dyn Fn(usize, usize) + Sync)) {
         f(0, 1);
+    }
+}
+
+/// looma's global thread pool.
+///
+/// ```
+/// use ferrostat::random::Rng;
+/// use ferrostat::resampling::{bootstrap, bootstrap_par, BootstrapConfig, Looma, Workspace};
+///
+/// let data: Vec<f64> = (0..2000).map(|i| (i as f64).sin()).collect();
+/// let mean = |s: &mut [f64]| s.iter().sum::<f64>() / s.len() as f64;
+/// let cfg = BootstrapConfig::default();
+/// let mut ws = Workspace::new();
+/// let par = bootstrap_par(&data, mean, &cfg, &mut Rng::seed_from_u64(1), &mut ws, &Looma).unwrap();
+/// let one = bootstrap(&data, mean, &cfg, &mut Rng::seed_from_u64(1), &mut ws).unwrap();
+/// assert_eq!(par, one); // same bits, every core
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Looma;
+
+impl Parallel for Looma {
+    fn max_threads(&self) -> usize {
+        looma::current_num_threads()
+    }
+
+    fn broadcast(&self, f: &(dyn Fn(usize, usize) + Sync)) {
+        looma::broadcast(|ctx| f(ctx.index(), ctx.num_participants()));
+    }
+}
+
+/// A looma pool you built yourself, for example with a thread count
+///.
+impl Parallel for looma::ThreadPool {
+    fn max_threads(&self) -> usize {
+        self.num_threads()
+    }
+
+    fn broadcast(&self, f: &(dyn Fn(usize, usize) + Sync)) {
+        looma::ThreadPool::broadcast(self, |ctx| f(ctx.index(), ctx.num_participants()));
     }
 }
 
