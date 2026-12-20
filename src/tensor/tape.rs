@@ -2,6 +2,7 @@
 
 mod conv;
 mod fft;
+mod graph;
 mod index;
 mod linalg;
 mod sample;
@@ -314,6 +315,21 @@ enum Op<T: Float> {
         f: transform::CheckpointFn<T>,
         at: usize,
         n: usize,
+    },
+    /// Edge messages summed into target rows; edges at `at` in `ids`,
+    /// `w` `usize::MAX` for unit weights.
+    Aggregate {
+        x: usize,
+        w: usize,
+        at: usize,
+        e: usize,
+        heads: usize,
+    },
+    /// Edge values summed into target rows.
+    SegmentSum {
+        v: usize,
+        at: usize,
+        e: usize,
     },
 }
 

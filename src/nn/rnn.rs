@@ -46,6 +46,9 @@ pub struct Recurrent {
     hidden: usize,
     layers: Vec<Layer>,
     steps: Vec<Var>,
+    /// Dropout on every layer's output but the last (PyTorch's
+    /// `dropout` argument), active in training mode.
+    drop: Option<super::Dropout>,
 }
 
 /// A recurrent layer of Elman cells.
@@ -89,7 +92,16 @@ impl Recurrent {
             hidden,
             layers: out,
             steps: Vec::new(),
+            drop: None,
         })
+    }
+
+    /// Drops each layer's outputs but the last with probability `p` while
+    /// training (PyTorch's `dropout`, mimir's `LayerDropout`), masks drawn
+    /// from `seed`.
+    pub fn with_layer_dropout(mut self, p: f64, seed: u64) -> Result<Self> {
+        self.drop = Some(super::Dropout::new(p, seed)?);
+        Ok(self)
     }
 
     /// An Elman RNN.
@@ -224,6 +236,11 @@ impl Recurrent {
             } else {
                 tape.cat(&self.steps, 1)?
             };
+            if li + 1 < self.layers.len() {
+                if let Some(d) = &mut self.drop {
+                    seq = d.forward(tape, seq)?;
+                }
+            }
             last = (hs, cs);
         }
         Ok((seq, last.0, last.1))
@@ -239,5 +256,10 @@ impl<T: Float> Module<T> for Recurrent {
             .iter()
             .flat_map(|l| [l.w_ih, l.w_hh, l.b_ih, l.b_hh])
             .collect()
+    }
+    fn set_training(&mut self, on: bool) {
+        if let Some(d) = &mut self.drop {
+            <super::Dropout as Module<T>>::set_training(d, on);
+        }
     }
 }

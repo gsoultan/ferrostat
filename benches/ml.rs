@@ -478,6 +478,36 @@ fn main() {
 
     b.group("nn");
     {
+        // GCN and GAT over 100 000 nodes and 1 000 000 edges, 32 features.
+        use ferrostat::nn::{GatConv, GcnConv, Graph};
+        use ferrostat::tensor::{Tape, Tensor};
+        let mut rng = Rng::seed_from_u64(16);
+        let (n, e) = if cfg!(debug_assertions) {
+            (100, 1000)
+        } else {
+            (100_000, 1_000_000)
+        };
+        let src: Vec<usize> = (0..e).map(|_| rng.next_u64() as usize % n).collect();
+        let dst: Vec<usize> = (0..e).map(|_| rng.next_u64() as usize % n).collect();
+        let mut tape = Tape::<f32>::new();
+        let built = Graph::new(n, &src, &dst).and_then(|g| {
+            let gcn = GcnConv::new(&mut tape, 32, 32, &mut rng)?;
+            let gat = GatConv::new(&mut tape, 32, 8, 4, true, &mut rng)?;
+            let x = tape.param(Tensor::randn(&[n, 32], &mut rng)?)?;
+            Ok((g, gcn, gat, x))
+        });
+        if let Ok((g, gcn, mut gat, x)) = built {
+            b.run("gcn_gat_fwd_bwd_100k_nodes_1m_edges", e as u64, || {
+                tape.reset();
+                let h = gcn.convolve(&mut tape, &g, x)?;
+                let y = gat.convolve(&mut tape, &g, h)?;
+                let l = tape.mean_all(y)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+        }
+    }
+    {
         use ferrostat::nn::optim::Optimizer;
         use ferrostat::nn::{Cell, Module, Recurrent, TransformerBlock};
         use ferrostat::tensor::{Tape, Tensor};

@@ -42,11 +42,16 @@
 
 pub mod attention;
 pub mod checkpoint;
+pub mod layers;
 pub mod loss;
 pub mod optim;
 pub mod rnn;
 
 pub use attention::{MultiheadAttention, TransformerBlock};
+pub use layers::{
+    Conv1dLayer, Conv3dLayer, ConvTranspose1dLayer, GatConv, GcnConv, Graph, GroupNorm, Lora,
+    SageConv, Upsample,
+};
 pub use rnn::{Cell, Recurrent};
 
 use crate::error::{Result, StatError};

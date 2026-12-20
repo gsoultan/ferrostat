@@ -852,6 +852,8 @@ impl<T: Float> Tape<T> {
             Op::Gamma(alpha) => self.back_gamma(alpha, i, dy)?,
             Op::Fft { a, axis, kind } => self.back_fft(a, axis, kind, i, dy)?,
             Op::Checkpoint { f, at, n } => self.back_checkpoint(f, at, n, dy)?,
+            Op::Aggregate { x, w, at, e, heads } => self.back_aggregate(x, w, at, e, heads, dy)?,
+            Op::SegmentSum { v, at, e } => self.back_segment_sum(v, at, e, dy)?,
             op => self.back_linalg(op, i, dy)?,
         }
         Ok(())

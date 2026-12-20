@@ -644,6 +644,44 @@ fn checkpoint_vmap_and_scan_steps_never_allocate() {
 }
 
 #[test]
+fn graph_layer_and_group_norm_steps_never_allocate() {
+    use ferrostat::nn::{GatConv, GcnConv, Graph, GroupNorm, Module, SageConv, Upsample};
+    use ferrostat::tensor::{Tape, Tensor};
+    let mut rng = Rng::seed_from_u64(15);
+    let mut tape = Tape::<f32>::new();
+    let n = 64;
+    let src: Vec<usize> = (0..4 * n).map(|i| (i * 7 + 3) % n).collect();
+    let dst: Vec<usize> = (0..4 * n).map(|i| (i * 13 + 1) % n).collect();
+    let g = Graph::new(n, &src, &dst).unwrap();
+    let gcn = GcnConv::new(&mut tape, 8, 8, &mut rng).unwrap();
+    let mut sage = SageConv::new(&mut tape, 8, 8, &mut rng).unwrap();
+    let mut gat = GatConv::new(&mut tape, 8, 4, 2, true, &mut rng).unwrap();
+    let mut gn = GroupNorm::new(&mut tape, 2, 4).unwrap();
+    let x = tape
+        .param(Tensor::randn(&[n, 8], &mut rng).unwrap())
+        .unwrap();
+    let step =
+        |tape: &mut Tape<f32>, sage: &mut SageConv, gat: &mut GatConv, gn: &mut GroupNorm| {
+            tape.reset();
+            let a = gcn.convolve(tape, &g, x).unwrap();
+            let b = sage.convolve(tape, &g, a).unwrap();
+            let c = gat.convolve(tape, &g, b).unwrap();
+            let im = tape.reshape(c, &[4, 4, 4, 8]).unwrap();
+            let im = gn.forward(tape, im).unwrap();
+            let up = Upsample { factor: 2 }.forward(tape, im).unwrap();
+            let loss = tape.mean_all(up).unwrap();
+            tape.zero_grad();
+            tape.backward(loss).unwrap();
+        };
+    step(&mut tape, &mut sage, &mut gat, &mut gn);
+    step(&mut tape, &mut sage, &mut gat, &mut gn);
+    assert_eq!(
+        allocations(|| step(&mut tape, &mut sage, &mut gat, &mut gn)),
+        0
+    );
+}
+
+#[test]
 fn neural_network_training_steps_never_allocate() {
     use ferrostat::nn::optim::Optimizer;
     use ferrostat::nn::{
