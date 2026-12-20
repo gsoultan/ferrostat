@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased: derivative and function transforms (mimir parity, step 2c)
+
+- `tensor::Dual`, a dual number that is a `Float`: a `Tape<Dual<F>>`
+  runs every operation with tangents, giving forward mode and, through
+  `backward`, forward over reverse. Operations that compute through
+  `f64` (linear algebra, FFTs, `cumsum`, `logcumsumexp`, `var`, `fmod`,
+  `digamma`, batch norm, the samplers) return an error on duals rather
+  than drop the tangent; `exp2`, `log2`, `lgamma` and `erfinv` carry it.
+- `tensor::vjp`, `jvp`, `jacobian` (reverse mode, a backward pass per
+  row), `jacobian_fwd` (forward mode, a run per column), `hessian` and
+  `hvp` (forward over reverse), as `torch.autograd.functional` and JAX.
+- `Tape::backward_with` (a seeded backward pass, `y.backward(seed)`),
+  `clear_grads` and `requires_grad`.
+- `Tape::checkpoint`: runs a function on a scratch tape and again for
+  the gradient, keeping only its output (`torch.utils.checkpoint`).
+- `Tape::vmap` and `Tape::scan` (forward or reverse), mimir's `VMap` and
+  `Scan`, with gradients through every step.
+- Jacobian, JVP, VJP, Hessian and HVP match PyTorch 2.16 to 1e−12;
+  checkpointed, mapped and scanned training steps allocate nothing after
+  the first.
+
 ## Unreleased: linear algebra and Fourier transforms on the tape (mimir parity, step 2b)
 
 - Batched linear algebra with gradients, as `torch.linalg`: `solve`

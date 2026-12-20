@@ -5,8 +5,10 @@ mod fft;
 mod index;
 mod linalg;
 mod sample;
+mod transform;
 
 pub use conv::{Conv1d, Conv3d};
+pub use transform::CheckpointFn;
 
 use super::kernels::{self as k, ConvGeom};
 use super::{Float, Shape, Tensor, MAX_DIMS};
@@ -198,7 +200,7 @@ enum Binary {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Op<T> {
+enum Op<T: Float> {
     Leaf,
     Unary(Unary<T>, usize),
     Binary(Binary, usize, usize),
@@ -306,6 +308,13 @@ enum Op<T> {
         axis: usize,
         kind: fft::FftKind,
     },
+    /// `f` of the `n` inputs listed at `at` in `ids`, recomputed for the
+    /// gradient.
+    Checkpoint {
+        f: transform::CheckpointFn<T>,
+        at: usize,
+        n: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -339,6 +348,10 @@ pub struct Tape<T: Float = f32> {
     store: Vec<f64>,
     /// `f64` scratch for the linear algebra kernels.
     wide: Vec<f64>,
+    /// Values collected by `vmap` and `scan`.
+    batch: Vec<Var>,
+    /// The tape checkpointed functions run on.
+    sub: Option<Box<Tape<T>>>,
 }
 
 impl<T: Float> Default for Tape<T> {
@@ -349,6 +362,17 @@ impl<T: Float> Default for Tape<T> {
 
 fn bad(msg: &'static str) -> StatError {
     StatError::InvalidParameter(msg)
+}
+
+/// An error for a [`Dual`](super::Dual) element type in an operation that
+/// computes through `f64` and would drop the tangent.
+fn no_dual<T: Float>() -> Result<()> {
+    if T::DUAL {
+        return Err(bad(
+            "this operation does not carry dual tangents (forward mode)",
+        ));
+    }
+    Ok(())
 }
 
 fn mismatch(expected: usize, found: usize) -> StatError {
@@ -431,11 +455,14 @@ impl<T: Float> Unary<T> {
                     a * x
                 }
             }
-            Unary::Exp2 => T::from_f64(x.to_f64().exp2()),
-            Unary::Log2 => T::from_f64(x.to_f64().log2()),
-            Unary::Lgamma => T::from_f64(crate::special::ln_gamma(x.to_f64())),
-            Unary::Digamma => T::from_f64(digamma(x.to_f64())),
-            Unary::Erfinv => T::from_f64(erfinv(x.to_f64())),
+            Unary::Exp2 => x.lift(f64::exp2, |x| x.exp2() * std::f64::consts::LN_2),
+            Unary::Log2 => x.lift(f64::log2, |x| 1.0 / (x * std::f64::consts::LN_2)),
+            Unary::Lgamma => x.lift(crate::special::ln_gamma, digamma),
+            Unary::Digamma => x.lift(digamma, crate::special::trigamma),
+            Unary::Erfinv => x.lift(erfinv, |x| {
+                let y = erfinv(x);
+                0.5 * std::f64::consts::PI.sqrt() * (y * y).exp()
+            }),
         }
     }
 
@@ -495,7 +522,9 @@ impl<T: Float> Unary<T> {
             }
             Unary::Exp2 => y * T::from_f64(std::f64::consts::LN_2),
             Unary::Log2 => one / (x * T::from_f64(std::f64::consts::LN_2)),
-            Unary::Lgamma => T::from_f64(digamma(x.to_f64())),
+            Unary::Lgamma => x.lift(digamma, crate::special::trigamma),
+            // A dual's tangent here would need the tetragamma function:
+            // `digamma` refuses duals.
             Unary::Digamma => T::from_f64(crate::special::trigamma(x.to_f64())),
             Unary::Erfinv => T::from_f64(0.5 * std::f64::consts::PI.sqrt()) * (y * y).exp(),
         };
@@ -678,6 +707,8 @@ impl<T: Float> Tape<T> {
             consts: Vec::new(),
             store: Vec::new(),
             wide: Vec::new(),
+            batch: Vec::new(),
+            sub: None,
         }
     }
 
@@ -856,6 +887,12 @@ impl<T: Float> Tape<T> {
         self.nodes.get(v.0)?.grad.as_deref()
     }
 
+    /// Whether gradients flow into `v` (it depends on a parameter or a
+    /// leaf that requires a gradient).
+    pub fn requires_grad(&self, v: Var) -> bool {
+        self.nodes.get(v.0).is_some_and(|n| n.needs_grad)
+    }
+
     /// The parameters, in the order they were added.
     pub fn params(&self) -> impl Iterator<Item = Var> {
         (0..self.n_params).map(Var)
@@ -892,6 +929,29 @@ impl<T: Float> Tape<T> {
                 g.iter_mut().for_each(|v| *v = T::ZERO);
             }
         }
+    }
+
+    /// Drops every gradient, parameters' too, keeping the buffers (before
+    /// another `backward_with` on the same values).
+    pub fn clear_grads(&mut self) {
+        for n in &mut self.nodes {
+            if let Some(g) = n.grad.take() {
+                self.pool.push(g);
+            }
+        }
+    }
+
+    /// Drops every value, parameters included, keeping all buffers.
+    fn clear_all(&mut self) {
+        self.n_params = 0;
+        self.reset();
+    }
+
+    /// A leaf from raw values, with a gradient if `requires_grad`.
+    fn leaf_slice(&mut self, shape: Shape, data: &[T], requires_grad: bool) -> Result<Var> {
+        let mut buf = self.take_dirty(data.len())?;
+        buf.copy_from_slice(data);
+        Ok(self.push(shape, buf, Op::Leaf, requires_grad))
     }
 
     /// Drops every value but the parameters, keeping all buffers for
@@ -1042,6 +1102,7 @@ impl<T: Float> Tape<T> {
     /// integers (PyTorch's `digamma`); its gradient is the trigamma
     /// function.
     pub fn digamma(&mut self, a: Var) -> Result<Var> {
+        no_dual::<T>()?;
         self.unary(a, Unary::Digamma)
     }
     /// erf⁻¹(a): ±∞ at ±1, NaN outside [−1, 1] (PyTorch's `erfinv`).
@@ -1096,6 +1157,7 @@ impl<T: Float> Tape<T> {
     /// The remainder of `a / b` with the sign of `a` (C's `fmod`,
     /// PyTorch's `fmod`), broadcasting; NaN where `b` is 0.
     pub fn fmod(&mut self, a: Var, b: Var) -> Result<Var> {
+        no_dual::<T>()?;
         self.binary(a, b, Binary::Fmod)
     }
     /// 1 where `a = b`, else 0 (no gradient), broadcasting.
@@ -1521,6 +1583,7 @@ impl<T: Float> Tape<T> {
         fixed: Option<(&[f64], &[f64])>,
         batch: &mut [f64],
     ) -> Result<Var> {
+        no_dual::<T>()?;
         let s = self.shape_of(x)?;
         let (n, c) = match *s.dims() {
             [n, c, ..] => (n, c),
@@ -1784,13 +1847,30 @@ impl<T: Float> Tape<T> {
     /// of every leaf `v` that needs one (`loss` is usually a scalar; for a
     /// larger tensor this is the gradient of its sum).
     pub fn backward(&mut self, loss: Var) -> Result<()> {
+        self.backward_seeded(loss, None)
+    }
+
+    /// Back-propagates from `y` with gradient `seed` (shaped like `y`):
+    /// every leaf's gradient grows by the vector-Jacobian product
+    /// `seedᵀ·∂y/∂leaf` (PyTorch's `y.backward(seed)`).
+    pub fn backward_with(&mut self, y: Var, seed: &[T]) -> Result<()> {
+        self.backward_seeded(y, Some(seed))
+    }
+
+    fn backward_seeded(&mut self, loss: Var, seed: Option<&[T]>) -> Result<()> {
         let s = self.shape_of(loss)?;
         if !self.nodes[loss.0].needs_grad {
             return Err(bad("the loss does not depend on anything trainable"));
         }
-        let mut seed = self.take_dirty(s.numel())?;
-        seed.iter_mut().for_each(|v| *v = T::ONE);
-        self.acc(loss.0, seed);
+        if seed.is_some_and(|g| g.len() != s.numel()) {
+            return Err(mismatch(s.numel(), seed.map_or(0, <[T]>::len)));
+        }
+        let mut buf = self.take_dirty(s.numel())?;
+        match seed {
+            Some(g) => buf.copy_from_slice(g),
+            None => buf.iter_mut().for_each(|v| *v = T::ONE),
+        }
+        self.acc(loss.0, buf);
         for i in (0..=loss.0).rev() {
             if !self.nodes[i].needs_grad || matches!(self.nodes[i].op, Op::Leaf) {
                 continue;

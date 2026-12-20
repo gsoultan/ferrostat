@@ -2,7 +2,7 @@
 //! reparameterization gradient and Poisson counts (mimir's `RandGamma` and
 //! `RandPoisson`; PyTorch's `_standard_gamma` and `poisson`).
 
-use super::{Op, Tape, Var};
+use super::{no_dual, Op, Tape, Var};
 use crate::error::Result;
 use crate::random::Rng;
 use crate::special::stirling_mu;
@@ -121,6 +121,7 @@ impl<T: Float> Tape<T> {
     /// implicit reparameterization gradient: the derivative of the sample
     /// with its quantile held fixed.
     pub fn rand_gamma(&mut self, alpha: Var, seed: u64) -> Result<Var> {
+        no_dual::<T>()?;
         let s = self.shape_of(alpha)?;
         let mut out = self.take_dirty(s.numel())?;
         let mut rng = Rng::seed_from_u64(seed);
@@ -140,6 +141,7 @@ impl<T: Float> Tape<T> {
     /// `seed` (PyTorch's `poisson`), held as a value. A negative or NaN
     /// rate gives NaN. No gradient.
     pub fn rand_poisson(&mut self, rate: Var, seed: u64) -> Result<Var> {
+        no_dual::<T>()?;
         let s = self.shape_of(rate)?;
         let mut out = self.take_dirty(s.numel())?;
         let mut rng = Rng::seed_from_u64(seed);

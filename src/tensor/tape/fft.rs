@@ -11,7 +11,7 @@
 //! whatever the element type, lanes in parallel, and gradients are
 //! PyTorch's for the real views.
 
-use super::{bad, Op, Tape, Var};
+use super::{bad, no_dual, Op, Tape, Var};
 use crate::error::Result;
 use crate::tensor::{Float, Shape, MAX_DIMS};
 use std::f64::consts::PI;
@@ -319,6 +319,7 @@ impl<T: Float> Tape<T> {
     /// complex dimension `axis`, `X[k] = Σ x[j]·e^(−2πi·jk/n)` (PyTorch's
     /// `torch.fft.fft`).
     pub fn fft(&mut self, a: Var, axis: usize) -> Result<Var> {
+        no_dual::<T>()?;
         self.complex_transform(a, axis, FftKind::Forward)
     }
 
@@ -326,6 +327,7 @@ impl<T: Float> Tape<T> {
     /// complex dimension `axis`, `x[j] = Σ X[k]·e^(2πi·jk/n) / n`
     /// (PyTorch's `torch.fft.ifft`).
     pub fn ifft(&mut self, a: Var, axis: usize) -> Result<Var> {
+        no_dual::<T>()?;
         self.complex_transform(a, axis, FftKind::Inverse)
     }
 
@@ -364,6 +366,7 @@ impl<T: Float> Tape<T> {
     /// complex tensor (PyTorch's `torch.fft.rfft`): the others are their
     /// conjugates.
     pub fn rfft(&mut self, a: Var, axis: usize) -> Result<Var> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let d = sa.dims();
         if axis >= d.len() {
@@ -428,6 +431,7 @@ impl<T: Float> Tape<T> {
     /// parts of frequency 0 and, for an even `n`, `n/2` are ignored.
     /// `None` means `n = 2(m − 1)` for `m` frequencies.
     pub fn irfft(&mut self, a: Var, axis: usize, n: Option<usize>) -> Result<Var> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let cd = complex_dims(&sa)?;
         if axis >= cd.len() {

@@ -11,7 +11,7 @@
 
 use std::cmp::Ordering;
 
-use super::{bad, mismatch, Op, Tape, Var};
+use super::{bad, mismatch, no_dual, Op, Tape, Var};
 use crate::error::Result;
 use crate::tensor::kernels as k;
 use crate::tensor::{Float, Shape, MAX_DIMS};
@@ -584,6 +584,7 @@ impl<T: Float> Tape<T> {
 
     /// The running sums along `axis` (PyTorch's `cumsum`), added in `f64`.
     pub fn cumsum(&mut self, a: Var, axis: usize) -> Result<Var> {
+        no_dual::<T>()?;
         let sa = self.check_axis(a, axis)?;
         let (outer, n, inner) = sa.split_at_axis(axis);
         let mut out = self.take_dirty(sa.numel())?;
@@ -605,6 +606,7 @@ impl<T: Float> Tape<T> {
     /// `ln Σ_{j ≤ i} e^{a_j}` along `axis` (PyTorch's `logcumsumexp`),
     /// without overflow.
     pub fn logcumsumexp(&mut self, a: Var, axis: usize) -> Result<Var> {
+        no_dual::<T>()?;
         let sa = self.check_axis(a, axis)?;
         let (outer, n, inner) = sa.split_at_axis(axis);
         let mut out = self.take_dirty(sa.numel())?;
@@ -626,6 +628,7 @@ impl<T: Float> Tape<T> {
     /// The sample variance along `axis`, dividing by `n − 1` (PyTorch's
     /// `var`): NaN for one element.
     pub fn var(&mut self, a: Var, axis: usize, keepdim: bool) -> Result<Var> {
+        no_dual::<T>()?;
         let sa = self.check_axis(a, axis)?;
         let (outer, n, inner) = sa.split_at_axis(axis);
         let so = sa.with_axis(axis, keepdim.then_some(1))?;
@@ -848,6 +851,7 @@ impl<T: Float> Tape<T> {
             Op::Conv3d(x, w, p) => self.back_conv3d(x, w, p, dy)?,
             Op::Gamma(alpha) => self.back_gamma(alpha, i, dy)?,
             Op::Fft { a, axis, kind } => self.back_fft(a, axis, kind, i, dy)?,
+            Op::Checkpoint { f, at, n } => self.back_checkpoint(f, at, n, dy)?,
             op => self.back_linalg(op, i, dy)?,
         }
         Ok(())

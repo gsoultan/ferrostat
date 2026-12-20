@@ -8,7 +8,7 @@
 //! into one packed value, of which each result is a part, so the backward
 //! pass sees every result's gradient at once.
 
-use super::{bad, MatMulDims, Op, Tape, Var};
+use super::{bad, no_dual, MatMulDims, Op, Tape, Var};
 use crate::error::Result;
 use crate::tensor::dense;
 use crate::tensor::{Float, Shape, MAX_DIMS};
@@ -209,6 +209,7 @@ impl<T: Float> Tape<T> {
     /// dimensions broadcasting (PyTorch's `linalg.solve`), by LU with
     /// partial pivoting. A singular `a` is an error.
     pub fn solve(&mut self, a: Var, b: Var) -> Result<Var> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let sb = self.shape_of(b)?;
         let (_, n) = square(&sa)?;
@@ -251,6 +252,7 @@ impl<T: Float> Tape<T> {
     /// broadcasting (PyTorch's `linalg.solve_triangular`). A zero on the
     /// diagonal is an error; `a`'s gradient is triangular too.
     pub fn triangular_solve(&mut self, a: Var, b: Var, upper: bool) -> Result<Var> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let sb = self.shape_of(b)?;
         let (_, n) = square(&sa)?;
@@ -298,6 +300,7 @@ impl<T: Float> Tape<T> {
     /// (PyTorch's `linalg.cholesky`); not positive definite is an error.
     /// The gradient is symmetric.
     pub fn cholesky(&mut self, a: Var) -> Result<Var> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let (nb, n) = square(&sa)?;
         let mut out = self.take_dirty(sa.numel())?;
@@ -324,6 +327,7 @@ impl<T: Float> Tape<T> {
     /// The inverse of each square matrix of `a` (PyTorch's `linalg.inv`);
     /// a singular matrix is an error.
     pub fn inv(&mut self, a: Var) -> Result<Var> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let (nb, n) = square(&sa)?;
         let mut out = self.take_dirty(sa.numel())?;
@@ -356,6 +360,7 @@ impl<T: Float> Tape<T> {
     /// `linalg.det`), from an LU factorization. The gradient of a singular
     /// matrix's determinant is an error.
     pub fn det(&mut self, a: Var) -> Result<Var> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let (nb, n) = square(&sa)?;
         let so = with_tail(&sa, &[])?;
@@ -381,6 +386,7 @@ impl<T: Float> Tape<T> {
     /// singular matrix has sign 0 and `−∞`. The gradient flows through
     /// the logs; that of a singular matrix is an error.
     pub fn slogdet(&mut self, a: Var) -> Result<(Var, Var)> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let (nb, n) = square(&sa)?;
         let so = with_tail(&sa, &[])?;
@@ -436,6 +442,7 @@ impl<T: Float> Tape<T> {
     /// Householder reflections with LAPACK's signs on `R`'s diagonal. The
     /// gradient needs the first `k` columns of each matrix independent.
     pub fn qr(&mut self, a: Var) -> Result<(Var, Var)> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let (nb, m, n) = mats(&sa)?;
         let k = m.min(n);
@@ -494,6 +501,7 @@ impl<T: Float> Tape<T> {
     /// The gradient is symmetric; that through the vectors of a repeated
     /// eigenvalue is not defined (infinite or NaN, as in PyTorch).
     pub fn eigh(&mut self, a: Var) -> Result<(Var, Var)> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let (nb, n) = square(&sa)?;
         let (sw, sv) = (with_tail(&sa, &[n])?, sa);
@@ -545,6 +553,7 @@ impl<T: Float> Tape<T> {
     /// Jacobi rotations. Each left singular vector's first element at
     /// least half its largest is positive, its right one following.
     pub fn svd(&mut self, a: Var) -> Result<(Var, Var, Var)> {
+        no_dual::<T>()?;
         let sa = self.shape_of(a)?;
         let (nb, m, n) = mats(&sa)?;
         let k = m.min(n);

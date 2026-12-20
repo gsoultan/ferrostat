@@ -601,6 +601,49 @@ fn linear_algebra_and_fourier_steps_never_allocate() {
 }
 
 #[test]
+fn checkpoint_vmap_and_scan_steps_never_allocate() {
+    use ferrostat::tensor::{Tape, Tensor, Var};
+    fn block(t: &mut Tape<f32>, v: &[Var]) -> ferrostat::Result<Var> {
+        let h = t.matmul(v[0], v[1])?;
+        t.tanh(h)
+    }
+    let mut rng = Rng::seed_from_u64(14);
+    let mut tape = Tape::<f32>::new();
+    let w = tape
+        .param(Tensor::randn(&[8, 8], &mut rng).unwrap())
+        .unwrap();
+    let x = tape
+        .param(Tensor::randn(&[6, 8], &mut rng).unwrap())
+        .unwrap();
+    let step = |tape: &mut Tape<f32>| {
+        tape.reset();
+        let c = tape.checkpoint(block, &[x, w]).unwrap();
+        let m = tape
+            .vmap(&[c], 0, |t, r| {
+                let e = t.exp(r[0])?;
+                t.sum_all(e)
+            })
+            .unwrap();
+        let h0 = tape.input_fn(&[8], |_| 0.0).unwrap();
+        let (h, _) = tape
+            .scan(h0, &[x], 0, true, |t, h, xt| {
+                let s = t.add(h, xt[0])?;
+                let n = t.tanh(s)?;
+                Ok((n, n))
+            })
+            .unwrap();
+        let a = tape.sum_all(m).unwrap();
+        let b = tape.sum_all(h).unwrap();
+        let loss = tape.add(a, b).unwrap();
+        tape.zero_grad();
+        tape.backward(loss).unwrap();
+    };
+    step(&mut tape);
+    step(&mut tape);
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}
+
+#[test]
 fn neural_network_training_steps_never_allocate() {
     use ferrostat::nn::optim::Optimizer;
     use ferrostat::nn::{
