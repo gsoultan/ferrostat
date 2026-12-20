@@ -503,6 +503,57 @@ fn training_steps_on_a_tape_never_allocate() {
 }
 
 #[test]
+fn indexing_ordering_and_convolution_steps_never_allocate() {
+    use ferrostat::tensor::{Conv1d, Conv3d, Tape, Tensor};
+    let mut rng = Rng::seed_from_u64(9);
+    let mut tape = Tape::<f32>::new();
+    let w = tape
+        .param(Tensor::randn(&[8, 16], &mut rng).unwrap())
+        .unwrap();
+    let k1 = tape
+        .param(Tensor::randn(&[4, 2, 3], &mut rng).unwrap())
+        .unwrap();
+    let k3 = tape
+        .param(Tensor::randn(&[2, 1, 2, 2, 2], &mut rng).unwrap())
+        .unwrap();
+    let step = |tape: &mut Tape<f32>| {
+        tape.reset();
+        let (s, p) = tape.sort(w, 1, true).unwrap();
+        let (t, _) = tape.topk(s, 4, 1, true).unwrap();
+        let g = tape.gather(w, 1, p).unwrap();
+        let c = tape.cumsum(g, 1).unwrap();
+        let l = tape.logcumsumexp(c, 0).unwrap();
+        let (m, _) = tape.cummax(l, 1).unwrap();
+        let e = tape.exp2(m).unwrap();
+        let cond = tape.greater(e, w).unwrap();
+        let wh = tape.where_(cond, w, g).unwrap();
+        let pd = tape.pad(wh, &[(1, 1), (2, 0)], 0.0).unwrap();
+        let fl = tape.flip(pd, &[1]).unwrap();
+        let sl = tape.slice(fl, &[(1, 9), (0, 16)]).unwrap();
+        let un = tape.unfold(sl, 1, 4, 4).unwrap();
+        let v = tape.var(un, 2, false).unwrap();
+        let mn = tape.min(v, 1, false).unwrap();
+        let x1 = tape.reshape(w, &[4, 2, 16]).unwrap();
+        let c1 = tape.conv1d(x1, k1, Conv1d::new(1, 1)).unwrap();
+        let x3 = tape.reshape(w, &[1, 1, 2, 4, 16]).unwrap();
+        let c3 = tape.conv3d(x3, k3, Conv3d::new(1, 1)).unwrap();
+        let st = tape.stack(&[t, t], 0).unwrap();
+        let a = tape.sum_all(mn).unwrap();
+        let b = tape.mean_all(c1).unwrap();
+        let c = tape.mean_all(c3).unwrap();
+        let d = tape.mean_all(st).unwrap();
+        let ab = tape.add(a, b).unwrap();
+        let cd = tape.add(c, d).unwrap();
+        let loss = tape.add(ab, cd).unwrap();
+        tape.zero_grad();
+        tape.backward(loss).unwrap();
+    };
+    step(&mut tape);
+    step(&mut tape);
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}
+
+#[test]
 fn neural_network_training_steps_never_allocate() {
     use ferrostat::nn::optim::Optimizer;
     use ferrostat::nn::{

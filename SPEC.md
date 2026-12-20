@@ -152,7 +152,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Recommendations: ALS matrix factorization (Hu–Koren–Volinsky implicit feedback; weighted-λ ratings).
 - [x] Association rules: Apriori with support, confidence and lift.
 - [x] Forecasting: damped Holt–Winters, Croston (SBA, TSB), a global gradient-boosted forecaster with known-ahead inputs and holiday events, hierarchical reconciliation (bottom-up, OLS, structural WLS, MinT).
-- [x] Tensors and autograd: f32/f64 tensors up to 6-D, a tape with pooled buffers, broadcasting element-wise ops, batched matmul, reductions, softmax, shape ops, embedding lookup, fused cross-entropy, layer norm, conv2d, pooling.
+- [x] Tensors and autograd: f32/f64 tensors up to 6-D, a tape with pooled buffers, broadcasting element-wise ops, batched matmul, reductions, softmax, shape ops, gather/scatter, sort/top-k, cumulative ops, `where`, embedding lookup, fused cross-entropy, layer norm, conv1d/2d/3d, pooling, Gamma and Poisson draws.
 - [x] Neural networks: linear, convolution, embedding, layer/RMS/batch norm, dropout, RNN/LSTM/GRU, multi-head attention and transformer blocks; 15 losses; 10 optimizers with PyTorch's update rules and gradient clipping; learning-rate schedules; parameter checkpoints.
 - [x] Vision: ResNet-18/34/50, MobileNetV2, ViT, U-Net, a CenterNet-style detector, box utilities (IoU, NMS, GIoU loss, mAP), mean IoU.
 - [x] Audio: FFT of any length, WAV in and out, resampling, spectrogram, mel filterbank, log mel spectrogram, MFCC, a CNN sound classifier.

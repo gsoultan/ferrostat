@@ -41,7 +41,7 @@ mod laplace;
 mod lognormal;
 mod mvn;
 pub(crate) mod normal;
-mod poisson;
+pub(crate) mod poisson;
 mod student_t;
 mod studentized_range;
 mod uniform;

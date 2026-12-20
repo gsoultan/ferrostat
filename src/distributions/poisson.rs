@@ -117,7 +117,7 @@ impl Discrete for Poisson {
 /// Exact Poisson sampling. Large means are reduced with the gamma/binomial
 /// recursion of Ahrens and Dieter: the `m`-th arrival time of a unit-rate
 /// Poisson process is `Gamma(m)`. Small means use Knuth's product method.
-fn sample_poisson(rng: &mut Rng, mut lambda: f64) -> u64 {
+pub(crate) fn sample_poisson(rng: &mut Rng, mut lambda: f64) -> u64 {
     if lambda > 1e15 {
         // Far beyond where the recursion's integer counts stay exact (and,
         // above 2⁶⁴, where it would never shrink λ). The normal limit is

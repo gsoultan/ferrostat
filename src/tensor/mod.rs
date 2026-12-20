@@ -30,7 +30,7 @@
 mod kernels;
 mod tape;
 
-pub use tape::{Conv2d, Pool2d, Tape, Var};
+pub use tape::{Conv1d, Conv2d, Conv3d, Pool2d, Tape, Var};
 
 use crate::error::{Result, StatError};
 use crate::random::Rng;

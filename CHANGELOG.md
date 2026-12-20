@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased: more tensor operations (mimir parity, step 2a)
+
+- Indexing on the tape: `gather`, `scatter`, `scatter_add`, `slice`,
+  `slice_scatter`, `pad`, `flip`, `unfold`, `stack`, `split`, `squeeze`,
+  `unsqueeze` and `flatten`, with PyTorch's rules (the last of repeated
+  scatter positions lands; indices are whole numbers held as values and
+  checked, so a bad one is an error).
+- Ordering: `sort`, `argsort` and `topk` (stable, NaN above every number,
+  −0 equal to +0), `argmax` (first on a tie, NaN largest) and `cummax`;
+  the values' gradients flow back to their positions.
+- Running and reducing: `cumsum` (added in `f64`), `logcumsumexp` (no
+  overflow, no NaN gradient from leading −∞), `var` (sample variance) and
+  `min`.
+- `where_`, `fmod` and the comparisons `equal`, `less` and `greater`.
+- New element-wise functions: `exp2`, `log2`, `lgamma`, `digamma` and
+  `erfinv`, with gradients (digamma's from a new `special::trigamma`,
+  within 4e−15 of mpmath).
+- `conv1d`, `conv_transpose1d` (`Conv1d` settings) and `conv3d` (`Conv3d`
+  settings), with groups, stride, padding and dilation.
+- `rand_gamma` (Gamma samples with the implicit reparameterization
+  gradient, within 2e−13 of mpmath) and `rand_poisson`.
+- Every value and gradient matches PyTorch 2.16 in `f64` to 1e−12, and a
+  training step through all of them allocates nothing after the first.
+
 ## Unreleased: missing values, categories and XGBoost models in trees (mimir parity)
 
 - Trees, forests and boosting read NaN as a missing value: each split

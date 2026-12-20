@@ -1,5 +1,11 @@
 //! The tape: eager operations recorded for reverse-mode differentiation.
 
+mod conv;
+mod index;
+mod sample;
+
+pub use conv::{Conv1d, Conv3d};
+
 use super::kernels::{self as k, ConvGeom};
 use super::{Float, Shape, Tensor, MAX_DIMS};
 use crate::error::{Result, StatError};
@@ -112,6 +118,11 @@ enum Unary<T> {
     Scale(T),
     Shift(T),
     LeakyRelu(T),
+    Exp2,
+    Log2,
+    Lgamma,
+    Digamma,
+    Erfinv,
 }
 
 /// Expands `$call!(variant)` for the variant of `$u`, so each kernel is
@@ -141,6 +152,11 @@ macro_rules! each_unary {
             Unary::Scale(c) => $call!(Unary::Scale(c)),
             Unary::Shift(c) => $call!(Unary::Shift(c)),
             Unary::LeakyRelu(c) => $call!(Unary::LeakyRelu(c)),
+            Unary::Exp2 => $call!(Unary::Exp2),
+            Unary::Log2 => $call!(Unary::Log2),
+            Unary::Lgamma => $call!(Unary::Lgamma),
+            Unary::Digamma => $call!(Unary::Digamma),
+            Unary::Erfinv => $call!(Unary::Erfinv),
         }
     };
 }
@@ -156,6 +172,10 @@ macro_rules! each_binary {
             Binary::Maximum => $call!(Binary::Maximum),
             Binary::Minimum => $call!(Binary::Minimum),
             Binary::Pow => $call!(Binary::Pow),
+            Binary::Fmod => $call!(Binary::Fmod),
+            Binary::Equal => $call!(Binary::Equal),
+            Binary::Less => $call!(Binary::Less),
+            Binary::Greater => $call!(Binary::Greater),
         }
     };
 }
@@ -169,6 +189,10 @@ enum Binary {
     Maximum,
     Minimum,
     Pow,
+    Fmod,
+    Equal,
+    Less,
+    Greater,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -220,6 +244,32 @@ enum Op<T> {
     ConvT(usize, usize, Conv2d),
     MaxPool(usize, usize),
     AvgPool(usize, Pool2d),
+    /// Element `o` is element `ids[at + o]` of `a`.
+    Gather {
+        a: usize,
+        at: usize,
+    },
+    /// A copy of `a` with element `o` of `src` written (or added) at
+    /// `ids[at + o]`.
+    Scatter {
+        a: usize,
+        src: usize,
+        at: usize,
+        add: bool,
+    },
+    /// `x` where `c` is not 0, else `y`.
+    Where {
+        c: usize,
+        x: usize,
+        y: usize,
+    },
+    CumSum(usize, usize),
+    LogCumSumExp(usize, usize),
+    Var(usize, usize),
+    Min(usize, usize),
+    Conv3d(usize, usize, Conv3d),
+    /// Gamma samples drawn for the shapes in `.0`.
+    Gamma(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +323,30 @@ fn sigmoid<T: Float>(x: T) -> T {
     }
 }
 
+/// ψ(x) with mimir's (and PyTorch's) values at the poles: −∞ at +0, +∞
+/// at −0, NaN at the negative integers.
+fn digamma(x: f64) -> f64 {
+    if x == 0.0 {
+        return if x.is_sign_positive() {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    crate::special::digamma(x)
+}
+
+/// erf⁻¹(x): ±∞ at ±1, NaN outside [−1, 1].
+fn erfinv(x: f64) -> f64 {
+    if x == 1.0 {
+        return f64::INFINITY;
+    }
+    if x == -1.0 {
+        return f64::NEG_INFINITY;
+    }
+    crate::special::erf_inv(x).unwrap_or(f64::NAN)
+}
+
 /// `1/√(2π)`.
 const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 
@@ -316,6 +390,11 @@ impl<T: Float> Unary<T> {
                     a * x
                 }
             }
+            Unary::Exp2 => T::from_f64(x.to_f64().exp2()),
+            Unary::Log2 => T::from_f64(x.to_f64().log2()),
+            Unary::Lgamma => T::from_f64(crate::special::ln_gamma(x.to_f64())),
+            Unary::Digamma => T::from_f64(digamma(x.to_f64())),
+            Unary::Erfinv => T::from_f64(erfinv(x.to_f64())),
         }
     }
 
@@ -373,6 +452,11 @@ impl<T: Float> Unary<T> {
                     a
                 }
             }
+            Unary::Exp2 => y * T::from_f64(std::f64::consts::LN_2),
+            Unary::Log2 => one / (x * T::from_f64(std::f64::consts::LN_2)),
+            Unary::Lgamma => T::from_f64(digamma(x.to_f64())),
+            Unary::Digamma => T::from_f64(crate::special::trigamma(x.to_f64())),
+            Unary::Erfinv => T::from_f64(0.5 * std::f64::consts::PI.sqrt()) * (y * y).exp(),
         };
         dy * d
     }
@@ -400,7 +484,21 @@ impl Binary {
                 }
             }
             Binary::Pow => a.powf(b),
+            // fmod is exact, so the f64 remainder is the T one.
+            Binary::Fmod => T::from_f64(a.to_f64() % b.to_f64()),
+            Binary::Equal => flag(a == b),
+            Binary::Less => flag(a < b),
+            Binary::Greater => flag(a > b),
         }
+    }
+}
+
+/// 1 or 0.
+fn flag<T: Float>(on: bool) -> T {
+    if on {
+        T::ONE
+    } else {
+        T::ZERO
     }
 }
 
@@ -883,6 +981,29 @@ impl<T: Float> Tape<T> {
     pub fn shift(&mut self, a: Var, c: T) -> Result<Var> {
         self.unary(a, Unary::Shift(c))
     }
+    /// `2ᵃ`.
+    pub fn exp2(&mut self, a: Var) -> Result<Var> {
+        self.unary(a, Unary::Exp2)
+    }
+    /// `log₂ a`.
+    pub fn log2(&mut self, a: Var) -> Result<Var> {
+        self.unary(a, Unary::Log2)
+    }
+    /// `ln |Γ(a)|`, `+∞` at zero and the negative integers (PyTorch's
+    /// `lgamma`); its gradient is ψ.
+    pub fn lgamma(&mut self, a: Var) -> Result<Var> {
+        self.unary(a, Unary::Lgamma)
+    }
+    /// ψ(a), the derivative of `ln Γ`: −∞ at +0, NaN at the negative
+    /// integers (PyTorch's `digamma`); its gradient is the trigamma
+    /// function.
+    pub fn digamma(&mut self, a: Var) -> Result<Var> {
+        self.unary(a, Unary::Digamma)
+    }
+    /// erf⁻¹(a): ±∞ at ±1, NaN outside [−1, 1] (PyTorch's `erfinv`).
+    pub fn erfinv(&mut self, a: Var) -> Result<Var> {
+        self.unary(a, Unary::Erfinv)
+    }
 
     fn binary(&mut self, a: Var, b: Var, op: Binary) -> Result<Var> {
         let (sa, sb) = (self.shape_of(a)?, self.shape_of(b)?);
@@ -895,7 +1016,8 @@ impl<T: Float> Tape<T> {
             };
         }
         each_binary!(op, fwd);
-        let ng = self.nodes[a.0].needs_grad || self.nodes[b.0].needs_grad;
+        let cmp = matches!(op, Binary::Equal | Binary::Less | Binary::Greater);
+        let ng = !cmp && (self.nodes[a.0].needs_grad || self.nodes[b.0].needs_grad);
         Ok(self.push(so, out, Op::Binary(op, a.0, b.0), ng))
     }
 
@@ -926,6 +1048,23 @@ impl<T: Float> Tape<T> {
     /// `aᵇ`, broadcasting.
     pub fn pow(&mut self, a: Var, b: Var) -> Result<Var> {
         self.binary(a, b, Binary::Pow)
+    }
+    /// The remainder of `a / b` with the sign of `a` (C's `fmod`,
+    /// PyTorch's `fmod`), broadcasting; NaN where `b` is 0.
+    pub fn fmod(&mut self, a: Var, b: Var) -> Result<Var> {
+        self.binary(a, b, Binary::Fmod)
+    }
+    /// 1 where `a = b`, else 0 (no gradient), broadcasting.
+    pub fn equal(&mut self, a: Var, b: Var) -> Result<Var> {
+        self.binary(a, b, Binary::Equal)
+    }
+    /// 1 where `a < b`, else 0 (no gradient), broadcasting.
+    pub fn less(&mut self, a: Var, b: Var) -> Result<Var> {
+        self.binary(a, b, Binary::Less)
+    }
+    /// 1 where `a > b`, else 0 (no gradient), broadcasting.
+    pub fn greater(&mut self, a: Var, b: Var) -> Result<Var> {
+        self.binary(a, b, Binary::Greater)
     }
 
     // ----- products ------------------------------------------------------
@@ -1660,7 +1799,9 @@ impl<T: Float> Tape<T> {
                     | Unary::Sqrt
                     | Unary::Recip
                     | Unary::Tanh
-                    | Unary::Sigmoid => each_unary!(u, from_y),
+                    | Unary::Sigmoid
+                    | Unary::Exp2
+                    | Unary::Erfinv => each_unary!(u, from_y),
                     Unary::Neg | Unary::Scale(_) | Unary::Shift(_) => each_unary!(u, from_d),
                     _ => each_unary!(u, from_x),
                 }
@@ -1774,7 +1915,12 @@ impl<T: Float> Tape<T> {
                 let mut at = 0;
                 for li in links..links + len {
                     let p = self.links[li];
-                    let plen = self.shape(p).dims()[axis];
+                    // A stacked part has no `axis`: its length there is 1.
+                    let plen = self
+                        .shape(p)
+                        .numel()
+                        .checked_div(outer * inner)
+                        .unwrap_or(0);
                     if self.ng(p) {
                         let mut g = self.take_dirty(outer * plen * inner)?;
                         for o in 0..outer {
@@ -1938,6 +2084,7 @@ impl<T: Float> Tape<T> {
                 k::avg_pool_back(dy, n * c, &geo, &mut g);
                 self.acc(x, g);
             }
+            op => self.back_more(op, i, so, dy)?,
         }
         Ok(())
     }
@@ -2001,6 +2148,20 @@ impl<T: Float> Tape<T> {
                     (Binary::Pow, _) => {
                         k::broadcast(xa, &sa, xb, &sb, &mut tmp, &so, |u, _| u.ln());
                         k::zip3_map(dy, y, &tmp, &mut full, |d, yv, l| d * yv * l);
+                    }
+                    (Binary::Fmod, 0) => full.copy_from_slice(dy),
+                    (Binary::Fmod, _) => {
+                        // a − trunc(a/b)·b: −trunc(a/b) with respect to b.
+                        // The quotient from the exact remainder: u / v itself
+                        // can round up to the next whole number.
+                        k::broadcast(xa, &sa, xb, &sb, &mut tmp, &so, |u, v| {
+                            let (u, v) = (u.to_f64(), v.to_f64());
+                            T::from_f64(-((u - u % v) / v).round())
+                        });
+                        k::zip_map(dy, &tmp, &mut full, |d, m| d * m);
+                    }
+                    (Binary::Equal | Binary::Less | Binary::Greater, _) => {
+                        full.iter_mut().for_each(|v| *v = T::ZERO);
                     }
                 }
             }

@@ -379,6 +379,37 @@ fn main() {
                 tape.backward(l)
             });
         }
+        // A 3-D conv forward and backward: 8 volumes 4×16×32×32, 8 filters.
+        let mut tape = Tape::<f32>::new();
+        let k3 = tape.param(
+            Tensor::randn(&[8, 4, 3, 3, 3], &mut rng).unwrap_or_else(|_| Tensor::scalar(0.0)),
+        );
+        let vol = Tensor::<f32>::randn(&[8, 4, 16, 32, 32], &mut rng);
+        if let (Ok(k3), Ok(vol)) = (k3, vol) {
+            b.run("conv3d_fwd_bwd_8x4x16x32x32_8", 8, || {
+                tape.reset();
+                let iv = tape.input(&vol)?;
+                let c = tape.conv3d(iv, k3, ferrostat::tensor::Conv3d::new(1, 1))?;
+                let l = tape.mean_all(c)?;
+                tape.backward(l)
+            });
+        }
+        // Sort and top-k with gradients over 1024 rows of 1024.
+        let mut tape = Tape::<f32>::new();
+        let rows = Tensor::<f32>::randn(&[1024, 1024], &mut rng).and_then(|t| tape.param(t));
+        if let Ok(w) = rows {
+            b.run("sort_topk_fwd_bwd_1024x1024", 1 << 20, || {
+                tape.reset();
+                let (s, _) = tape.sort(w, 1, false)?;
+                let (t, _) = tape.topk(w, 32, 1, true)?;
+                let a = tape.cumsum(s, 1)?;
+                let a = tape.mean_all(a)?;
+                let t = tape.mean_all(t)?;
+                let l = tape.add(a, t)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+        }
     }
 
     b.group("nn");

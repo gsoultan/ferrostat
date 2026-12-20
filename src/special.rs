@@ -300,6 +300,54 @@ pub fn digamma(x: f64) -> f64 {
     result + x.ln() - 0.5 * inv - series
 }
 
+/// The trigamma function ψ′(x), the derivative of [`digamma`].
+///
+/// Returns `+inf` at the poles (zero and negative integers) and `NaN` for
+/// NaN input.
+pub fn trigamma(x: f64) -> f64 {
+    if x.is_nan() || x == f64::NEG_INFINITY {
+        return f64::NAN;
+    }
+    if x <= 0.0 && x == x.floor() {
+        return f64::INFINITY;
+    }
+    if x == f64::INFINITY {
+        return 0.0;
+    }
+    if x < 0.0 {
+        // Reflection: ψ′(1 − x) + ψ′(x) = π² / sin²(πx).
+        let s = sin_pi(x);
+        return PI * PI / (s * s) - trigamma(1.0 - x);
+    }
+    if x < 1e-8 {
+        // ψ′(x) = 1/x² + π²/6 + O(x).
+        return 1.0 / (x * x) + PI * PI / 6.0;
+    }
+    let mut x = x;
+    let mut result = 0.0;
+    // ψ′(x) = ψ′(x + 1) + 1/x² moves x into the asymptotic range.
+    while x < 12.0 {
+        result += 1.0 / (x * x);
+        x += 1.0;
+    }
+    let inv = 1.0 / x;
+    let inv2 = inv * inv;
+    // 1/x + 1/(2x²) + Σ B₂ₖ / x^(2k+1).
+    let series = inv
+        * inv2
+        * (1.0 / 6.0
+            - inv2
+                * (1.0 / 30.0
+                    - inv2
+                        * (1.0 / 42.0
+                            - inv2
+                                * (1.0 / 30.0
+                                    - inv2
+                                        * (5.0 / 66.0
+                                            - inv2 * (691.0 / 2730.0 - inv2 * 7.0 / 6.0))))));
+    result + inv + 0.5 * inv2 + series
+}
+
 /// `n!` as `f64`. Exact (correctly rounded) up to `170!`, `+inf` beyond.
 pub fn factorial(n: u64) -> f64 {
     if n > 170 {
@@ -390,6 +438,40 @@ mod tests {
 
     fn close(a: f64, b: f64, rel: f64) -> bool {
         (a - b).abs() <= rel * b.abs().max(1e-300) || (a - b).abs() < 1e-300
+    }
+
+    #[test]
+    fn trigamma_matches_mpmath() {
+        // mpmath psi(1, x) at 40 digits.
+        let cases = [
+            (1e-9, 9.999999999999999e+17),
+            (0.001, 1000001.6425331958),
+            (0.5, 4.934802200544679),
+            (1.0, 1.6449340668482264),
+            (1.4616, 0.9677007114650835),
+            (2.0, 0.6449340668482264),
+            (3.7, 0.3100378576700383),
+            (9.99, 0.10527695014824179),
+            (12.0, 0.08690187287176838),
+            (25.5, 0.03999466964956292),
+            (100.0, 0.010050166663333571),
+            (1e6, 1.0000005000001667e-06),
+            (-0.5, 8.934802200544679),
+            (-1.3, 14.53687624413708),
+            (-7.25, 19.61035453929327),
+            (-20.9, 103.30911863492001),
+        ];
+        for (x, want) in cases {
+            let got = trigamma(x);
+            assert!(
+                close(got, want, 4e-15),
+                "trigamma({x}) = {got}, want {want}"
+            );
+        }
+        assert_eq!(trigamma(0.0), f64::INFINITY);
+        assert_eq!(trigamma(-3.0), f64::INFINITY);
+        assert_eq!(trigamma(f64::INFINITY), 0.0);
+        assert!(trigamma(f64::NAN).is_nan());
     }
 
     #[test]
