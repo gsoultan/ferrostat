@@ -476,6 +476,45 @@ fn main() {
         }
     }
 
+    b.group("quant");
+    {
+        // Products by block-quantized weights, mimir's BenchmarkQMatMul
+        // sizes: a decoding step (one row) and a prompt (64 rows).
+        use ferrostat::tensor::quant::{qmatmul, QMatrix, QScratch, QType};
+        let mut rng = Rng::seed_from_u64(17);
+        let (n, k) = if cfg!(debug_assertions) {
+            (64, 256)
+        } else {
+            (2048, 2048)
+        };
+        let w: Vec<f32> = (0..n * k).map(|_| rng.next_f64() as f32 - 0.5).collect();
+        let x: Vec<f32> = (0..64 * k).map(|_| rng.next_f64() as f32 - 0.5).collect();
+        let mut out = vec![0.0f32; 64 * n];
+        let mut scratch = QScratch::new();
+        for (qt, name) in [
+            (QType::Q8_0, "q8_0"),
+            (QType::Q4K, "q4_K"),
+            (QType::Q6K, "q6_K"),
+        ] {
+            if let Ok(q) = QMatrix::quantize(qt, &w, n, k) {
+                b.run(
+                    &format!("qmatmul_{name}_1x2048x2048"),
+                    (n * k) as u64,
+                    || qmatmul(&x[..k], 1, &q, &mut out[..n], &mut scratch),
+                );
+                b.run(
+                    &format!("qmatmul_{name}_64x2048x2048"),
+                    (64 * n * k) as u64,
+                    || qmatmul(&x, 64, &q, &mut out, &mut scratch),
+                );
+            }
+        }
+        let mut bytes = vec![0u8; QType::Q4K.bytes(n * k).unwrap_or(0)];
+        b.run("quantize_q4_K_4m", (n * k) as u64, || {
+            ferrostat::tensor::quant::quantize(QType::Q4K, &w, &mut bytes)
+        });
+    }
+
     b.group("nn");
     {
         // GCN and GAT over 100 000 nodes and 1 000 000 edges, 32 features.

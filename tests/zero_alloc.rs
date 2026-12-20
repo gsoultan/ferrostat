@@ -1063,3 +1063,36 @@ fn tukey_mcnemar_fisher_rxc_type3_never_allocate() {
     let _ = run(&mut ws);
     assert_eq!(allocations(|| run(&mut ws)), 0);
 }
+
+#[test]
+fn half_and_quantized_kernels_never_allocate() {
+    use ferrostat::tensor::half::{self, Bf16, F16};
+    use ferrostat::tensor::quant::{self, QMatrix, QScratch, QType};
+    let (n, k, m) = (64, 1024, 40);
+    let w: Vec<f32> = data(n * k).iter().map(|&v| v as f32).collect();
+    let x: Vec<f32> = data(m * k).iter().map(|&v| v as f32).collect();
+    let mut b16 = vec![Bf16::default(); w.len()];
+    let mut f16 = vec![F16::default(); w.len()];
+    let mut back = vec![0.0f32; w.len()];
+    let mut out = vec![0.0f32; m * n];
+    let mut scratch = QScratch::new();
+    half::to_bf16(&w, &mut b16).unwrap();
+    for qt in [QType::Q8_0, QType::Q4K, QType::Q6K] {
+        let q = QMatrix::quantize(qt, &w, n, k).unwrap();
+        let mut bytes = vec![0u8; qt.bytes(n * k).unwrap()];
+        // Warm up: the scratch grows once per shape.
+        quant::qmatmul(&x, m, &q, &mut out, &mut scratch).unwrap();
+        quant::qmatmul(&x[..k], 1, &q, &mut out[..n], &mut scratch).unwrap();
+        assert_no_alloc!(
+            quant::qmatmul(&x, m, &q, &mut out, &mut scratch).unwrap(),
+            quant::qmatmul(&x[..k], 1, &q, &mut out[..n], &mut scratch).unwrap(),
+            quant::quantize(qt, &w, &mut bytes).unwrap(),
+            quant::dequantize(qt, &bytes, &mut back).unwrap(),
+            q.row_into(3, &mut back[..k]).unwrap(),
+            half::to_bf16(&w, &mut b16).unwrap(),
+            half::from_bf16(&b16, &mut back).unwrap(),
+            half::to_f16(&w, &mut f16).unwrap(),
+            half::from_f16(&f16, &mut back).unwrap()
+        );
+    }
+}

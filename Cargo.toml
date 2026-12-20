@@ -24,8 +24,8 @@ all-features = true
 bigfloat = []
 
 [lints.rust]
-# The library itself forbids unsafe (see src/lib.rs); only the
-# allocation-counting test harness opts in.
+# Unsafe is denied (see src/lib.rs); only the SIMD kernel modules and the
+# allocation-counting test harness opt in.
 unsafe_code = "deny"
 missing_docs = "warn"
 

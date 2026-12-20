@@ -86,7 +86,11 @@
 //! assert!((online.mean() - summary.mean).abs() < 1e-12);
 //! ```
 
-#![forbid(unsafe_code)]
+// `unsafe` is denied everywhere except the few kernel modules that opt in
+// with `#![allow(unsafe_code)]`: SIMD kernels today (`tensor::qkernel`).
+// Each such module documents why it needs it, checks bounds at its safe
+// boundary and carries a `// SAFETY:` note on every block.
+#![deny(unsafe_code)]
 
 mod alternative;
 pub mod audio;

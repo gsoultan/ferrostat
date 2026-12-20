@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased: half precision and quantized weights (mimir engine port, step E1)
+
+- `tensor::Bf16` and `tensor::F16`, the half-precision storage types,
+  with `tensor::half::{to_bf16, from_bf16, to_f16, from_f16}` for
+  slices: values round to nearest, ties to even, as mimir's.
+- `tensor::quant`: ggml's block-quantized types `Q8_0`, `Q4_K` and
+  `Q6_K` (`QType`), with `quantize` (ggml's reference quantizers),
+  `dequantize`, `dequantize_at`, the `QMatrix` weight matrix and
+  `qmatmul`, the product `x · Wᵀ` in integer arithmetic as llama.cpp
+  and mimir compute it.
+- Bit for bit the same as mimir: conversions, quantized bytes, decoded
+  values and products are checked against hashes computed by mimir's
+  own Go code (37 cases, plus 4 million conversions).
+- AVX2 kernels for single rows and AVX-512 VNNI kernels for tiles of
+  sixteen rows, chosen at run time, with a portable fallback; every
+  kernel gives the same bits.
+- First `unsafe` in the crate, confined to `tensor::qkernel`: loading
+  SIMD vectors from fixed-size array references and calling the kernels
+  after the CPU check. The crate root now denies `unsafe` instead of
+  forbidding it, so that such modules can opt in one by one.
+- On 4 cores against mimir's assembly (2048 × 2048 weights): a 64-row
+  Q8_0 product takes 2.6 ms (mimir 3.6 ms), Q4_K 1.4 ms (mimir 1.0 ms),
+  Q6_K 1.7 ms (mimir 1.2 ms); a single row takes 154, 95 and 106 µs
+  (mimir 113, 78 and 121 µs). No call allocates after the first.
+
 ## Unreleased: more layers and graph networks (mimir parity, step 2d)
 
 - `nn::Conv1dLayer`, `ConvTranspose1dLayer` and `Conv3dLayer`.

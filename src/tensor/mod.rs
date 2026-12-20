@@ -29,11 +29,16 @@
 
 mod dense;
 mod dual;
+pub mod half;
 mod kernels;
+mod qkernel;
+pub mod quant;
 mod tape;
 mod transform;
 
 pub use dual::Dual;
+pub use half::{Bf16, F16};
+pub use quant::{QMatrix, QScratch, QType};
 pub use tape::{CheckpointFn, Conv1d, Conv2d, Conv3d, Pool2d, Tape, Var};
 pub use transform::{hessian, hvp, jacobian, jacobian_fwd, jvp, vjp};
 
