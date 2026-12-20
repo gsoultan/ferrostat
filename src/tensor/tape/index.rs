@@ -847,7 +847,8 @@ impl<T: Float> Tape<T> {
             }
             Op::Conv3d(x, w, p) => self.back_conv3d(x, w, p, dy)?,
             Op::Gamma(alpha) => self.back_gamma(alpha, i, dy)?,
-            _ => {}
+            Op::Fft { a, axis, kind } => self.back_fft(a, axis, kind, i, dy)?,
+            op => self.back_linalg(op, i, dy)?,
         }
         Ok(())
     }

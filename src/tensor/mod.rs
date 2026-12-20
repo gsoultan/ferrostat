@@ -27,6 +27,7 @@
 //! products, convolutions and reductions run on all cores (looma), and
 //! every result is the same, bit for bit, on any number of threads.
 
+mod dense;
 mod kernels;
 mod tape;
 

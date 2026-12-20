@@ -1,7 +1,9 @@
 //! The tape: eager operations recorded for reverse-mode differentiation.
 
 mod conv;
+mod fft;
 mod index;
+mod linalg;
 mod sample;
 
 pub use conv::{Conv1d, Conv3d};
@@ -270,6 +272,40 @@ enum Op<T> {
     Conv3d(usize, usize, Conv3d),
     /// Gamma samples drawn for the shapes in `.0`.
     Gamma(usize),
+    /// `A⁻¹·B`, with `A`'s LU factors at `at` in the store.
+    Solve {
+        a: usize,
+        b: usize,
+        at: usize,
+    },
+    TriSolve {
+        a: usize,
+        b: usize,
+        upper: bool,
+    },
+    Cholesky(usize),
+    Inv(usize),
+    /// Determinants, with `A`'s LU factors at `at` in the store.
+    Det {
+        a: usize,
+        at: usize,
+    },
+    /// A factorization's packed results.
+    Decomp {
+        a: usize,
+        kind: linalg::Decomp,
+    },
+    /// The values `start..` of the packed `src`.
+    Part {
+        src: usize,
+        start: usize,
+    },
+    /// A Fourier transform along complex (or, for `rfft`, real) `axis`.
+    Fft {
+        a: usize,
+        axis: usize,
+        kind: fft::FftKind,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -298,6 +334,11 @@ pub struct Tape<T: Float = f32> {
     ids: Vec<usize>,
     /// Per-channel statistics of batch norms.
     consts: Vec<T>,
+    /// `f64` values kept for backward (factorizations), dropped by
+    /// `reset`.
+    store: Vec<f64>,
+    /// `f64` scratch for the linear algebra kernels.
+    wide: Vec<f64>,
 }
 
 impl<T: Float> Default for Tape<T> {
@@ -552,7 +593,7 @@ fn nchw(s: &Shape) -> Result<(usize, usize, usize, usize)> {
 
 /// The batch part of a matrix product: `(batch shape, a's batch strides,
 /// b's batch strides, m, k, n)`.
-struct MatMulDims {
+pub(super) struct MatMulDims {
     batch: Shape,
     sa: [usize; MAX_DIMS],
     sb: [usize; MAX_DIMS],
@@ -635,6 +676,8 @@ impl<T: Float> Tape<T> {
             links: Vec::new(),
             ids: Vec::new(),
             consts: Vec::new(),
+            store: Vec::new(),
+            wide: Vec::new(),
         }
     }
 
@@ -865,6 +908,7 @@ impl<T: Float> Tape<T> {
         self.links.clear();
         self.ids.clear();
         self.consts.clear();
+        self.store.clear();
     }
 
     /// The number of values on the tape.

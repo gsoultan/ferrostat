@@ -410,6 +410,70 @@ fn main() {
                 tape.backward(l)
             });
         }
+        // Batched solve, eigh and SVD, forward and backward.
+        let (nb, n) = if cfg!(debug_assertions) {
+            (2, 8)
+        } else {
+            (16, 128)
+        };
+        let mut tape = Tape::<f64>::new();
+        if let Ok(Ok(a)) = Tensor::<f64>::randn(&[nb, n, n], &mut rng).map(|t| tape.param(t)) {
+            b.run(
+                "linalg_solve_eigh_svd_fwd_bwd_16x128x128",
+                (nb * n * n) as u64,
+                || {
+                    tape.reset();
+                    let x = tape.solve(a, a)?;
+                    let at = tape.transpose(a, 1, 2)?;
+                    let s = tape.add(a, at)?;
+                    let (w, _) = tape.eigh(s)?;
+                    let (_, sv, _) = tape.svd(a)?;
+                    let x = tape.mean_all(x)?;
+                    let w = tape.mean_all(w)?;
+                    let sv = tape.mean_all(sv)?;
+                    let l = tape.add(x, w)?;
+                    let l = tape.add(l, sv)?;
+                    tape.zero_grad();
+                    tape.backward(l)
+                },
+            );
+        }
+    }
+
+    {
+        use ferrostat::tensor::{Tape, Tensor};
+        let mut rng = Rng::seed_from_u64(13);
+        // 256 signals of 4096 (radix 2) and of 4095 (Bluestein) samples.
+        let (rows, len) = if cfg!(debug_assertions) {
+            (2, 64)
+        } else {
+            (256, 4096)
+        };
+        let mut tape = Tape::<f32>::new();
+        let x = Tensor::<f32>::randn(&[rows, len], &mut rng).and_then(|t| tape.param(t));
+        if let Ok(x) = x {
+            b.run("rfft_irfft_fwd_bwd_256x4096", (rows * len) as u64, || {
+                tape.reset();
+                let f = tape.rfft(x, 1)?;
+                let y = tape.irfft(f, 1, Some(len))?;
+                let l = tape.mean_all(y)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+            b.run(
+                "rfft_irfft_fwd_bwd_256x4095_bluestein",
+                (rows * len) as u64,
+                || {
+                    tape.reset();
+                    let s = tape.slice(x, &[(0, rows), (0, len - 1)])?;
+                    let f = tape.rfft(s, 1)?;
+                    let y = tape.irfft(f, 1, Some(len - 1))?;
+                    let l = tape.mean_all(y)?;
+                    tape.zero_grad();
+                    tape.backward(l)
+                },
+            );
+        }
     }
 
     b.group("nn");

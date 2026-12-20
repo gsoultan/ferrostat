@@ -554,6 +554,53 @@ fn indexing_ordering_and_convolution_steps_never_allocate() {
 }
 
 #[test]
+fn linear_algebra_and_fourier_steps_never_allocate() {
+    use ferrostat::tensor::{Tape, Tensor};
+    let mut rng = Rng::seed_from_u64(10);
+    let mut tape = Tape::<f64>::new();
+    let a = tape
+        .param(Tensor::randn(&[3, 6, 6], &mut rng).unwrap())
+        .unwrap();
+    let b = tape
+        .param(Tensor::randn(&[6, 2], &mut rng).unwrap())
+        .unwrap();
+    let step = |tape: &mut Tape<f64>| {
+        tape.reset();
+        let at = tape.transpose(a, 1, 2).unwrap();
+        let spd = tape.matmul(a, at).unwrap();
+        let x = tape.solve(a, b).unwrap();
+        let tri = tape.triangular_solve(a, b, true).unwrap();
+        let l = tape.cholesky(spd).unwrap();
+        let inv = tape.inv(a).unwrap();
+        let det = tape.det(a).unwrap();
+        let (_, logabs) = tape.slogdet(a).unwrap();
+        let (q, r) = tape.qr(a).unwrap();
+        let (w, v) = tape.eigh(spd).unwrap();
+        let (u, sv, vh) = tape.svd(a).unwrap();
+        let c = tape.reshape(b, &[6, 2]).unwrap();
+        let f = tape.fft(c, 0).unwrap();
+        let fi = tape.ifft(f, 0).unwrap();
+        let rf = tape.rfft(a, 2).unwrap();
+        let ir = tape.irfft(rf, 2, Some(6)).unwrap();
+        let rs = tape.reshape(b, &[3, 2, 2]).unwrap();
+        let ir5 = tape.irfft(rs, 1, Some(5)).unwrap();
+        let parts = [
+            x, tri, l, inv, det, logabs, q, r, w, v, u, sv, vh, fi, ir, ir5,
+        ];
+        let mut loss = tape.mean_all(parts[0]).unwrap();
+        for &p in &parts[1..] {
+            let m = tape.mean_all(p).unwrap();
+            loss = tape.add(loss, m).unwrap();
+        }
+        tape.zero_grad();
+        tape.backward(loss).unwrap();
+    };
+    step(&mut tape);
+    step(&mut tape);
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}
+
+#[test]
 fn neural_network_training_steps_never_allocate() {
     use ferrostat::nn::optim::Optimizer;
     use ferrostat::nn::{

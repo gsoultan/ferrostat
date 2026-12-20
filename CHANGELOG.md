@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased: linear algebra and Fourier transforms on the tape (mimir parity, step 2b)
+
+- Batched linear algebra with gradients, as `torch.linalg`: `solve`
+  (broadcasting, vector right-hand sides), `triangular_solve`, `cholesky`,
+  `inv`, `det`, `slogdet`, `qr` (LAPACK's signs), `eigh` and `svd`
+  (reduced). Factorizations run in `f64` whatever the element type, one
+  matrix per thread: Householder QR, tridiagonal QL for `eigh` and
+  Golub–Kahan for `svd`. Eigenvectors and singular vectors follow mimir's
+  sign rule (the first element at least half the largest is positive).
+- Singular, non-square, not positive definite and non-finite input is an
+  error or NaN, never a panic or a hang.
+- `fft`, `ifft`, `rfft` and `irfft` with gradients, as `torch.fft`
+  (complex values as a trailing dimension of 2, unnormalized forward,
+  `1/n` inverse): powers of two by radix-2, any other length by
+  Bluestein's algorithm, `O(n log n)` for every length.
+- Every value and gradient matches PyTorch 2.16 in `f64` to 1e−12;
+  training steps through them allocate nothing after the first. A batch
+  of 16 matrices of 128 × 128 solves, takes `eigh` and `svd` forward and
+  backward in 72 ms.
+
 ## Unreleased: more tensor operations (mimir parity, step 2a)
 
 - Indexing on the tape: `gather`, `scatter`, `scatter_add`, `slice`,
