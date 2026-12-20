@@ -1,12 +1,13 @@
 //! CART decision trees and random forests.
 
 use super::bins::Bins;
+use super::category::{check_tree_predict, check_tree_rows, prepare, tag_widths, Category};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Tree};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{
-    argmax, check_finite, check_len, check_out, check_predict, check_train, count_classes, par,
-    try_vec, with_scratch, Predict, PredictProba,
+    argmax, check_finite, check_len, check_out, count_classes, par, try_vec, with_scratch, Predict,
+    PredictProba,
 };
 use crate::random::Rng;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +66,23 @@ impl Criterion for ClassCrit {
     }
     fn pure(&self, s: &[f64]) -> bool {
         s[1..].iter().any(|&c| c >= s[0])
+    }
+    /// Two classes need one order (by class 1's share: Breiman's exact
+    /// result); more classes try each class's share in turn.
+    fn orders(&self) -> usize {
+        if self.k == 2 {
+            1
+        } else {
+            self.k
+        }
+    }
+    fn cat_key(&self, s: &[f64], o: usize) -> f64 {
+        let c = if self.k == 2 { 1 } else { o };
+        if s[0] > 0.0 {
+            s[1 + c] / s[0]
+        } else {
+            0.0
+        }
     }
 }
 
@@ -148,7 +166,7 @@ impl MaxFeatures {
 }
 
 /// Settings every CART tree shares.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct TreeParams {
     max_depth: Option<usize>,
     max_leaves: Option<usize>,
@@ -157,6 +175,7 @@ struct TreeParams {
     min_impurity_decrease: f64,
     max_features: MaxFeatures,
     max_bins: usize,
+    cats: Vec<Category>,
 }
 
 impl TreeParams {
@@ -169,6 +188,7 @@ impl TreeParams {
             min_impurity_decrease: 0.0,
             max_features,
             max_bins: 256,
+            cats: Vec::new(),
         }
     }
 
@@ -194,6 +214,8 @@ impl TreeParams {
             node_features: self.max_features.resolve(d)?,
             allow_equal: true,
             hist_budget: super::grow::HIST_BUDGET,
+            level_frac: 1.0,
+            node_frac: 1.0,
         })
     }
 }
@@ -239,9 +261,17 @@ macro_rules! tree_setters {
             self
         }
 
-        /// The most bins per feature, 2 to 256 (default 256).
+        /// The most bins per feature, 2 to 256 (default 256). A feature
+        /// with missing values (NaN) keeps one of them for those.
         pub fn max_bins(mut self, bins: usize) -> Self {
             self.params.max_bins = bins;
+            self
+        }
+
+        /// Columns of categories, split on sets of categories rather than
+        /// thresholds (see [`Category`]).
+        pub fn categorical(mut self, cats: &[Category]) -> Self {
+            self.params.cats = cats.to_vec();
             self
         }
     };
@@ -258,6 +288,8 @@ type GrownTree = (Tree, Vec<f64>);
 /// count. Returns the trees and the mean of their normalized importances.
 fn grow_forest<C: Criterion>(
     grower: &Grower<'_, C>,
+    features: &[u32],
+    cats: &[Category],
     n_trees: usize,
     bootstrap: bool,
     key: u64,
@@ -268,8 +300,6 @@ fn grow_forest<C: Criterion>(
         .try_reserve_exact(n_trees)
         .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
     slots.resize_with(n_trees, || None);
-    let features: Vec<u32> = (0..d as u32).collect();
-    let features = &features;
     par::rows(
         &mut slots,
         1,
@@ -291,7 +321,8 @@ fn grow_forest<C: Criterion>(
     let mut trees = Vec::with_capacity(n_trees);
     let mut importance = try_vec(d, 0.0)?;
     for slot in slots {
-        let (tree, imp) = slot.ok_or(StatError::InvalidParameter("tree not grown"))??;
+        let (mut tree, imp) = slot.ok_or(StatError::InvalidParameter("tree not grown"))??;
+        tag_widths(&mut tree, cats);
         let total: f64 = imp.iter().sum();
         if total > 0.0 {
             for (a, v) in importance.iter_mut().zip(&imp) {
@@ -346,14 +377,6 @@ fn normalize(v: &mut [f64]) {
     if total > 0.0 {
         v.iter_mut().for_each(|x| *x /= total);
     }
-}
-
-fn check_rows(x: &Matrix) -> Result<()> {
-    check_train(x)?;
-    if x.rows() > u32::MAX as usize {
-        return Err(StatError::InvalidParameter("at most 2^32 - 1 rows"));
-    }
-    Ok(())
 }
 
 /// Classification statistics: weight 1 and a one-hot class.
@@ -461,7 +484,7 @@ macro_rules! impl_classifier {
             pub fn predict_proba_one(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
                 check_len(self.n_features, row.len())?;
                 check_len(self.n_classes, out.len())?;
-                check_finite(row)?;
+                check_tree_rows(row)?;
                 out.iter_mut().for_each(|v| *v = 0.0);
                 let scale = 1.0 / self.trees().len() as f64;
                 for t in self.trees() {
@@ -476,7 +499,7 @@ macro_rules! impl_classifier {
         impl Predict for $fitted {
             type Output = usize;
             fn predict_into(&self, x: &Matrix, out: &mut [usize]) -> Result<()> {
-                check_predict(x, self.n_features)?;
+                check_tree_predict(x, self.n_features)?;
                 check_len(x.rows(), out.len())?;
                 predict_class(self.trees(), self.n_classes, x, out)
             }
@@ -487,7 +510,7 @@ macro_rules! impl_classifier {
                 self.n_classes
             }
             fn predict_proba_into(&self, x: &Matrix, out: &mut Matrix) -> Result<()> {
-                check_predict(x, self.n_features)?;
+                check_tree_predict(x, self.n_features)?;
                 check_out(out, x.rows(), self.n_classes)?;
                 predict_mean(self.trees(), x, self.n_classes, out.as_mut_slice());
                 Ok(())
@@ -513,7 +536,7 @@ macro_rules! impl_regressor {
             /// The prediction for one row.
             pub fn predict_one(&self, row: &[f64]) -> Result<f64> {
                 check_len(self.n_features, row.len())?;
-                check_finite(row)?;
+                check_tree_rows(row)?;
                 let s: f64 = self.trees().iter().map(|t| t.predict(row)[0]).sum();
                 Ok(s / self.trees().len() as f64)
             }
@@ -522,7 +545,7 @@ macro_rules! impl_regressor {
         impl Predict for $fitted {
             type Output = f64;
             fn predict_into(&self, x: &Matrix, out: &mut [f64]) -> Result<()> {
-                check_predict(x, self.n_features)?;
+                check_tree_predict(x, self.n_features)?;
                 check_len(x.rows(), out.len())?;
                 predict_mean(self.trees(), x, 1, out);
                 Ok(())
@@ -547,7 +570,7 @@ macro_rules! impl_regressor {
 /// let m = DecisionTreeClassifier::new().fit(&x, &y).unwrap();
 /// assert_eq!(m.predict(&x).unwrap(), y);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DecisionTreeClassifier {
     params: TreeParams,
     criterion: ClassCriterion,
@@ -586,12 +609,12 @@ impl DecisionTreeClassifier {
 
     /// Fits the tree to rows `x` with class labels `y` in `0..k`.
     pub fn fit(&self, x: &Matrix, y: &[usize]) -> Result<FittedDecisionTreeClassifier> {
-        check_rows(x)?;
+        let prep = prepare(x, &self.params.cats)?;
         check_len(x.rows(), y.len())?;
         let k = count_classes(y)?;
         let (n, d) = x.shape();
-        let config = self.params.config(n, d)?;
-        let bins = Bins::new(x, self.params.max_bins)?;
+        let config = self.params.config(n, prep.features.len())?;
+        let bins = Bins::new(&prep.x, self.params.max_bins, &prep.kinds)?;
         let stats = class_stats(y, k)?;
         let crit = ClassCrit {
             k,
@@ -602,11 +625,18 @@ impl DecisionTreeClassifier {
             bins: &bins,
             stats: &stats,
             crit: &crit,
-            raw: Some(x),
+            raw: Some(&prep.x),
             config,
             shared: super::group::Shared(None),
         };
-        let (mut trees, importances) = grow_forest(&grower, 1, false, self.seed)?;
+        let (mut trees, importances) = grow_forest(
+            &grower,
+            &prep.features,
+            &self.params.cats,
+            1,
+            false,
+            self.seed,
+        )?;
         let tree = trees
             .pop()
             .ok_or(StatError::InvalidParameter("tree not grown"))?;
@@ -657,7 +687,7 @@ impl_classifier!(FittedDecisionTreeClassifier);
 /// let m = DecisionTreeRegressor::new().max_depth(1).fit(&x, &[1.0, 1.0, 5.0, 5.0]).unwrap();
 /// assert_eq!(m.predict(&x).unwrap(), [1.0, 1.0, 5.0, 5.0]);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DecisionTreeRegressor {
     params: TreeParams,
     seed: u64,
@@ -688,12 +718,12 @@ impl DecisionTreeRegressor {
 
     /// Fits the tree to rows `x` with targets `y`.
     pub fn fit(&self, x: &Matrix, y: &[f64]) -> Result<FittedDecisionTreeRegressor> {
-        check_rows(x)?;
+        let prep = prepare(x, &self.params.cats)?;
         check_len(x.rows(), y.len())?;
         let (n, d) = x.shape();
-        let config = self.params.config(n, d)?;
+        let config = self.params.config(n, prep.features.len())?;
         let (stats, mean) = reg_stats(y)?;
-        let bins = Bins::new(x, self.params.max_bins)?;
+        let bins = Bins::new(&prep.x, self.params.max_bins, &prep.kinds)?;
         let crit = MseCrit {
             min_leaf: self.params.min_samples_leaf as f64,
             offset: mean,
@@ -702,11 +732,18 @@ impl DecisionTreeRegressor {
             bins: &bins,
             stats: &stats,
             crit: &crit,
-            raw: Some(x),
+            raw: Some(&prep.x),
             config,
             shared: super::group::Shared(None),
         };
-        let (mut trees, importances) = grow_forest(&grower, 1, false, self.seed)?;
+        let (mut trees, importances) = grow_forest(
+            &grower,
+            &prep.features,
+            &self.params.cats,
+            1,
+            false,
+            self.seed,
+        )?;
         let tree = trees
             .pop()
             .ok_or(StatError::InvalidParameter("tree not grown"))?;
@@ -768,7 +805,7 @@ impl_regressor!(FittedDecisionTreeRegressor);
 /// let m = RandomForestClassifier::new(25).fit(&x, &y, &mut Rng::seed_from_u64(1)).unwrap();
 /// assert_eq!(m.predict(&x).unwrap(), y);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RandomForestClassifier {
     params: TreeParams,
     criterion: ClassCriterion,
@@ -812,12 +849,12 @@ impl RandomForestClassifier {
         if self.n_trees == 0 {
             return Err(StatError::InvalidParameter("n_trees must be >= 1"));
         }
-        check_rows(x)?;
+        let prep = prepare(x, &self.params.cats)?;
         check_len(x.rows(), y.len())?;
         let k = count_classes(y)?;
         let (n, d) = x.shape();
-        let config = self.params.config(n, d)?;
-        let bins = Bins::new(x, self.params.max_bins)?;
+        let config = self.params.config(n, prep.features.len())?;
+        let bins = Bins::new(&prep.x, self.params.max_bins, &prep.kinds)?;
         let stats = class_stats(y, k)?;
         let crit = ClassCrit {
             k,
@@ -828,12 +865,18 @@ impl RandomForestClassifier {
             bins: &bins,
             stats: &stats,
             crit: &crit,
-            raw: Some(x),
+            raw: Some(&prep.x),
             config,
             shared: super::group::Shared(None),
         };
-        let (trees, importances) =
-            grow_forest(&grower, self.n_trees, self.bootstrap, rng.next_u64())?;
+        let (trees, importances) = grow_forest(
+            &grower,
+            &prep.features,
+            &self.params.cats,
+            self.n_trees,
+            self.bootstrap,
+            rng.next_u64(),
+        )?;
         Ok(FittedRandomForestClassifier {
             trees,
             n_classes: k,
@@ -880,7 +923,7 @@ impl_classifier!(FittedRandomForestClassifier);
 /// let p = m.predict(&Matrix::from_rows(&[vec![1.5], vec![11.5]]).unwrap()).unwrap();
 /// assert!(p[0] < 3.0 && p[1] > 7.0);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RandomForestRegressor {
     params: TreeParams,
     n_trees: usize,
@@ -910,12 +953,12 @@ impl RandomForestRegressor {
         if self.n_trees == 0 {
             return Err(StatError::InvalidParameter("n_trees must be >= 1"));
         }
-        check_rows(x)?;
+        let prep = prepare(x, &self.params.cats)?;
         check_len(x.rows(), y.len())?;
         let (n, d) = x.shape();
-        let config = self.params.config(n, d)?;
+        let config = self.params.config(n, prep.features.len())?;
         let (stats, mean) = reg_stats(y)?;
-        let bins = Bins::new(x, self.params.max_bins)?;
+        let bins = Bins::new(&prep.x, self.params.max_bins, &prep.kinds)?;
         let crit = MseCrit {
             min_leaf: self.params.min_samples_leaf as f64,
             offset: mean,
@@ -924,12 +967,18 @@ impl RandomForestRegressor {
             bins: &bins,
             stats: &stats,
             crit: &crit,
-            raw: Some(x),
+            raw: Some(&prep.x),
             config,
             shared: super::group::Shared(None),
         };
-        let (trees, importances) =
-            grow_forest(&grower, self.n_trees, self.bootstrap, rng.next_u64())?;
+        let (trees, importances) = grow_forest(
+            &grower,
+            &prep.features,
+            &self.params.cats,
+            self.n_trees,
+            self.bootstrap,
+            rng.next_u64(),
+        )?;
         Ok(FittedRandomForestRegressor {
             trees,
             n_features: d,
@@ -1035,7 +1084,8 @@ mod tests {
             let mut config = params.params.config(n, d).unwrap();
             config.hist_budget = budget;
             let (stats, mean) = reg_stats(&y).unwrap();
-            let bins = Bins::new(&x, 256).unwrap();
+            let kinds = super::super::bins::Kinds::scan(&x, &[]).unwrap();
+            let bins = Bins::new(&x, 256, &kinds).unwrap();
             let crit = MseCrit {
                 min_leaf: 1.0,
                 offset: mean,
@@ -1048,7 +1098,8 @@ mod tests {
                 config,
                 shared: crate::ml::tree::group::Shared(None),
             };
-            grow_forest(&grower, 1, false, 1).unwrap().0
+            let features: Vec<u32> = (0..d as u32).collect();
+            grow_forest(&grower, &features, &[], 1, false, 1).unwrap().0
         };
         let full = grow(super::super::grow::HIST_BUDGET);
         let tight = grow(1);

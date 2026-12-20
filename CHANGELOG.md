@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased: missing values, categories and XGBoost models in trees (mimir parity)
+
+- Trees, forests and boosting read NaN as a missing value: each split
+  sends missing values to the side that suits the training rows best (a
+  feature with missing values keeps one bin code for them), as XGBoost and
+  LightGBM do. Prediction takes NaN too; ±∞ is still refused. Boosting
+  with missing values matches XGBoost 3.4's `hist` trees to 2e-5.
+- `Category` and `categorical(&[...])` on every tree builder: a column of
+  codes `0..=254` or a run of one-hot columns is split on a *set* of its
+  categories (categories ordered by mean, class share or gradient over
+  smoothed Hessian, every cut of that order tried), which for one output
+  is the best of all sets (Fisher 1958). Unseen codes go with the
+  categories left out.
+- `colsample_bylevel` on boosting: each depth draws its features once.
+- `load_xgboost`, `FittedGradientBoostingRegressor::from_xgboost` and
+  `FittedGradientBoostingClassifier::from_xgboost`: models XGBoost saved
+  as JSON or UBJSON (gbtree and dart; squared, absolute, quantile,
+  pseudo-Huber, Poisson, Tweedie, Gamma, logistic and softmax objectives;
+  category splits; parallel trees) predict as XGBoost's `predict` does,
+  thresholds placed so every `f64` follows its `f32` rounding.
+- `xgboost_params`: an XGBoost params dict, as JSON, sets up the
+  matching booster; parameters that would change the model are refused.
+- `GradientBoostingClassifier::n_classes` and `n_rounds` setters.
+
 ## Unreleased: models fit on shares of the rows (mimir PRs 60 and 61)
 
 - `GradientBoostingRegressor::fit_shared` and

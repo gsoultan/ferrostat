@@ -100,6 +100,26 @@ fn main() {
             &mut Rng::seed_from_u64(4),
         )
     });
+    // Missing values (10% of feature 0) and a column of 20 categories.
+    let mut xm = x.clone();
+    for i in 0..ROWS {
+        if i % 10 == 3 {
+            xm[(i, 0)] = f64::NAN;
+        }
+        xm[(i, 5)] = ((xm[(i, 5)] * 7.0).abs() as usize % 20) as f64;
+    }
+    b.run("gbdt_missing_categorical_100", rows, || {
+        GradientBoostingRegressor::new(100)
+            .learning_rate(0.1)
+            .categorical(&[Category::codes(5)])
+            .fit(black_box(&xm), &t, &mut Rng::seed_from_u64(4))
+    });
+    b.run("gbdt_colsample_bylevel_100", rows, || {
+        GradientBoostingRegressor::new(100)
+            .learning_rate(0.1)
+            .colsample_bylevel(0.5)
+            .fit(black_box(&x), &t, &mut Rng::seed_from_u64(4))
+    });
     b.run("isolation_forest_100", rows, || {
         IsolationForest::new(100).fit(black_box(&x), &mut Rng::seed_from_u64(5))
     });
@@ -663,6 +683,29 @@ fn main() {
         });
         b.run("isolation_forest_100", rows, || {
             iso.score_samples_into(black_box(&x), &mut values)
+        });
+    }
+    // An XGBoost model (8 rounds of depth 3, categories and missing
+    // values) read from its UBJSON file, then answering a million rows.
+    let ubj = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/xgboost/squared.ubj"
+    ))
+    .unwrap_or_default();
+    b.run("xgboost_load_ubj", 1, || load_xgboost(black_box(&ubj)));
+    if let Ok(xg) = FittedGradientBoostingRegressor::from_xgboost(&ubj) {
+        let mut x5 = Matrix::zeros(ROWS, 5);
+        for i in 0..ROWS {
+            for j in 0..5 {
+                x5[(i, j)] = x[(i, j)];
+            }
+            x5[(i, 3)] = (i % 7) as f64;
+            if i % 9 == 0 {
+                x5[(i, 0)] = f64::NAN;
+            }
+        }
+        b.run("xgboost_import_8x3", rows, || {
+            xg.predict_into(black_box(&x5), &mut values)
         });
     }
     // k-NN compares every query with every training row: 50 000 × 10 000.

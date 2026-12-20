@@ -1,6 +1,6 @@
 //! Isolation forest anomaly detection.
 
-use super::grow::{Node, Tree, LEAF};
+use super::grow::{Node, Tree};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{check_finite, check_len, check_predict, check_train, par, try_vec, Predict};
@@ -144,22 +144,10 @@ fn build(x: &Matrix, psi: usize, height: usize, rng: &mut Rng) -> Result<Tree> {
     let mut values: Vec<f64> = Vec::with_capacity(psi);
     let leaf =
         |nodes: &mut Vec<Node>, values: &mut Vec<f64>, at: usize, depth: usize, size: usize| {
-            nodes[at] = Node {
-                feature: LEAF,
-                bin: 0,
-                threshold: 0.0,
-                left: values.len() as u32,
-                right: 0,
-            };
+            nodes[at] = Node::leaf(values.len() as u32);
             values.push(depth as f64 + average_path(size));
         };
-    let blank = Node {
-        feature: LEAF,
-        bin: 0,
-        threshold: 0.0,
-        left: 0,
-        right: 0,
-    };
+    let blank = Node::leaf(0);
     nodes.push(blank);
     // (node, start, end, depth)
     let mut stack = vec![(0usize, 0usize, psi, 0usize)];
@@ -205,21 +193,17 @@ fn build(x: &Matrix, psi: usize, height: usize, rng: &mut Rng) -> Result<Tree> {
         let (l, r) = (nodes.len(), nodes.len() + 1);
         nodes[at] = Node {
             feature: f as u32,
-            bin: 0,
             threshold: t,
             left: l as u32,
             right: r as u32,
+            ..Node::leaf(0)
         };
         nodes.push(blank);
         nodes.push(blank);
         stack.push((r, m, e, depth + 1));
         stack.push((l, s, m, depth + 1));
     }
-    Ok(Tree {
-        nodes,
-        values,
-        width: 1,
-    })
+    Ok(Tree::new(nodes, values, 1, Vec::new()))
 }
 
 /// A fitted [`IsolationForest`].

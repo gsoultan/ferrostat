@@ -22,10 +22,12 @@
 
 mod bins;
 mod boost;
+mod category;
 mod decision;
 mod group;
 mod grow;
 mod isolation;
+mod xgboost;
 
 use crate::error::{Result, StatError};
 
@@ -79,6 +81,7 @@ pub use boost::{
     FittedGradientBoostingClassifier, FittedGradientBoostingRegressor, GradientBoostingClassifier,
     GradientBoostingRegressor, Loss,
 };
+pub use category::Category;
 pub use decision::{
     ClassCriterion, DecisionTreeClassifier, DecisionTreeRegressor, FittedDecisionTreeClassifier,
     FittedDecisionTreeRegressor, FittedRandomForestClassifier, FittedRandomForestRegressor,
@@ -86,3 +89,4 @@ pub use decision::{
 };
 pub use group::Group;
 pub use isolation::{FittedIsolationForest, IsolationForest};
+pub use xgboost::{load_xgboost, xgboost_params, XgboostConfig, XgboostEstimator, XgboostModel};

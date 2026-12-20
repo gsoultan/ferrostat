@@ -136,6 +136,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 
 - [x] Supervised: k-NN, Gaussian/Multinomial/Bernoulli Naive Bayes.
 - [x] Supervised: decision tree, random forest, gradient boosting (histogram-based).
+- [x] Trees: missing values (learned default direction), categorical splits on sets of categories, XGBoost model import (JSON, UBJSON) and parameter mapping.
 - [x] Anomaly detection: isolation forest.
 - [x] Supervised: support vector machines (kernel SVC and SVR, linear SVC).
 - [x] Unsupervised: k-means (greedy k-means++, Hamerly-accelerated Lloyd).
@@ -190,7 +191,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 | Quantiles | Hyndman & Fan types 1–9, default type 7 |
 | Logistic regression | Newton (IRLS) / proximal Newton with coordinate descent for L1; FISTA beyond 1 000 parameters; log-sum-exp for stability |
 | Lasso | Coordinate descent with soft-thresholding on the Gram matrix |
-| Decision trees, forests, boosting | Features binned once into ≤ 256 quantile bins (one byte per value); per-node histograms built in parallel across features, the larger child by subtraction; best-first growth; exact CART midpoint thresholds; XGBoost's second-order gain for boosting |
+| Decision trees, forests, boosting | Features binned once into ≤ 256 quantile bins (one byte per value); per-node histograms built in parallel across features, the larger child by subtraction; best-first growth; exact CART midpoint thresholds; XGBoost's second-order gain for boosting; missing values in a code of their own, tried on both sides; categories sorted by their statistics and cut (Fisher 1958) |
 | Neighbourhoods (DBSCAN, LOF) | k-d tree with per-node bounding boxes, median splits on the widest dimension, any Minkowski distance |
 | Hierarchical clustering | Nearest-neighbour chain: on centroids for Ward (O(n) memory), on the condensed matrix with Lance–Williams updates for complete and average; Prim's MST for single |
 | Gaussian mixture | EM from a k-means start; Cholesky factors per component; parallel E- and M-steps summed in fixed blocks |

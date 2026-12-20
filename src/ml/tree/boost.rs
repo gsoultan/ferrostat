@@ -1,13 +1,14 @@
 //! Gradient-boosted trees, in the style of XGBoost and LightGBM.
 
-use super::bins::Bins;
+use super::bins::{Bins, Kinds};
+use super::category::{check_tree_predict, check_tree_rows, coded, prepare, tag_widths, Category};
 use super::group::{Group, Shared};
-use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Tree};
+use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Tree, CAT_SMOOTH};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{
-    argmax, check_finite, check_len, check_out, check_predict, check_train, count_classes, par,
-    softmax_in_place, try_vec, Predict, PredictProba,
+    argmax, check_finite, check_len, check_out, count_classes, par, softmax_in_place, try_vec,
+    Predict, PredictProba,
 };
 use crate::random::Rng;
 
@@ -222,6 +223,10 @@ impl Criterion for BoostCrit<'_> {
     fn monotone(&self, f: usize) -> i8 {
         self.monotone.get(f).copied().unwrap_or(0)
     }
+    /// Gradient over smoothed Hessian, as LightGBM orders categories.
+    fn cat_key(&self, s: &[f64], _o: usize) -> f64 {
+        s[1] / (s[0] + CAT_SMOOTH)
+    }
     fn weight(&self, s: &[f64], lo: f64, hi: f64) -> f64 {
         let (h, g) = (s[0], s[1]);
         let den = h + self.lambda;
@@ -258,10 +263,12 @@ struct BoostParams {
     max_delta_step: Option<f64>,
     subsample: f64,
     colsample_bytree: f64,
+    colsample_bylevel: f64,
     colsample_bynode: f64,
     max_bins: usize,
     monotone: Vec<i8>,
     early_stopping: Option<usize>,
+    cats: Vec<Category>,
 }
 
 impl BoostParams {
@@ -278,10 +285,12 @@ impl BoostParams {
             max_delta_step: None,
             subsample: 1.0,
             colsample_bytree: 1.0,
+            colsample_bylevel: 1.0,
             colsample_bynode: 1.0,
             max_bins: 256,
             monotone: Vec::new(),
             early_stopping: None,
+            cats: Vec::new(),
         }
     }
 
@@ -313,7 +322,11 @@ impl BoostParams {
                 "max_delta_step must be finite and >= 0",
             ));
         }
-        if !frac(self.subsample) || !frac(self.colsample_bytree) || !frac(self.colsample_bynode) {
+        if !frac(self.subsample)
+            || !frac(self.colsample_bytree)
+            || !frac(self.colsample_bylevel)
+            || !frac(self.colsample_bynode)
+        {
             return Err(StatError::InvalidParameter(
                 "subsample and colsample fractions must be in (0, 1]",
             ));
@@ -337,6 +350,12 @@ impl BoostParams {
 
 macro_rules! boost_setters {
     () => {
+        /// The number of boosting rounds (the most, with early stopping).
+        pub fn n_rounds(mut self, n: usize) -> Self {
+            self.params.n_rounds = n;
+            self
+        }
+
         /// Shrinks each tree's output by this factor (default 0.3, as
         /// XGBoost).
         pub fn learning_rate(mut self, eta: f64) -> Self {
@@ -402,15 +421,31 @@ macro_rules! boost_setters {
             self
         }
 
-        /// The fraction of a tree's features each split considers (default 1).
+        /// The fraction of a tree's features each depth may use, drawn
+        /// once per depth (default 1).
+        pub fn colsample_bylevel(mut self, f: f64) -> Self {
+            self.params.colsample_bylevel = f;
+            self
+        }
+
+        /// The fraction of a tree's features (of a depth's, with
+        /// `colsample_bylevel`) each split considers (default 1).
         pub fn colsample_bynode(mut self, f: f64) -> Self {
             self.params.colsample_bynode = f;
             self
         }
 
-        /// The most bins per feature, 2 to 256 (default 256).
+        /// The most bins per feature, 2 to 256 (default 256). A feature
+        /// with missing values (NaN) keeps one of them for those.
         pub fn max_bins(mut self, bins: usize) -> Self {
             self.params.max_bins = bins;
+            self
+        }
+
+        /// Columns of categories, split on sets of categories rather than
+        /// thresholds (see [`Category`]).
+        pub fn categorical(mut self, cats: &[Category]) -> Self {
+            self.params.cats = cats.to_vec();
             self
         }
 
@@ -430,15 +465,17 @@ macro_rules! boost_setters {
     };
 }
 
-/// A fitted booster: `outputs` trees per round, round-major.
+/// A fitted booster: `outputs` trees per round, round-major, unless
+/// `groups` names each tree's output (as an imported model may).
 #[derive(Debug, Clone, PartialEq)]
-struct Booster {
-    trees: Vec<Tree>,
-    base: Vec<f64>,
-    outputs: usize,
-    n_features: usize,
-    importances: Vec<f64>,
-    best_round: usize,
+pub(super) struct Booster {
+    pub trees: Vec<Tree>,
+    pub base: Vec<f64>,
+    pub outputs: usize,
+    pub n_features: usize,
+    pub importances: Vec<f64>,
+    pub best_round: usize,
+    pub groups: Option<Vec<u32>>,
 }
 
 impl Booster {
@@ -446,6 +483,12 @@ impl Booster {
     #[inline]
     fn raw_row(&self, row: &[f64], out: &mut [f64]) {
         out.copy_from_slice(&self.base);
+        if let Some(g) = &self.groups {
+            for (t, &o) in self.trees.iter().zip(g) {
+                out[o as usize] += t.predict(row)[0];
+            }
+            return;
+        }
         for round in self.trees.chunks_exact(self.outputs) {
             for (o, t) in out.iter_mut().zip(round) {
                 *o += t.predict(row)[0];
@@ -474,12 +517,25 @@ impl Booster {
             check_len(first.n_features, b.n_features)?;
             check_len(first.outputs, b.outputs)?;
         }
+        let grouped = bs.iter().any(|b| b.groups.is_some());
         let total: usize = bs.iter().map(|b| b.trees.len()).sum();
         let mut trees = Vec::new();
         trees
             .try_reserve(total)
             .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
         let mut base = vec![0.0; first.outputs];
+        let mut groups = Vec::new();
+        if grouped {
+            groups
+                .try_reserve(total)
+                .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
+            for b in bs {
+                match &b.groups {
+                    Some(g) => groups.extend_from_slice(g),
+                    None => groups.extend((0..b.trees.len()).map(|i| (i % b.outputs) as u32)),
+                }
+            }
+        }
         for (b, &wi) in bs.iter().zip(&w) {
             for (o, v) in base.iter_mut().zip(&b.base) {
                 *o += wi * v;
@@ -502,14 +558,29 @@ impl Booster {
                 &w,
             ),
             best_round: rounds.saturating_sub(1),
+            groups: grouped.then_some(groups),
         })
     }
 }
 
 /// Member 0's bin cuts, given to every member: every member must bin alike
-/// for the sums of a bin to be of the same values.
-fn shared_bins(x: &Matrix, max_bins: usize, shared: Shared<'_>) -> Result<Bins> {
-    let cuts = Bins::cuts(x, max_bins)?;
+/// for the sums of a bin to be of the same values. A feature has missing
+/// values, and as many categories, as the group's rows have.
+fn shared_bins(x: &Matrix, max_bins: usize, kinds: &Kinds, shared: Shared<'_>) -> Result<Bins> {
+    let mut kinds = kinds.clone();
+    let mut miss: Vec<f64> = kinds
+        .missing
+        .iter()
+        .map(|&m| f64::from(u8::from(m)))
+        .collect();
+    shared.sum(&mut miss)?;
+    for (m, v) in kinds.missing.iter_mut().zip(&miss) {
+        *m = *v > 0.5;
+    }
+    for c in kinds.cats.iter_mut().filter(|c| **c > 0) {
+        *c = shared.max(*c as usize)?.min(super::bins::MAX_CATEGORIES) as u16;
+    }
+    let cuts = Bins::cuts(x, max_bins, &kinds)?;
     let mut lens: Vec<f64> = cuts.iter().map(|c| c.len() as f64).collect();
     shared.broadcast(&mut lens)?;
     let lens: Vec<usize> = lens
@@ -530,7 +601,7 @@ fn shared_bins(x: &Matrix, max_bins: usize, shared: Shared<'_>) -> Result<Bins> 
         out.push(flat[at..at + n].to_vec());
         at += n;
     }
-    Bins::with_cuts(x, out)
+    Bins::with_cuts(x, out, kinds)
 }
 
 /// The constant raw score that best fits the whole group's targets.
@@ -607,11 +678,8 @@ fn boost(
     rng: &mut Rng,
     shared: Shared<'_>,
 ) -> Result<Booster> {
-    check_train(x)?;
+    let prep = prepare(x, &params.cats)?;
     check_len(x.rows(), y.len())?;
-    if x.rows() > u32::MAX as usize {
-        return Err(StatError::InvalidParameter("at most 2^32 - 1 rows"));
-    }
     let (n, d) = x.shape();
     params.check(d)?;
     obj.check_targets(y, shared.on())?;
@@ -621,23 +689,38 @@ fn boost(
         ));
     }
     if let Some((xv, yv)) = val {
-        check_predict(xv, d)?;
+        check_tree_predict(xv, d)?;
         check_len(xv.rows(), yv.len())?;
         obj.check_targets(yv, shared.on())?;
         if xv.rows() == 0 {
             return Err(StatError::EmptyInput);
         }
     }
+    // Validation rows with their one-hot runs read as codes, as the
+    // trees read them while they grow.
+    let val_coded = match val {
+        Some((xv, _)) => Some(coded(xv, &params.cats)?),
+        None => None,
+    };
+    let val = match (val, &val_coded) {
+        (Some((_, yv)), Some(xc)) => Some((&**xc, yv)),
+        _ => None,
+    };
     let k = obj.outputs();
     let mut buf = Vec::new();
     let (bins, base) = if shared.on() {
         (
-            shared_bins(x, params.max_bins, shared)?,
+            shared_bins(&prep.x, params.max_bins, &prep.kinds, shared)?,
             shared_base(obj, y, shared)?,
         )
     } else {
-        (Bins::new(x, params.max_bins)?, obj.base(y, &mut buf)?)
+        (
+            Bins::new(&prep.x, params.max_bins, &prep.kinds)?,
+            obj.base(y, &mut buf)?,
+        )
     };
+    let allowed = &prep.features;
+    let da = allowed.len();
     // Members draw columns alike from a stream of their own; rows each
     // from their own share.
     let mut col_rng = shared.on().then(|| Rng::seed_from_u64(rng.next_u64()));
@@ -651,7 +734,8 @@ fn boost(
         min_child_weight: params.min_child_weight,
         monotone: &params.monotone,
     };
-    let tree_features = ((params.colsample_bytree * d as f64).ceil() as usize).clamp(1, d);
+    let tree_features = ((params.colsample_bytree * da as f64).ceil() as usize).clamp(1, da);
+    let by_level = params.colsample_bylevel < 1.0;
     let node_features =
         ((params.colsample_bynode * tree_features as f64).ceil() as usize).clamp(1, tree_features);
     let config = GrowConfig {
@@ -659,13 +743,15 @@ fn boost(
         max_leaves: params.max_leaves.unwrap_or(usize::MAX),
         min_gain: 2.0 * params.gamma,
         min_split: 0.0,
-        node_features: if node_features >= tree_features {
+        node_features: if by_level || node_features >= tree_features {
             0
         } else {
             node_features
         },
         allow_equal: false,
         hist_budget: super::grow::HIST_BUDGET,
+        level_frac: params.colsample_bylevel,
+        node_frac: params.colsample_bynode,
     };
     let sample_rows = ((params.subsample * n as f64).round() as usize).clamp(1, n);
 
@@ -705,16 +791,19 @@ fn boost(
         if !all_rows {
             sample_sorted(n, sample_rows, rng, &mut rows);
         }
-        if tree_features < d {
+        if tree_features < da {
             sample_sorted(
-                d,
+                da,
                 tree_features,
                 col_rng.as_mut().unwrap_or(rng),
                 &mut features,
             );
-        } else if features.len() != d {
+            for f in features.iter_mut() {
+                *f = allowed[*f as usize];
+            }
+        } else if features.len() != da {
             features.clear();
-            features.extend(0..d as u32);
+            features.extend_from_slice(allowed);
         }
         if k > 1 {
             let sc = &scores;
@@ -828,6 +917,9 @@ fn boost(
         }
     }
     trees.truncate((best_round + 1) * k);
+    for t in &mut trees {
+        tag_widths(t, &params.cats);
+    }
     let total: f64 = importance.iter().sum();
     if total > 0.0 {
         importance.iter_mut().for_each(|v| *v /= total);
@@ -839,6 +931,7 @@ fn boost(
         n_features: d,
         importances: importance,
         best_round,
+        groups: None,
     })
 }
 
@@ -997,8 +1090,8 @@ impl GradientBoostingRegressor {
 /// A fitted [`GradientBoostingRegressor`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedGradientBoostingRegressor {
-    b: Booster,
-    log_link: bool,
+    pub(super) b: Booster,
+    pub(super) log_link: bool,
 }
 
 impl FittedGradientBoostingRegressor {
@@ -1026,7 +1119,7 @@ impl FittedGradientBoostingRegressor {
     /// raw log score).
     pub fn predict_one(&self, row: &[f64]) -> Result<f64> {
         check_len(self.b.n_features, row.len())?;
-        check_finite(row)?;
+        check_tree_rows(row)?;
         let mut f = [0.0];
         self.b.raw_row(row, &mut f);
         Ok(if self.log_link { f[0].exp() } else { f[0] })
@@ -1036,7 +1129,7 @@ impl FittedGradientBoostingRegressor {
 impl Predict for FittedGradientBoostingRegressor {
     type Output = f64;
     fn predict_into(&self, x: &Matrix, out: &mut [f64]) -> Result<()> {
-        check_predict(x, self.b.n_features)?;
+        check_tree_predict(x, self.b.n_features)?;
         check_len(x.rows(), out.len())?;
         self.b.raw_into(x, out);
         if self.log_link {
@@ -1064,6 +1157,7 @@ impl Predict for FittedGradientBoostingRegressor {
 pub struct GradientBoostingClassifier {
     params: BoostParams,
     pos_weight: f64,
+    n_classes: Option<usize>,
 }
 
 impl GradientBoostingClassifier {
@@ -1072,6 +1166,7 @@ impl GradientBoostingClassifier {
         Self {
             params: BoostParams::new(n_rounds),
             pos_weight: 1.0,
+            n_classes: None,
         }
     }
 
@@ -1084,8 +1179,28 @@ impl GradientBoostingClassifier {
         self
     }
 
+    /// The number of classes, labels `0..k` (at least 2), for when the
+    /// last ones are missing from the training rows. By default one more
+    /// than the largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
+
     fn prepare(&self, y: &[usize]) -> Result<(Obj, Vec<f64>)> {
-        self.prepare_k(count_classes(y)?, y)
+        let k = match self.n_classes {
+            Some(k) => {
+                let top = y.iter().copied().max().ok_or(StatError::EmptyInput)?;
+                if k < 2 || top >= k {
+                    return Err(StatError::InvalidParameter(
+                        "n_classes must be at least 2 and above every label",
+                    ));
+                }
+                k
+            }
+            None => count_classes(y)?,
+        };
+        self.prepare_k(k, y)
     }
 
     fn prepare_k(&self, k: usize, y: &[usize]) -> Result<(Obj, Vec<f64>)> {
@@ -1164,7 +1279,10 @@ impl GradientBoostingClassifier {
     ) -> Result<FittedGradientBoostingClassifier> {
         let shared = Shared(Some(group));
         let top = y.iter().copied().max().ok_or(StatError::EmptyInput)?;
-        let k = shared.max(top)?.saturating_add(1);
+        let k = shared
+            .max(top)?
+            .saturating_add(1)
+            .max(self.n_classes.unwrap_or(0));
         if k < 2 {
             return Err(StatError::InvalidParameter(
                 "classification needs at least two classes (labels 0 and 1)",
@@ -1194,8 +1312,8 @@ impl GradientBoostingClassifier {
 /// A fitted [`GradientBoostingClassifier`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedGradientBoostingClassifier {
-    b: Booster,
-    n_classes: usize,
+    pub(super) b: Booster,
+    pub(super) n_classes: usize,
 }
 
 impl FittedGradientBoostingClassifier {
@@ -1221,7 +1339,7 @@ impl FittedGradientBoostingClassifier {
     pub fn predict_proba_one(&self, row: &[f64], out: &mut [f64]) -> Result<()> {
         check_len(self.b.n_features, row.len())?;
         check_len(self.n_classes, out.len())?;
-        check_finite(row)?;
+        check_tree_rows(row)?;
         self.proba_row(row, out);
         Ok(())
     }
@@ -1244,7 +1362,7 @@ impl FittedGradientBoostingClassifier {
 impl Predict for FittedGradientBoostingClassifier {
     type Output = usize;
     fn predict_into(&self, x: &Matrix, out: &mut [usize]) -> Result<()> {
-        check_predict(x, self.b.n_features)?;
+        check_tree_predict(x, self.b.n_features)?;
         check_len(x.rows(), out.len())?;
         let k = self.n_classes;
         let failed = std::sync::atomic::AtomicBool::new(false);
@@ -1271,7 +1389,7 @@ impl PredictProba for FittedGradientBoostingClassifier {
         self.n_classes
     }
     fn predict_proba_into(&self, x: &Matrix, out: &mut Matrix) -> Result<()> {
-        check_predict(x, self.b.n_features)?;
+        check_tree_predict(x, self.b.n_features)?;
         check_out(out, x.rows(), self.n_classes)?;
         let k = self.n_classes;
         par::rows(
