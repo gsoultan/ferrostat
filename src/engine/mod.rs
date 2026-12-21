@@ -1,0 +1,24 @@
+//! A lazy tensor engine: the port of mimir's.
+//!
+//! Operations on an [`Engine`] record a graph instead of computing.
+//! [`Engine::realize`] then compiles what was asked for: runs of
+//! elementwise operations fuse into one loop, reshapes, transposes and
+//! slices become views that copy nothing, and memory is reused as soon as
+//! its last reader is done. [`Engine::grad`] adds derivatives to the same
+//! graph, so they are fused and planned with the rest.
+//!
+//! The plan is kept. The next step of a training loop builds the same
+//! graph with other numbers, finds its plan, and runs without planning or
+//! allocating.
+//!
+//! Elements computed here have the bits mimir's CPU backend gives them.
+
+mod backend;
+mod eval;
+mod gomath;
+mod graph;
+mod plan;
+mod view;
+
+pub use graph::{DType, Engine, Lazy, Mark};
+pub use view::{Dims, MAX_RANK};

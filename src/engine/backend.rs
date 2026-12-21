@@ -1,0 +1,639 @@
+//! The contract between the lazy graph and the devices that run it, and
+//! the CPU backend.
+//!
+//! The scheduler speaks to a [`Backend`] in [`Kernel`]s: each computes one
+//! buffer, or a few of one shape, from views of others. A backend never
+//! sees the graph.
+
+use super::eval::{self, EOp, Input, Instr, Program, Src, CHUNK, MAX_INS, MAX_OUTS};
+use super::view::{Dims, Runs, View, MAX_RANK};
+use super::{eval::max, gomath};
+use crate::error::{Result, StatError};
+use crate::ml::par;
+use crate::tensor::kernels;
+
+/// What a [`Kernel`] computes. `Int32` elements lie in the `f32` buffers
+/// as their bits.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub(super) enum KernelOp {
+    /// Every element is the value.
+    Fill(f32),
+    /// The input's elements in row-major order.
+    Copy,
+    /// An elementwise program, storing register `stores[k]` to output `k`.
+    Fused {
+        code: Vec<Instr>,
+        stores: [u8; MAX_OUTS],
+    },
+    /// The sum or largest element over the dimensions in `mask`.
+    Reduce { max: bool, int: bool, mask: u8 },
+    /// `[..., m, k] × [..., k, n]`; both matrices are packed row-major.
+    MatMul,
+    /// `fill`, and over it each input's elements from its `starts` on.
+    Assemble {
+        fill: f32,
+        starts: Vec<[usize; MAX_RANK]>,
+    },
+    /// `out[m] = in0[m with m[axis] = in1[m]]`.
+    Gather { axis: usize },
+    /// `out = in0; out[m with m[axis] = in1[m]] += in2[m]`.
+    ScatterAdd { axis: usize, int: bool },
+    /// Philox4x32-10 uniforms in `[0, 1)` or Box-Muller normals.
+    Rand { seed: u64, normal: bool },
+}
+
+/// One kernel: its operation, the shape of its outputs, and how it reads
+/// each input.
+#[derive(Clone, Debug)]
+pub(super) struct Kernel {
+    pub(super) op: KernelOp,
+    pub(super) shape: Dims,
+    pub(super) views: Vec<View>,
+}
+
+/// An input buffer, or the number of the output whose memory it is.
+pub(super) type Arg<'a, B> = std::result::Result<&'a B, u8>;
+
+/// A device that allocates buffers and runs kernels.
+pub(super) trait Backend {
+    /// Device memory for 32-bit elements.
+    type Buffer: Default + Send + Sync;
+
+    /// A buffer of `n` elements, whose values are unspecified.
+    fn alloc(&self, n: usize) -> Result<Self::Buffer>;
+    /// The elements of a buffer.
+    fn len(b: &Self::Buffer) -> usize;
+    /// Runs `k`, writing the first elements of `outs`.
+    fn run(
+        &self,
+        k: &Kernel,
+        outs: &mut [Self::Buffer; MAX_OUTS],
+        n_outs: usize,
+        ins: &[Arg<'_, Self::Buffer>],
+    ) -> Result<()>;
+}
+
+/// The CPU backend: kernels run on looma's pool.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Cpu;
+
+const SHORT: StatError = StatError::InvalidParameter("kernel input missing");
+
+impl Backend for Cpu {
+    type Buffer = Vec<f32>;
+
+    fn alloc(&self, n: usize) -> Result<Vec<f32>> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(n)
+            .map_err(|_| StatError::InvalidParameter("out of memory"))?;
+        v.resize(n, 0.0);
+        Ok(v)
+    }
+
+    fn len(b: &Vec<f32>) -> usize {
+        b.len()
+    }
+
+    fn run(
+        &self,
+        k: &Kernel,
+        outs: &mut [Vec<f32>; MAX_OUTS],
+        n_outs: usize,
+        ins: &[Arg<'_, Vec<f32>>],
+    ) -> Result<()> {
+        let n = k.shape.numel();
+        if n == 0 {
+            return Ok(());
+        }
+        if let KernelOp::Fused { code, stores } = &k.op {
+            let mut inputs = [Input {
+                data: Ok(&[]),
+                view: View::contiguous(Dims::empty()),
+            }; MAX_INS];
+            for ((i, &a), &view) in inputs.iter_mut().zip(ins).zip(&k.views) {
+                *i = Input {
+                    data: a.map(Vec::as_slice),
+                    view,
+                };
+            }
+            let p = Program {
+                code,
+                ins: inputs,
+                stores: *stores,
+                outs: n_outs,
+            };
+            let mut lanes: [&mut [f32]; MAX_OUTS] = [&mut [], &mut [], &mut [], &mut []];
+            for (l, o) in lanes.iter_mut().zip(outs).take(n_outs) {
+                *l = o.get_mut(..n).ok_or(SHORT)?;
+            }
+            return eval::run(&p, lanes);
+        }
+        let out = outs[0].get_mut(..n).ok_or(SHORT)?;
+        let input = |i: usize| -> Result<(&[f32], &View)> {
+            match (ins.get(i), k.views.get(i)) {
+                (Some(Ok(d)), Some(v)) => Ok((d.as_slice(), v)),
+                _ => Err(SHORT),
+            }
+        };
+        match &k.op {
+            KernelOp::Fused { .. } => {}
+            KernelOp::Fill(v) => out.fill(*v),
+            KernelOp::Copy => {
+                let (d, v) = input(0)?;
+                let v = v.coalesce();
+                par::rows(out, 1, 2, |first, blk| eval::load(d, &v, first, blk));
+            }
+            KernelOp::Reduce { max, int, mask } => {
+                let (d, v) = input(0)?;
+                match (*max, *int) {
+                    (false, false) => reduce::<SumF>(d, v, *mask, out),
+                    (false, true) => reduce::<SumI>(d, v, *mask, out),
+                    (true, false) => reduce::<MaxF>(d, v, *mask, out),
+                    (true, true) => reduce::<MaxI>(d, v, *mask, out),
+                }
+            }
+            KernelOp::MatMul => {
+                let ((a, va), (b, vb)) = (input(0)?, input(1)?);
+                matmul(a, va, b, vb, out);
+            }
+            KernelOp::Assemble { fill, starts } => {
+                for i in 0..starts.len() {
+                    input(i)?;
+                }
+                assemble(*fill, starts, &k.shape, out, |i| {
+                    input(i).unwrap_or((&[], &k.views[0]))
+                });
+            }
+            KernelOp::Gather { axis } => {
+                let ((d, v), (idx, vi)) = (input(0)?, input(1)?);
+                gather(d, v, idx, vi, *axis, out)?;
+            }
+            KernelOp::ScatterAdd { axis, int } => {
+                let ((d, v), (idx, vi), (s, vs)) = (input(0)?, input(1)?, input(2)?);
+                let vc = v.coalesce();
+                par::rows(out, 1, 2, |first, blk| eval::load(d, &vc, first, blk));
+                scatter_add(idx, vi, s, vs, &k.shape, *axis, *int, out)?;
+            }
+            KernelOp::Rand { seed, normal } => rand(*seed, *normal, out),
+        }
+        Ok(())
+    }
+}
+
+/// How a reduction combines elements.
+trait Fold {
+    type A: Copy + Send + Sync;
+    const ZERO: Self::A;
+    fn of(x: f32) -> Self::A;
+    fn join(a: Self::A, b: Self::A) -> Self::A;
+    fn done(a: Self::A) -> f32;
+}
+
+/// Sums of floats accumulate in `f64`.
+struct SumF;
+struct SumI;
+struct MaxF;
+struct MaxI;
+
+impl Fold for SumF {
+    type A = f64;
+    const ZERO: f64 = 0.0;
+    #[inline(always)]
+    fn of(x: f32) -> f64 {
+        f64::from(x)
+    }
+    #[inline(always)]
+    fn join(a: f64, b: f64) -> f64 {
+        a + b
+    }
+    #[inline(always)]
+    #[allow(clippy::cast_possible_truncation)]
+    fn done(a: f64) -> f32 {
+        a as f32
+    }
+}
+
+impl Fold for SumI {
+    type A = i32;
+    const ZERO: i32 = 0;
+    #[inline(always)]
+    fn of(x: f32) -> i32 {
+        x.to_bits().cast_signed()
+    }
+    #[inline(always)]
+    fn join(a: i32, b: i32) -> i32 {
+        a.wrapping_add(b)
+    }
+    #[inline(always)]
+    fn done(a: i32) -> f32 {
+        f32::from_bits(a.cast_unsigned())
+    }
+}
+
+impl Fold for MaxF {
+    type A = f32;
+    const ZERO: f32 = f32::NEG_INFINITY;
+    #[inline(always)]
+    fn of(x: f32) -> f32 {
+        x
+    }
+    #[inline(always)]
+    fn join(a: f32, b: f32) -> f32 {
+        max(a, b)
+    }
+    #[inline(always)]
+    fn done(a: f32) -> f32 {
+        a
+    }
+}
+
+impl Fold for MaxI {
+    type A = i32;
+    const ZERO: i32 = i32::MIN;
+    #[inline(always)]
+    fn of(x: f32) -> i32 {
+        x.to_bits().cast_signed()
+    }
+    #[inline(always)]
+    fn join(a: i32, b: i32) -> i32 {
+        a.max(b)
+    }
+    #[inline(always)]
+    fn done(a: i32) -> f32 {
+        f32::from_bits(a.cast_unsigned())
+    }
+}
+
+/// Reduced runs shorter than this are walked along the kept dimension.
+const SHORT_RUN: usize = 16;
+/// The parts a long reduction to few elements is split into. It does not
+/// depend on the threads, so neither does the rounding.
+const PARTS: usize = 64;
+
+fn reduce<F: Fold>(d: &[f32], v: &View, mask: u8, out: &mut [f32]) {
+    let mut kept = View {
+        shape: Dims::empty(),
+        strides: [0; MAX_RANK],
+        offset: v.offset,
+    };
+    let mut red = View {
+        shape: Dims::empty(),
+        strides: [0; MAX_RANK],
+        offset: 0,
+    };
+    let mut inner_kept = false;
+    for i in 0..v.shape.rank() {
+        let into = if mask >> i & 1 == 1 {
+            &mut red
+        } else {
+            &mut kept
+        };
+        into.strides[into.shape.rank()] = v.strides[i];
+        into.shape.push(v.shape[i]);
+        if v.shape[i] > 1 {
+            inner_kept = mask >> i & 1 == 0;
+        }
+    }
+    let (kept, red) = (kept.coalesce(), red.coalesce());
+    let size = red.shape.numel();
+    let short = red.shape.rank() > 0 && red.shape[red.shape.rank() - 1] < SHORT_RUN;
+    if kept.shape.rank() > 0 && (inner_kept || short) {
+        // Rows of outputs, adding a row of inputs at a time.
+        par::rows(out, 1, size, |first, blk| {
+            let mut rows = Runs::new(&kept, first);
+            let mut acc = [F::ZERO; CHUNK];
+            let mut at = 0;
+            while at < blk.len() {
+                let (off, step, len) = rows.next(CHUNK.min(blk.len() - at));
+                let acc = &mut acc[..len];
+                acc.fill(F::ZERO);
+                let mut runs = Runs::new(&red, 0);
+                let mut left = size;
+                while left > 0 {
+                    let (o, s, n) = runs.next(left);
+                    left -= n;
+                    for r in 0..n {
+                        let o = off.wrapping_add(o).wrapping_add_signed(r.cast_signed() * s);
+                        if step == 1 {
+                            for (a, &x) in acc.iter_mut().zip(&d[o..o + len]) {
+                                *a = F::join(*a, F::of(x));
+                            }
+                        } else {
+                            let mut o = o;
+                            for a in acc.iter_mut() {
+                                *a = F::join(*a, F::of(d[o]));
+                                o = o.wrapping_add_signed(step);
+                            }
+                        }
+                    }
+                }
+                for (o, &a) in blk[at..at + len].iter_mut().zip(&*acc) {
+                    *o = F::done(a);
+                }
+                at += len;
+            }
+        });
+        return;
+    }
+    let span = |off: usize, lo: usize, hi: usize| -> F::A {
+        let mut acc = F::ZERO;
+        let mut runs = Runs::new(&red, lo);
+        let mut left = hi - lo;
+        while left > 0 {
+            let (o, s, n) = runs.next(left);
+            left -= n;
+            acc = F::join(acc, run::<F>(d, off.wrapping_add(o), s, n));
+        }
+        acc
+    };
+    if size >= 1 << 15 && out.len() < looma::current_num_threads() * 4 {
+        for (i, o) in out.iter_mut().enumerate() {
+            let (off, _, _) = Runs::new(&kept, i).next(1);
+            let mut parts = [F::ZERO; PARTS];
+            par::rows(&mut parts, 1, size / PARTS, |first, blk| {
+                for (p, a) in blk.iter_mut().enumerate() {
+                    let r = par::block_range(first + p, size, PARTS);
+                    *a = span(off, r.start, r.end);
+                }
+            });
+            *o = F::done(parts.iter().fold(F::ZERO, |a, &b| F::join(a, b)));
+        }
+        return;
+    }
+    par::rows(out, 1, size, |first, blk| {
+        let mut rows = Runs::new(&kept, first);
+        for o in blk {
+            *o = F::done(span(rows.next(1).0, 0, size));
+        }
+    });
+}
+
+/// The fold of a run of `n` elements, in four lanes.
+#[inline]
+fn run<F: Fold>(d: &[f32], off: usize, step: isize, n: usize) -> F::A {
+    let mut a = [F::ZERO; 4];
+    if step == 1 {
+        let (quads, rest) = d[off..off + n].as_chunks::<4>();
+        for q in quads {
+            for (a, &x) in a.iter_mut().zip(q) {
+                *a = F::join(*a, F::of(x));
+            }
+        }
+        for &x in rest {
+            a[0] = F::join(a[0], F::of(x));
+        }
+    } else {
+        let mut o = off;
+        for i in 0..n {
+            let l = if i < n / 4 * 4 { i % 4 } else { 0 };
+            a[l] = F::join(a[l], F::of(d[o]));
+            o = o.wrapping_add_signed(step);
+        }
+    }
+    F::join(F::join(a[0], a[1]), F::join(a[2], a[3]))
+}
+
+/// The leading (batch) dimensions of a stack of matrices.
+fn batch_view(v: &View) -> View {
+    let mut out = View {
+        shape: Dims::empty(),
+        strides: v.strides,
+        offset: v.offset,
+    };
+    for i in 0..v.shape.rank().saturating_sub(2) {
+        out.shape.push(v.shape[i]);
+    }
+    out
+}
+
+fn matmul(a: &[f32], va: &View, b: &[f32], vb: &View, out: &mut [f32]) {
+    let r = va.shape.rank();
+    let (m, k, n) = (va.shape[r - 2], va.shape[r - 1], vb.shape[r - 1]);
+    if k == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let (ba, bb) = (batch_view(va), batch_view(vb));
+    let batches = out.len() / (m * n);
+    let pair = |i: usize| {
+        let (oa, ob) = (Runs::new(&ba, i).next(1).0, Runs::new(&bb, i).next(1).0);
+        (&a[oa..oa + m * k], &b[ob..ob + k * n])
+    };
+    if batches >= looma::current_num_threads() {
+        par::rows(out, m * n, m * n * k, |first, blk| {
+            for (i, c) in blk.chunks_exact_mut(m * n).enumerate() {
+                let (a, b) = pair(first + i);
+                kernels::gemm_serial(a, b, c, k, n, false);
+            }
+        });
+    } else {
+        for (i, c) in out.chunks_exact_mut(m * n).enumerate() {
+            let (a, b) = pair(i);
+            kernels::gemm(a, b, c, k, n, false);
+        }
+    }
+}
+
+fn assemble<'a>(
+    fill: f32,
+    starts: &[[usize; MAX_RANK]],
+    shape: &Dims,
+    out: &mut [f32],
+    input: impl Fn(usize) -> (&'a [f32], &'a View) + Sync,
+) {
+    let r = shape.rank();
+    let width = if r == 0 { 1 } else { shape[r - 1] };
+    par::rows(out, width, width, |first, blk| {
+        for (i, row) in blk.chunks_exact_mut(width).enumerate() {
+            row.fill(fill);
+            for (p, start) in starts.iter().enumerate() {
+                let (d, v) = input(p);
+                // The row's place among the piece's rows, if it is there.
+                let (mut at, mut idx) = (first + i, v.offset.cast_signed());
+                let mut inside = v.shape.numel() > 0;
+                for a in (0..r.saturating_sub(1)).rev() {
+                    let c = at % shape[a];
+                    at /= shape[a];
+                    inside &= c >= start[a] && c - start[a] < v.shape[a];
+                    idx += (c.cast_signed() - start[a].cast_signed()) * v.strides[a];
+                }
+                if !inside {
+                    continue;
+                }
+                let (from, len, step) = if r == 0 {
+                    (0, 1, 0)
+                } else {
+                    (start[r - 1], v.shape[r - 1], v.strides[r - 1])
+                };
+                let mut o = idx.cast_unsigned();
+                let dst = &mut row[from..from + len];
+                if step == 1 {
+                    dst.copy_from_slice(&d[o..o + len]);
+                } else {
+                    for x in dst {
+                        *x = d[o];
+                        o = o.wrapping_add_signed(step);
+                    }
+                }
+            }
+        }
+    });
+}
+
+const INDEX: StatError = StatError::InvalidParameter("index out of range");
+
+fn gather(d: &[f32], v: &View, idx: &[f32], vi: &View, axis: usize, out: &mut [f32]) -> Result<()> {
+    let (limit, stride) = (v.shape[axis], v.strides[axis]);
+    // Where an output reads, but for its index along the axis.
+    let mut base = View {
+        shape: vi.shape,
+        ..*v
+    };
+    base.strides[axis] = 0;
+    let vi = vi.coalesce();
+    let base = base.coalesce();
+    let bad = std::sync::atomic::AtomicBool::new(false);
+    par::rows(out, 1, 4, |first, blk| {
+        let mut ix = [0.0f32; CHUNK];
+        let mut runs = Runs::new(&base, first);
+        for (c, dst) in blk.chunks_mut(CHUNK).enumerate() {
+            let ix = &mut ix[..dst.len()];
+            eval::load(idx, &vi, first + c * CHUNK, ix);
+            let mut at = 0;
+            while at < dst.len() {
+                let (mut o, step, len) = runs.next(dst.len() - at);
+                for (x, i) in dst[at..at + len].iter_mut().zip(&ix[at..at + len]) {
+                    let i = i.to_bits() as usize;
+                    if i < limit {
+                        *x = d[o.wrapping_add_signed(i.cast_signed() * stride)];
+                    } else {
+                        bad.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    o = o.wrapping_add_signed(step);
+                }
+                at += len;
+            }
+        }
+    });
+    if bad.into_inner() {
+        Err(INDEX)
+    } else {
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scatter_add(
+    idx: &[f32],
+    vi: &View,
+    s: &[f32],
+    vs: &View,
+    shape: &Dims,
+    axis: usize,
+    int: bool,
+    out: &mut [f32],
+) -> Result<()> {
+    let limit = shape[axis];
+    let mut base = View {
+        shape: vi.shape,
+        ..View::contiguous(*shape)
+    };
+    let stride = base.strides[axis];
+    base.strides[axis] = 0;
+    let n = vi.shape.numel();
+    let (vi, vs, base) = (vi.coalesce(), vs.coalesce(), base.coalesce());
+    let (mut ix, mut sx) = ([0.0f32; CHUNK], [0.0f32; CHUNK]);
+    let mut runs = Runs::new(&base, 0);
+    let mut lo = 0;
+    // In order on one thread: positions may repeat, and floats must add up
+    // in one order.
+    while lo < n {
+        let len = CHUNK.min(n - lo);
+        eval::load(idx, &vi, lo, &mut ix[..len]);
+        eval::load(s, &vs, lo, &mut sx[..len]);
+        let mut at = 0;
+        while at < len {
+            let (mut o, step, run) = runs.next(len - at);
+            for (i, &x) in ix[at..at + run].iter().zip(&sx[at..at + run]) {
+                let i = i.to_bits() as usize;
+                if i >= limit {
+                    return Err(INDEX);
+                }
+                let y = &mut out[o.wrapping_add_signed(i.cast_signed() * stride)];
+                *y = if int {
+                    SumI::done(SumI::join(SumI::of(*y), SumI::of(x)))
+                } else {
+                    *y + x
+                };
+                o = o.wrapping_add_signed(step);
+            }
+            at += run;
+        }
+        lo += len;
+    }
+    Ok(())
+}
+
+/// Philox4x32-10 (Salmon et al., 2011): block `i` under `seed`.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn philox(seed: u64, i: u64) -> [u32; 4] {
+    let mut key = [seed as u32, (seed >> 32) as u32];
+    let mut c = [i as u32, (i >> 32) as u32, 0, 0];
+    for round in 0..10 {
+        if round > 0 {
+            key[0] = key[0].wrapping_add(0x9E37_79B9);
+            key[1] = key[1].wrapping_add(0xBB67_AE85);
+        }
+        let p0 = u64::from(c[0]) * 0xD251_1F53;
+        let p1 = u64::from(c[2]) * 0xCD9E_8D57;
+        c = [
+            (p1 >> 32) as u32 ^ c[1] ^ key[0],
+            p1 as u32,
+            (p0 >> 32) as u32 ^ c[3] ^ key[1],
+            p0 as u32,
+        ];
+    }
+    c
+}
+
+/// mimir's `fillRand`, element for element.
+#[allow(clippy::cast_possible_truncation)]
+fn rand(seed: u64, normal: bool, out: &mut [f32]) {
+    const S: f64 = 1.0 / 16_777_216.0;
+    par::rows(out, 1, if normal { 64 } else { 8 }, |first, blk| {
+        let mut at = 0;
+        while at < blk.len() {
+            let i = first + at;
+            let w = philox(seed, (i / 4) as u64);
+            let n = (4 - i % 4).min(blk.len() - at);
+            for l in i % 4..i % 4 + n {
+                blk[at] = if normal {
+                    let p = l & !1;
+                    let u1 = f64::from((w[p] >> 8) + 1) * S;
+                    let u2 = f64::from(w[p + 1] >> 8) * S;
+                    let r = (-2.0 * gomath::ln(u1)).sqrt();
+                    let (sin, cos) = gomath::sin_cos(2.0 * std::f64::consts::PI * u2);
+                    (r * if l & 1 == 0 { cos } else { sin }) as f32
+                } else {
+                    (f64::from(w[l] >> 8) * S) as f32
+                };
+                at += 1;
+            }
+        }
+    });
+}
+
+impl Instr {
+    pub(super) fn load(dst: u8, input: u8) -> Self {
+        let none = Src::Const(0.0);
+        Self {
+            op: EOp::Load,
+            dst,
+            a: Src::In(input),
+            b: none,
+            c: none,
+        }
+    }
+}

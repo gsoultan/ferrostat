@@ -1,0 +1,388 @@
+//! The evaluator of fused elementwise programs.
+//!
+//! A program runs over its output in chunks of [`CHUNK`] elements that
+//! stay in the first-level cache: every instruction reads and writes
+//! registers of one chunk, contiguous inputs are read in place, and the
+//! results go to memory once. The same code is compiled for the baseline
+//! CPU, AVX2 and AVX-512 and picked at run time; none of them fuses a
+//! multiply and an add, so all give the same bits, those of mimir's CPU
+//! backend.
+//!
+//! `unsafe` is used only to call the AVX2 and AVX-512 builds of the safe
+//! evaluator after checking that the CPU has them.
+#![allow(unsafe_code)]
+
+use super::gomath;
+use super::view::{Runs, View};
+use crate::error::{Result, StatError};
+
+/// Elements computed at a time.
+pub(super) const CHUNK: usize = 256;
+/// Registers of a program.
+pub(super) const REGS: usize = 32;
+/// The most outputs of a program.
+pub(super) const MAX_OUTS: usize = 4;
+/// The most inputs of a program.
+pub(super) const MAX_INS: usize = 16;
+
+/// An elementwise operation of a program, by the type it computes in.
+/// `Int32` values lie in the `f32` registers as their bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum EOp {
+    /// Copy an input that is not read in place into a register.
+    Load,
+    Neg,
+    Exp2,
+    Log2,
+    Sin,
+    Sqrt,
+    Recip,
+    Add,
+    Mul,
+    Max,
+    Lt,
+    Eq,
+    Mod,
+    Where,
+    NegI,
+    AddI,
+    MulI,
+    MaxI,
+    LtI,
+    EqI,
+    ModI,
+    WhereI,
+    ToI,
+    ToF,
+}
+
+/// An operand.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Src {
+    Reg(u8),
+    /// A contiguous input, read in place.
+    In(u8),
+    Const(f32),
+}
+
+/// One instruction: `dst = op(a, b, c)`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Instr {
+    pub(super) op: EOp,
+    pub(super) dst: u8,
+    pub(super) a: Src,
+    pub(super) b: Src,
+    pub(super) c: Src,
+}
+
+/// An input: its buffer, or the output whose memory it is, and its
+/// coalesced view. An input in an output's memory is contiguous, and is
+/// read through [`EOp::Load`].
+#[derive(Clone, Copy)]
+pub(super) struct Input<'a> {
+    pub(super) data: std::result::Result<&'a [f32], u8>,
+    pub(super) view: View,
+}
+
+pub(super) struct Program<'a> {
+    pub(super) code: &'a [Instr],
+    pub(super) ins: [Input<'a>; MAX_INS],
+    /// The register each output is stored from.
+    pub(super) stores: [u8; MAX_OUTS],
+    pub(super) outs: usize,
+}
+
+type Outs<'a> = [&'a mut [f32]; MAX_OUTS];
+
+/// Runs `p` over the outputs, in parallel when they are large.
+pub(super) fn run(p: &Program<'_>, outs: Outs<'_>) -> Result<()> {
+    let n = outs[0].len();
+    // About 2^15 element operations are worth a thread.
+    let grain = ((1usize << 15) / p.code.len().max(1))
+        .max(CHUNK)
+        .next_multiple_of(CHUNK);
+    let level = level();
+    if n <= grain || looma::current_num_threads() <= 1 {
+        return chunk(level, p, 0, outs);
+    }
+    // At most eight parts per thread.
+    let grain = grain
+        .max(n / (8 * looma::current_num_threads()))
+        .next_multiple_of(CHUNK);
+    split(level, p, 0, outs, grain)
+}
+
+fn split(level: u8, p: &Program<'_>, lo: usize, outs: Outs<'_>, grain: usize) -> Result<()> {
+    let n = outs[0].len();
+    if n <= grain {
+        return chunk(level, p, lo, outs);
+    }
+    let mid = (n / 2).next_multiple_of(CHUNK);
+    if mid >= n {
+        return chunk(level, p, lo, outs);
+    }
+    let mut left: Outs<'_> = [&mut [], &mut [], &mut [], &mut []];
+    let mut right: Outs<'_> = [&mut [], &mut [], &mut [], &mut []];
+    for ((o, l), r) in outs.into_iter().zip(&mut left).zip(&mut right) {
+        (*l, *r) = o.split_at_mut(mid.min(o.len()));
+    }
+    let (a, b) = looma::join(
+        || split(level, p, lo, left, grain),
+        || split(level, p, lo + mid, right, grain),
+    );
+    a.and(b)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn level() -> u8 {
+    if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+    {
+        2
+    } else {
+        u8::from(std::arch::is_x86_feature_detected!("avx2"))
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn level() -> u8 {
+    0
+}
+
+fn chunk(level: u8, p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `level` found the features each build is compiled with.
+        match level {
+            2 => return unsafe { chunk_avx512(p, lo, outs) },
+            1 => return unsafe { chunk_avx2(p, lo, outs) },
+            _ => {}
+        }
+    }
+    let _ = level;
+    eval(p, lo, outs)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn chunk_avx2(p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
+    eval(p, lo, outs)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512dq")]
+fn chunk_avx512(p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
+    eval(p, lo, outs)
+}
+
+type Reg = [f32; CHUNK];
+
+/// An operand of one chunk.
+#[derive(Clone, Copy)]
+enum Lane<'a> {
+    V(&'a [f32]),
+    S(f32),
+}
+
+/// Elements `lo..` of the program's outputs.
+#[inline(always)]
+fn eval(p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
+    // Most programs need few registers, and a small file costs less to
+    // clear.
+    match p.code.iter().map(|i| i.dst).max() {
+        None | Some(0..4) => eval_in::<4>(p, lo, outs),
+        Some(4..8) => eval_in::<8>(p, lo, outs),
+        _ => eval_in::<REGS>(p, lo, outs),
+    }
+}
+
+#[inline(always)]
+fn eval_in<const R: usize>(p: &Program<'_>, lo: usize, mut outs: Outs<'_>) -> Result<()> {
+    let total = outs[0].len();
+    let mut regs: [Reg; R] = [[0.0; CHUNK]; R];
+    let mut at = 0;
+    while at < total {
+        let n = CHUNK.min(total - at);
+        for i in p.code {
+            let (below, rest) = regs.split_at_mut(usize::from(i.dst));
+            let Some((dst, above)) = rest.split_first_mut() else {
+                return Err(StatError::InvalidParameter("program register out of range"));
+            };
+            let dst = &mut dst[..n];
+            if i.op == EOp::Load {
+                if let Src::In(k) = i.a {
+                    let input = &p.ins[usize::from(k)];
+                    match input.data {
+                        Ok(d) => load(d, &input.view, lo + at, dst),
+                        Err(k) => dst.copy_from_slice(&outs[usize::from(k)][at..at + n]),
+                    }
+                }
+                continue;
+            }
+            let lane = |s: Src| -> Lane<'_> {
+                match s {
+                    Src::Const(v) => Lane::S(v),
+                    Src::Reg(r) => {
+                        let (r, d) = (usize::from(r), usize::from(i.dst));
+                        Lane::V(if r < d {
+                            &below[r][..n]
+                        } else {
+                            &above[(r - d).max(1) - 1][..n]
+                        })
+                    }
+                    Src::In(k) => {
+                        let input = &p.ins[usize::from(k)];
+                        let o = input.view.offset + lo + at;
+                        Lane::V(&input.data.unwrap_or(&[])[o..o + n])
+                    }
+                }
+            };
+            apply(i.op, dst, lane(i.a), lane(i.b), lane(i.c))?;
+        }
+        for (o, &r) in outs.iter_mut().zip(&p.stores).take(p.outs) {
+            o[at..at + n].copy_from_slice(&regs[usize::from(r)][..n]);
+        }
+        at += n;
+    }
+    Ok(())
+}
+
+/// Elements `i..` of `v` in row-major order.
+#[inline(always)]
+pub(super) fn load(d: &[f32], v: &View, i: usize, dst: &mut [f32]) {
+    let mut runs = Runs::new(v, i);
+    let mut at = 0;
+    while at < dst.len() {
+        let (off, step, len) = runs.next(dst.len() - at);
+        let out = &mut dst[at..at + len];
+        match step {
+            1 => out.copy_from_slice(&d[off..off + len]),
+            0 => out.fill(d[off]),
+            _ => {
+                let mut o = off;
+                for v in out {
+                    *v = d[o];
+                    o = o.wrapping_add_signed(step);
+                }
+            }
+        }
+        at += len;
+    }
+}
+
+#[inline(always)]
+fn un(dst: &mut [f32], a: Lane<'_>, f: impl Fn(f32) -> f32) {
+    match a {
+        Lane::V(a) => {
+            for (o, &x) in dst.iter_mut().zip(a) {
+                *o = f(x);
+            }
+        }
+        Lane::S(x) => dst.fill(f(x)),
+    }
+}
+
+#[inline(always)]
+fn bin(dst: &mut [f32], a: Lane<'_>, b: Lane<'_>, f: impl Fn(f32, f32) -> f32) {
+    match (a, b) {
+        (Lane::V(a), Lane::V(b)) => {
+            for ((o, &x), &y) in dst.iter_mut().zip(a).zip(b) {
+                *o = f(x, y);
+            }
+        }
+        (Lane::V(a), Lane::S(y)) => {
+            for (o, &x) in dst.iter_mut().zip(a) {
+                *o = f(x, y);
+            }
+        }
+        (Lane::S(x), Lane::V(b)) => {
+            for (o, &y) in dst.iter_mut().zip(b) {
+                *o = f(x, y);
+            }
+        }
+        (Lane::S(x), Lane::S(y)) => dst.fill(f(x, y)),
+    }
+}
+
+#[inline(always)]
+fn sel(dst: &mut [f32], c: Lane<'_>, a: Lane<'_>, b: Lane<'_>, t: impl Fn(f32) -> bool) {
+    #[inline(always)]
+    fn get(l: Lane<'_>, i: usize) -> f32 {
+        match l {
+            Lane::V(v) => v[i],
+            Lane::S(s) => s,
+        }
+    }
+    if let (Lane::V(c), Lane::V(a), Lane::V(b)) = (c, a, b) {
+        for (((o, &c), &x), &y) in dst.iter_mut().zip(c).zip(a).zip(b) {
+            *o = if t(c) { x } else { y };
+        }
+        return;
+    }
+    for (i, o) in dst.iter_mut().enumerate() {
+        *o = if t(get(c, i)) { get(a, i) } else { get(b, i) };
+    }
+}
+
+/// Go's `max`: NaN if either is, and +0 above −0.
+#[inline(always)]
+pub(super) fn max(a: f32, b: f32) -> f32 {
+    // Equal values are equal bits or the two zeros, whose AND is +0.
+    let e = f32::from_bits(a.to_bits() & b.to_bits());
+    let m = if a > b { a } else { b };
+    let m = if a == b { e } else { m };
+    if a.is_nan() {
+        a
+    } else {
+        m
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn apply(op: EOp, dst: &mut [f32], a: Lane<'_>, b: Lane<'_>, c: Lane<'_>) -> Result<()> {
+    #[inline(always)]
+    fn i(x: f32) -> i32 {
+        x.to_bits().cast_signed()
+    }
+    #[inline(always)]
+    fn f(x: i32) -> f32 {
+        f32::from_bits(x.cast_unsigned())
+    }
+    match op {
+        EOp::Load => {}
+        EOp::Neg => un(dst, a, |x| -x),
+        EOp::Exp2 => un(dst, a, gomath::exp2),
+        EOp::Log2 => un(dst, a, gomath::log2),
+        EOp::Sin => un(dst, a, gomath::sin),
+        EOp::Sqrt => un(dst, a, f32::sqrt),
+        EOp::Recip => un(dst, a, |x| 1.0 / x),
+        EOp::Add => bin(dst, a, b, |x, y| x + y),
+        EOp::Mul => bin(dst, a, b, |x, y| x * y),
+        EOp::Max => bin(dst, a, b, max),
+        EOp::Lt => bin(dst, a, b, |x, y| if x < y { 1.0 } else { 0.0 }),
+        EOp::Eq => bin(dst, a, b, |x, y| if x == y { 1.0 } else { 0.0 }),
+        EOp::Mod => bin(dst, a, b, gomath::fmod),
+        EOp::Where => sel(dst, a, b, c, |c| c != 0.0),
+        EOp::NegI => un(dst, a, |x| f(i(x).wrapping_neg())),
+        EOp::AddI => bin(dst, a, b, |x, y| f(i(x).wrapping_add(i(y)))),
+        EOp::MulI => bin(dst, a, b, |x, y| f(i(x).wrapping_mul(i(y)))),
+        EOp::MaxI => bin(dst, a, b, |x, y| f(i(x).max(i(y)))),
+        EOp::LtI => bin(dst, a, b, |x, y| f(i32::from(i(x) < i(y)))),
+        EOp::EqI => bin(dst, a, b, |x, y| f(i32::from(i(x) == i(y)))),
+        EOp::ModI => {
+            let zero = match b {
+                Lane::V(b) => b.iter().any(|&y| i(y) == 0),
+                Lane::S(y) => i(y) == 0,
+            };
+            if zero {
+                return Err(StatError::InvalidParameter("integer division by zero"));
+            }
+            bin(dst, a, b, |x, y| f(i(x).wrapping_rem(i(y))));
+        }
+        EOp::WhereI => sel(dst, a, b, c, |c| i(c) != 0),
+        EOp::ToI => un(dst, a, |x| f(x as i32)),
+        EOp::ToF => un(dst, a, |x| i(x) as f32),
+    }
+    Ok(())
+}

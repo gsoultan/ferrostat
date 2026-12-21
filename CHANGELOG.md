@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased: the lazy engine (mimir engine port, step E2)
+
+- `engine::Engine`: lazy tensors, the port of mimir's graph, scheduler
+  and reverse mode. Operations record a graph; `realize` fuses runs of
+  elementwise operations into one loop, turns reshapes, transposes and
+  slices into views, plans memory (reuse after the last reader, updates
+  in place) and runs the kernels on looma.
+- Plans are kept. A training step that builds the same graph as an
+  earlier one replays its plan, whatever its constants and seeds, and
+  allocates nothing.
+- `Engine::grad` differentiates every operation and its results can be
+  differentiated again. `assign` writes new parameters after everything
+  has read the old ones; a run that fails changes no tensor.
+- Elementwise, reduction, indexing, assembly, random and matrix product
+  kernels for `f32` and `i32`; elementwise programs are compiled for the
+  baseline CPU, AVX2 and AVX-512 and picked at run time, with the same
+  bits.
+- Checked against mimir's portable kernels bit for bit: `exp2`, `log2`,
+  `sin`, `fmod` and `max` on 4 million inputs each, 1 million uniform and
+  normal numbers each, and 16 functions with their gradients. 400 random
+  graphs give the same bits fused as computed one operation at a time.
+- Handles are checked: one that was released, or belongs to another
+  engine, is an error. So is reading memory written over since. A memory
+  limit is enforced before a run starts.
+- Not in the lazy graph yet: convolutions, pooling, fused attention,
+  scans, sorts and half precision, which come with the CPU backend of
+  step E3. The tape has all but the last.
+- On 4 cores, a training step of a 784-256-10 MLP (batch 128, AdamW)
+  spends about 21 µs building, differentiating and replaying its graph,
+  small kernels included, where mimir spends 187 µs outside its kernels.
+  The whole step takes 1.7 ms against mimir's 1.0 ms: the matrix product
+  is not yet at the speed of mimir's assembly.
+
 ## Unreleased: half precision and quantized weights (mimir engine port, step E1)
 
 - `tensor::Bf16` and `tensor::F16`, the half-precision storage types,

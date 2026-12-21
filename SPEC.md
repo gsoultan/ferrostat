@@ -69,6 +69,7 @@ ferrostat/
 ├── rules          Apriori frequent itemsets and association rules
 ├── forecast       Holt–Winters, Croston, global boosted forecaster, events, hierarchical reconciliation
 ├── tensor         tensors and reverse-mode autograd (tape, broadcasting, matmul, conv)
+├── engine         lazy tensor graph with fusion, memory planning and autograd (mimir's engine)
 ├── automl         model search over every family, greedy ensemble blends
 ├── preprocessing  scalers, encoders, splitting
 ├── model_selection  cross-validation, grid search
@@ -153,6 +154,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Association rules: Apriori with support, confidence and lift.
 - [x] Forecasting: damped Holt–Winters, Croston (SBA, TSB), a global gradient-boosted forecaster with known-ahead inputs and holiday events, hierarchical reconciliation (bottom-up, OLS, structural WLS, MinT).
 - [x] Tensors and autograd: f32/f64 tensors up to 6-D, a tape with pooled buffers, broadcasting element-wise ops, batched matmul, reductions, softmax, shape ops, gather/scatter, sort/top-k, cumulative ops, `where`, embedding lookup, fused cross-entropy, layer norm, conv1d/2d/3d, pooling, Gamma and Poisson draws, batched linear algebra (solve, Cholesky, inverse, det, QR, eigh, SVD) and FFTs, all with gradients; dual-number forward mode, VJP/JVP, Jacobian, Hessian, checkpointing, vmap and scan; bf16/f16 storage and Q8_0/Q4_K/Q6_K quantized weights with AVX2 and AVX-512 VNNI products.
+- [x] Lazy engine: a graph of f32/i32 operations with elementwise fusion, views, memory planning, in-place updates, plan replay without allocation, and gradients of any order, bit-identical to mimir's portable CPU kernels.
 - [x] Neural networks: linear, convolution (1-D/2-D/3-D, transposed 1-D), embedding, layer/RMS/batch/group norm, upsampling, LoRA, graph convolutions (GCN, GraphSAGE, GAT), dropout, RNN/LSTM/GRU, multi-head attention and transformer blocks; 15 losses; 10 optimizers with PyTorch's update rules and gradient clipping; learning-rate schedules; parameter checkpoints.
 - [x] Vision: ResNet-18/34/50, MobileNetV2, ViT, U-Net, a CenterNet-style detector, box utilities (IoU, NMS, GIoU loss, mAP), mean IoU.
 - [x] Audio: FFT of any length, WAV in and out, resampling, spectrogram, mel filterbank, log mel spectrogram, MFCC, a CNN sound classifier.
