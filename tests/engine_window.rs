@@ -118,7 +118,8 @@ fn agree(what: &str, shapes: &[Vec<usize>], f: Fun<'_>, h: Fun<'_>) {
 
 #[test]
 fn convolutions_are_products_of_windows() {
-    let sizes: [(usize, usize, usize, &[usize], &[usize], Window); 7] = [
+    type Case<'a> = (usize, usize, usize, &'a [usize], &'a [usize], Window);
+    let sizes: [Case<'_>; 7] = [
         (
             2,
             3,
