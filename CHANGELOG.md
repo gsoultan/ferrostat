@@ -1,5 +1,114 @@
 # Changelog
 
+## Unreleased: half precision and quantized weights (mimir engine port, step E1)
+
+- `tensor::Bf16` and `tensor::F16`, the half-precision storage types,
+  with `tensor::half::{to_bf16, from_bf16, to_f16, from_f16}` for
+  slices: values round to nearest, ties to even, as mimir's.
+- `tensor::quant`: ggml's block-quantized types `Q8_0`, `Q4_K` and
+  `Q6_K` (`QType`), with `quantize` (ggml's reference quantizers),
+  `dequantize`, `dequantize_at`, the `QMatrix` weight matrix and
+  `qmatmul`, the product `x · Wᵀ` in integer arithmetic as llama.cpp
+  and mimir compute it.
+- Bit for bit the same as mimir: conversions, quantized bytes, decoded
+  values and products are checked against hashes computed by mimir's
+  own Go code (37 cases, plus 4 million conversions).
+- AVX2 kernels for single rows and AVX-512 VNNI kernels for tiles of
+  sixteen rows, chosen at run time, with a portable fallback; every
+  kernel gives the same bits.
+- First `unsafe` in the crate, confined to `tensor::qkernel`: loading
+  SIMD vectors from fixed-size array references and calling the kernels
+  after the CPU check. The crate root now denies `unsafe` instead of
+  forbidding it, so that such modules can opt in one by one.
+- On 4 cores against mimir's assembly (2048 × 2048 weights): a 64-row
+  Q8_0 product takes 2.6 ms (mimir 3.6 ms), Q4_K 1.4 ms (mimir 1.0 ms),
+  Q6_K 1.7 ms (mimir 1.2 ms); a single row takes 154, 95 and 106 µs
+  (mimir 113, 78 and 121 µs). No call allocates after the first.
+
+## Unreleased: more layers and graph networks (mimir parity, step 2d)
+
+- `nn::Conv1dLayer`, `ConvTranspose1dLayer` and `Conv3dLayer`.
+- `nn::GroupNorm` (with or without an affine part) and `nn::Upsample`
+  (nearest, by an integer factor).
+- `nn::Lora`: a frozen base `Linear` plus a trainable low-rank update,
+  with `merge` to fold it back in.
+- Graph neural networks: `nn::Graph` (edge lists with self loops and
+  degree coefficients computed once), `GcnConv`, `SageConv` (mean) and
+  `GatConv` (multi-head, concatenated or averaged), as PyTorch
+  Geometric. Built on two new tape operations, `Tape::aggregate` and
+  `Tape::segment_sum`, which group edges by node once and then run in
+  parallel over nodes with no atomics.
+- Stacked RNN, LSTM and GRU layers take dropout between layers
+  (`with_layer_dropout`).
+- GroupNorm, Upsample, GCN, GraphSAGE, GAT and LoRA match PyTorch 2.16
+  to 1e−12. A GCN plus GAT training step on 100k nodes and 1M edges
+  takes 350 ms and allocates nothing after the first.
+
+## Unreleased: derivative and function transforms (mimir parity, step 2c)
+
+- `tensor::Dual`, a dual number that is a `Float`: a `Tape<Dual<F>>`
+  runs every operation with tangents, giving forward mode and, through
+  `backward`, forward over reverse. Operations that compute through
+  `f64` (linear algebra, FFTs, `cumsum`, `logcumsumexp`, `var`, `fmod`,
+  `digamma`, batch norm, the samplers) return an error on duals rather
+  than drop the tangent; `exp2`, `log2`, `lgamma` and `erfinv` carry it.
+- `tensor::vjp`, `jvp`, `jacobian` (reverse mode, a backward pass per
+  row), `jacobian_fwd` (forward mode, a run per column), `hessian` and
+  `hvp` (forward over reverse), as `torch.autograd.functional` and JAX.
+- `Tape::backward_with` (a seeded backward pass, `y.backward(seed)`),
+  `clear_grads` and `requires_grad`.
+- `Tape::checkpoint`: runs a function on a scratch tape and again for
+  the gradient, keeping only its output (`torch.utils.checkpoint`).
+- `Tape::vmap` and `Tape::scan` (forward or reverse), mimir's `VMap` and
+  `Scan`, with gradients through every step.
+- Jacobian, JVP, VJP, Hessian and HVP match PyTorch 2.16 to 1e−12;
+  checkpointed, mapped and scanned training steps allocate nothing after
+  the first.
+
+## Unreleased: linear algebra and Fourier transforms on the tape (mimir parity, step 2b)
+
+- Batched linear algebra with gradients, as `torch.linalg`: `solve`
+  (broadcasting, vector right-hand sides), `triangular_solve`, `cholesky`,
+  `inv`, `det`, `slogdet`, `qr` (LAPACK's signs), `eigh` and `svd`
+  (reduced). Factorizations run in `f64` whatever the element type, one
+  matrix per thread: Householder QR, tridiagonal QL for `eigh` and
+  Golub–Kahan for `svd`. Eigenvectors and singular vectors follow mimir's
+  sign rule (the first element at least half the largest is positive).
+- Singular, non-square, not positive definite and non-finite input is an
+  error or NaN, never a panic or a hang.
+- `fft`, `ifft`, `rfft` and `irfft` with gradients, as `torch.fft`
+  (complex values as a trailing dimension of 2, unnormalized forward,
+  `1/n` inverse): powers of two by radix-2, any other length by
+  Bluestein's algorithm, `O(n log n)` for every length.
+- Every value and gradient matches PyTorch 2.16 in `f64` to 1e−12;
+  training steps through them allocate nothing after the first. A batch
+  of 16 matrices of 128 × 128 solves, takes `eigh` and `svd` forward and
+  backward in 72 ms.
+
+## Unreleased: more tensor operations (mimir parity, step 2a)
+
+- Indexing on the tape: `gather`, `scatter`, `scatter_add`, `slice`,
+  `slice_scatter`, `pad`, `flip`, `unfold`, `stack`, `split`, `squeeze`,
+  `unsqueeze` and `flatten`, with PyTorch's rules (the last of repeated
+  scatter positions lands; indices are whole numbers held as values and
+  checked, so a bad one is an error).
+- Ordering: `sort`, `argsort` and `topk` (stable, NaN above every number,
+  −0 equal to +0), `argmax` (first on a tie, NaN largest) and `cummax`;
+  the values' gradients flow back to their positions.
+- Running and reducing: `cumsum` (added in `f64`), `logcumsumexp` (no
+  overflow, no NaN gradient from leading −∞), `var` (sample variance) and
+  `min`.
+- `where_`, `fmod` and the comparisons `equal`, `less` and `greater`.
+- New element-wise functions: `exp2`, `log2`, `lgamma`, `digamma` and
+  `erfinv`, with gradients (digamma's from a new `special::trigamma`,
+  within 4e−15 of mpmath).
+- `conv1d`, `conv_transpose1d` (`Conv1d` settings) and `conv3d` (`Conv3d`
+  settings), with groups, stride, padding and dilation.
+- `rand_gamma` (Gamma samples with the implicit reparameterization
+  gradient, within 2e−13 of mpmath) and `rand_poisson`.
+- Every value and gradient matches PyTorch 2.16 in `f64` to 1e−12, and a
+  training step through all of them allocates nothing after the first.
+
 ## Unreleased: missing values, categories and XGBoost models in trees (mimir parity)
 
 - Trees, forests and boosting read NaN as a missing value: each split

@@ -379,9 +379,173 @@ fn main() {
                 tape.backward(l)
             });
         }
+        // A 3-D conv forward and backward: 8 volumes 4×16×32×32, 8 filters.
+        let mut tape = Tape::<f32>::new();
+        let k3 = tape.param(
+            Tensor::randn(&[8, 4, 3, 3, 3], &mut rng).unwrap_or_else(|_| Tensor::scalar(0.0)),
+        );
+        let vol = Tensor::<f32>::randn(&[8, 4, 16, 32, 32], &mut rng);
+        if let (Ok(k3), Ok(vol)) = (k3, vol) {
+            b.run("conv3d_fwd_bwd_8x4x16x32x32_8", 8, || {
+                tape.reset();
+                let iv = tape.input(&vol)?;
+                let c = tape.conv3d(iv, k3, ferrostat::tensor::Conv3d::new(1, 1))?;
+                let l = tape.mean_all(c)?;
+                tape.backward(l)
+            });
+        }
+        // Sort and top-k with gradients over 1024 rows of 1024.
+        let mut tape = Tape::<f32>::new();
+        let rows = Tensor::<f32>::randn(&[1024, 1024], &mut rng).and_then(|t| tape.param(t));
+        if let Ok(w) = rows {
+            b.run("sort_topk_fwd_bwd_1024x1024", 1 << 20, || {
+                tape.reset();
+                let (s, _) = tape.sort(w, 1, false)?;
+                let (t, _) = tape.topk(w, 32, 1, true)?;
+                let a = tape.cumsum(s, 1)?;
+                let a = tape.mean_all(a)?;
+                let t = tape.mean_all(t)?;
+                let l = tape.add(a, t)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+        }
+        // Batched solve, eigh and SVD, forward and backward.
+        let (nb, n) = if cfg!(debug_assertions) {
+            (2, 8)
+        } else {
+            (16, 128)
+        };
+        let mut tape = Tape::<f64>::new();
+        if let Ok(Ok(a)) = Tensor::<f64>::randn(&[nb, n, n], &mut rng).map(|t| tape.param(t)) {
+            b.run(
+                "linalg_solve_eigh_svd_fwd_bwd_16x128x128",
+                (nb * n * n) as u64,
+                || {
+                    tape.reset();
+                    let x = tape.solve(a, a)?;
+                    let at = tape.transpose(a, 1, 2)?;
+                    let s = tape.add(a, at)?;
+                    let (w, _) = tape.eigh(s)?;
+                    let (_, sv, _) = tape.svd(a)?;
+                    let x = tape.mean_all(x)?;
+                    let w = tape.mean_all(w)?;
+                    let sv = tape.mean_all(sv)?;
+                    let l = tape.add(x, w)?;
+                    let l = tape.add(l, sv)?;
+                    tape.zero_grad();
+                    tape.backward(l)
+                },
+            );
+        }
+    }
+
+    {
+        use ferrostat::tensor::{Tape, Tensor};
+        let mut rng = Rng::seed_from_u64(13);
+        // 256 signals of 4096 (radix 2) and of 4095 (Bluestein) samples.
+        let (rows, len) = if cfg!(debug_assertions) {
+            (2, 64)
+        } else {
+            (256, 4096)
+        };
+        let mut tape = Tape::<f32>::new();
+        let x = Tensor::<f32>::randn(&[rows, len], &mut rng).and_then(|t| tape.param(t));
+        if let Ok(x) = x {
+            b.run("rfft_irfft_fwd_bwd_256x4096", (rows * len) as u64, || {
+                tape.reset();
+                let f = tape.rfft(x, 1)?;
+                let y = tape.irfft(f, 1, Some(len))?;
+                let l = tape.mean_all(y)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+            b.run(
+                "rfft_irfft_fwd_bwd_256x4095_bluestein",
+                (rows * len) as u64,
+                || {
+                    tape.reset();
+                    let s = tape.slice(x, &[(0, rows), (0, len - 1)])?;
+                    let f = tape.rfft(s, 1)?;
+                    let y = tape.irfft(f, 1, Some(len - 1))?;
+                    let l = tape.mean_all(y)?;
+                    tape.zero_grad();
+                    tape.backward(l)
+                },
+            );
+        }
+    }
+
+    b.group("quant");
+    {
+        // Products by block-quantized weights, mimir's BenchmarkQMatMul
+        // sizes: a decoding step (one row) and a prompt (64 rows).
+        use ferrostat::tensor::quant::{qmatmul, QMatrix, QScratch, QType};
+        let mut rng = Rng::seed_from_u64(17);
+        let (n, k) = if cfg!(debug_assertions) {
+            (64, 256)
+        } else {
+            (2048, 2048)
+        };
+        let w: Vec<f32> = (0..n * k).map(|_| rng.next_f64() as f32 - 0.5).collect();
+        let x: Vec<f32> = (0..64 * k).map(|_| rng.next_f64() as f32 - 0.5).collect();
+        let mut out = vec![0.0f32; 64 * n];
+        let mut scratch = QScratch::new();
+        for (qt, name) in [
+            (QType::Q8_0, "q8_0"),
+            (QType::Q4K, "q4_K"),
+            (QType::Q6K, "q6_K"),
+        ] {
+            if let Ok(q) = QMatrix::quantize(qt, &w, n, k) {
+                b.run(
+                    &format!("qmatmul_{name}_1x2048x2048"),
+                    (n * k) as u64,
+                    || qmatmul(&x[..k], 1, &q, &mut out[..n], &mut scratch),
+                );
+                b.run(
+                    &format!("qmatmul_{name}_64x2048x2048"),
+                    (64 * n * k) as u64,
+                    || qmatmul(&x, 64, &q, &mut out, &mut scratch),
+                );
+            }
+        }
+        let mut bytes = vec![0u8; QType::Q4K.bytes(n * k).unwrap_or(0)];
+        b.run("quantize_q4_K_4m", (n * k) as u64, || {
+            ferrostat::tensor::quant::quantize(QType::Q4K, &w, &mut bytes)
+        });
     }
 
     b.group("nn");
+    {
+        // GCN and GAT over 100 000 nodes and 1 000 000 edges, 32 features.
+        use ferrostat::nn::{GatConv, GcnConv, Graph};
+        use ferrostat::tensor::{Tape, Tensor};
+        let mut rng = Rng::seed_from_u64(16);
+        let (n, e) = if cfg!(debug_assertions) {
+            (100, 1000)
+        } else {
+            (100_000, 1_000_000)
+        };
+        let src: Vec<usize> = (0..e).map(|_| rng.next_u64() as usize % n).collect();
+        let dst: Vec<usize> = (0..e).map(|_| rng.next_u64() as usize % n).collect();
+        let mut tape = Tape::<f32>::new();
+        let built = Graph::new(n, &src, &dst).and_then(|g| {
+            let gcn = GcnConv::new(&mut tape, 32, 32, &mut rng)?;
+            let gat = GatConv::new(&mut tape, 32, 8, 4, true, &mut rng)?;
+            let x = tape.param(Tensor::randn(&[n, 32], &mut rng)?)?;
+            Ok((g, gcn, gat, x))
+        });
+        if let Ok((g, gcn, mut gat, x)) = built {
+            b.run("gcn_gat_fwd_bwd_100k_nodes_1m_edges", e as u64, || {
+                tape.reset();
+                let h = gcn.convolve(&mut tape, &g, x)?;
+                let y = gat.convolve(&mut tape, &g, h)?;
+                let l = tape.mean_all(y)?;
+                tape.zero_grad();
+                tape.backward(l)
+            });
+        }
+    }
     {
         use ferrostat::nn::optim::Optimizer;
         use ferrostat::nn::{Cell, Module, Recurrent, TransformerBlock};

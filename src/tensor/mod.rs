@@ -27,10 +27,20 @@
 //! products, convolutions and reductions run on all cores (looma), and
 //! every result is the same, bit for bit, on any number of threads.
 
+mod dense;
+mod dual;
+pub mod half;
 mod kernels;
+mod qkernel;
+pub mod quant;
 mod tape;
+mod transform;
 
-pub use tape::{Conv2d, Pool2d, Tape, Var};
+pub use dual::Dual;
+pub use half::{Bf16, F16};
+pub use quant::{QMatrix, QScratch, QType};
+pub use tape::{CheckpointFn, Conv1d, Conv2d, Conv3d, Pool2d, Tape, Var};
+pub use transform::{hessian, hvp, jacobian, jacobian_fwd, jvp, vjp};
 
 use crate::error::{Result, StatError};
 use crate::random::Rng;
@@ -70,6 +80,9 @@ pub trait Float:
     const NEG_INFINITY: Self;
     /// The type's machine epsilon.
     const EPSILON: Self;
+    /// Whether values carry a tangent ([`Dual`]): operations that compute
+    /// through `f64` refuse them rather than drop it.
+    const DUAL: bool = false;
     /// The nearest value to `v`.
     fn from_f64(v: f64) -> Self;
     /// The value as `f64` (exact).
@@ -102,6 +115,13 @@ pub trait Float:
     fn is_nan(self) -> bool;
     /// `true` for a finite value.
     fn is_finite(self) -> bool;
+    /// `f(x)` for a scalar function on `f64` with derivative `df`: the
+    /// value through `f64`, and for a [`Dual`] the tangent by the chain
+    /// rule.
+    fn lift(self, f: fn(f64) -> f64, df: fn(f64) -> f64) -> Self {
+        let _ = df;
+        Self::from_f64(f(self.to_f64()))
+    }
     /// `erf x`, from ferrostat's `f64` erf.
     fn erf(self) -> Self {
         Self::from_f64(crate::special::erf(self.to_f64()))

@@ -152,14 +152,14 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Recommendations: ALS matrix factorization (Hu–Koren–Volinsky implicit feedback; weighted-λ ratings).
 - [x] Association rules: Apriori with support, confidence and lift.
 - [x] Forecasting: damped Holt–Winters, Croston (SBA, TSB), a global gradient-boosted forecaster with known-ahead inputs and holiday events, hierarchical reconciliation (bottom-up, OLS, structural WLS, MinT).
-- [x] Tensors and autograd: f32/f64 tensors up to 6-D, a tape with pooled buffers, broadcasting element-wise ops, batched matmul, reductions, softmax, shape ops, embedding lookup, fused cross-entropy, layer norm, conv2d, pooling.
-- [x] Neural networks: linear, convolution, embedding, layer/RMS/batch norm, dropout, RNN/LSTM/GRU, multi-head attention and transformer blocks; 15 losses; 10 optimizers with PyTorch's update rules and gradient clipping; learning-rate schedules; parameter checkpoints.
+- [x] Tensors and autograd: f32/f64 tensors up to 6-D, a tape with pooled buffers, broadcasting element-wise ops, batched matmul, reductions, softmax, shape ops, gather/scatter, sort/top-k, cumulative ops, `where`, embedding lookup, fused cross-entropy, layer norm, conv1d/2d/3d, pooling, Gamma and Poisson draws, batched linear algebra (solve, Cholesky, inverse, det, QR, eigh, SVD) and FFTs, all with gradients; dual-number forward mode, VJP/JVP, Jacobian, Hessian, checkpointing, vmap and scan; bf16/f16 storage and Q8_0/Q4_K/Q6_K quantized weights with AVX2 and AVX-512 VNNI products.
+- [x] Neural networks: linear, convolution (1-D/2-D/3-D, transposed 1-D), embedding, layer/RMS/batch/group norm, upsampling, LoRA, graph convolutions (GCN, GraphSAGE, GAT), dropout, RNN/LSTM/GRU, multi-head attention and transformer blocks; 15 losses; 10 optimizers with PyTorch's update rules and gradient clipping; learning-rate schedules; parameter checkpoints.
 - [x] Vision: ResNet-18/34/50, MobileNetV2, ViT, U-Net, a CenterNet-style detector, box utilities (IoU, NMS, GIoU loss, mAP), mean IoU.
 - [x] Audio: FFT of any length, WAV in and out, resampling, spectrogram, mel filterbank, log mel spectrogram, MFCC, a CNN sound classifier.
 - [x] Reinforcement learning: PPO, DQN (double Q, target network), CartPole and Chain environments, fitted Q-iteration and doubly robust off-policy evaluation from logs.
 - [x] Large language models: Llama/Qwen/Gemma-style decoders (GQA, RoPE, sliding windows, soft caps), training loss with learn masks, KV-cache decoding, top-k/top-p sampling, LoRA fine-tuning, save and merge.
 - [x] Text: BERT's WordPiece tokenizer (matches Hugging Face), vocabulary building, BERT encoder and classifier with padding masks.
-- [ ] Tensors, later: second derivatives, FFT, linear-algebra gradients, vmap/JVP, half precision, quantized weights.
+- [ ] Engine, later (mimir engine port): lazy graph and scheduler, SIMD GEMM, memory-mapped weights, GPU backends.
 - [x] AutoML: search over boosted trees, forests, linear models, SVMs, k-NN and naive Bayes by cross-validated log loss or RMSE (held-out fifth past 20 000 rows), with greedy ensemble selection (Caruana et al. 2004).
 - [x] Multi-core fitting and prediction on looma.
 - [x] Fitting on shares of the rows: gradient boosting across processes from shared histogram sums (a `Group` trait), and merging forests, boosted ensembles and linear models fit apart.

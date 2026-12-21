@@ -503,6 +503,185 @@ fn training_steps_on_a_tape_never_allocate() {
 }
 
 #[test]
+fn indexing_ordering_and_convolution_steps_never_allocate() {
+    use ferrostat::tensor::{Conv1d, Conv3d, Tape, Tensor};
+    let mut rng = Rng::seed_from_u64(9);
+    let mut tape = Tape::<f32>::new();
+    let w = tape
+        .param(Tensor::randn(&[8, 16], &mut rng).unwrap())
+        .unwrap();
+    let k1 = tape
+        .param(Tensor::randn(&[4, 2, 3], &mut rng).unwrap())
+        .unwrap();
+    let k3 = tape
+        .param(Tensor::randn(&[2, 1, 2, 2, 2], &mut rng).unwrap())
+        .unwrap();
+    let step = |tape: &mut Tape<f32>| {
+        tape.reset();
+        let (s, p) = tape.sort(w, 1, true).unwrap();
+        let (t, _) = tape.topk(s, 4, 1, true).unwrap();
+        let g = tape.gather(w, 1, p).unwrap();
+        let c = tape.cumsum(g, 1).unwrap();
+        let l = tape.logcumsumexp(c, 0).unwrap();
+        let (m, _) = tape.cummax(l, 1).unwrap();
+        let e = tape.exp2(m).unwrap();
+        let cond = tape.greater(e, w).unwrap();
+        let wh = tape.where_(cond, w, g).unwrap();
+        let pd = tape.pad(wh, &[(1, 1), (2, 0)], 0.0).unwrap();
+        let fl = tape.flip(pd, &[1]).unwrap();
+        let sl = tape.slice(fl, &[(1, 9), (0, 16)]).unwrap();
+        let un = tape.unfold(sl, 1, 4, 4).unwrap();
+        let v = tape.var(un, 2, false).unwrap();
+        let mn = tape.min(v, 1, false).unwrap();
+        let x1 = tape.reshape(w, &[4, 2, 16]).unwrap();
+        let c1 = tape.conv1d(x1, k1, Conv1d::new(1, 1)).unwrap();
+        let x3 = tape.reshape(w, &[1, 1, 2, 4, 16]).unwrap();
+        let c3 = tape.conv3d(x3, k3, Conv3d::new(1, 1)).unwrap();
+        let st = tape.stack(&[t, t], 0).unwrap();
+        let a = tape.sum_all(mn).unwrap();
+        let b = tape.mean_all(c1).unwrap();
+        let c = tape.mean_all(c3).unwrap();
+        let d = tape.mean_all(st).unwrap();
+        let ab = tape.add(a, b).unwrap();
+        let cd = tape.add(c, d).unwrap();
+        let loss = tape.add(ab, cd).unwrap();
+        tape.zero_grad();
+        tape.backward(loss).unwrap();
+    };
+    step(&mut tape);
+    step(&mut tape);
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}
+
+#[test]
+fn linear_algebra_and_fourier_steps_never_allocate() {
+    use ferrostat::tensor::{Tape, Tensor};
+    let mut rng = Rng::seed_from_u64(10);
+    let mut tape = Tape::<f64>::new();
+    let a = tape
+        .param(Tensor::randn(&[3, 6, 6], &mut rng).unwrap())
+        .unwrap();
+    let b = tape
+        .param(Tensor::randn(&[6, 2], &mut rng).unwrap())
+        .unwrap();
+    let step = |tape: &mut Tape<f64>| {
+        tape.reset();
+        let at = tape.transpose(a, 1, 2).unwrap();
+        let spd = tape.matmul(a, at).unwrap();
+        let x = tape.solve(a, b).unwrap();
+        let tri = tape.triangular_solve(a, b, true).unwrap();
+        let l = tape.cholesky(spd).unwrap();
+        let inv = tape.inv(a).unwrap();
+        let det = tape.det(a).unwrap();
+        let (_, logabs) = tape.slogdet(a).unwrap();
+        let (q, r) = tape.qr(a).unwrap();
+        let (w, v) = tape.eigh(spd).unwrap();
+        let (u, sv, vh) = tape.svd(a).unwrap();
+        let c = tape.reshape(b, &[6, 2]).unwrap();
+        let f = tape.fft(c, 0).unwrap();
+        let fi = tape.ifft(f, 0).unwrap();
+        let rf = tape.rfft(a, 2).unwrap();
+        let ir = tape.irfft(rf, 2, Some(6)).unwrap();
+        let rs = tape.reshape(b, &[3, 2, 2]).unwrap();
+        let ir5 = tape.irfft(rs, 1, Some(5)).unwrap();
+        let parts = [
+            x, tri, l, inv, det, logabs, q, r, w, v, u, sv, vh, fi, ir, ir5,
+        ];
+        let mut loss = tape.mean_all(parts[0]).unwrap();
+        for &p in &parts[1..] {
+            let m = tape.mean_all(p).unwrap();
+            loss = tape.add(loss, m).unwrap();
+        }
+        tape.zero_grad();
+        tape.backward(loss).unwrap();
+    };
+    step(&mut tape);
+    step(&mut tape);
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}
+
+#[test]
+fn checkpoint_vmap_and_scan_steps_never_allocate() {
+    use ferrostat::tensor::{Tape, Tensor, Var};
+    fn block(t: &mut Tape<f32>, v: &[Var]) -> ferrostat::Result<Var> {
+        let h = t.matmul(v[0], v[1])?;
+        t.tanh(h)
+    }
+    let mut rng = Rng::seed_from_u64(14);
+    let mut tape = Tape::<f32>::new();
+    let w = tape
+        .param(Tensor::randn(&[8, 8], &mut rng).unwrap())
+        .unwrap();
+    let x = tape
+        .param(Tensor::randn(&[6, 8], &mut rng).unwrap())
+        .unwrap();
+    let step = |tape: &mut Tape<f32>| {
+        tape.reset();
+        let c = tape.checkpoint(block, &[x, w]).unwrap();
+        let m = tape
+            .vmap(&[c], 0, |t, r| {
+                let e = t.exp(r[0])?;
+                t.sum_all(e)
+            })
+            .unwrap();
+        let h0 = tape.input_fn(&[8], |_| 0.0).unwrap();
+        let (h, _) = tape
+            .scan(h0, &[x], 0, true, |t, h, xt| {
+                let s = t.add(h, xt[0])?;
+                let n = t.tanh(s)?;
+                Ok((n, n))
+            })
+            .unwrap();
+        let a = tape.sum_all(m).unwrap();
+        let b = tape.sum_all(h).unwrap();
+        let loss = tape.add(a, b).unwrap();
+        tape.zero_grad();
+        tape.backward(loss).unwrap();
+    };
+    step(&mut tape);
+    step(&mut tape);
+    assert_eq!(allocations(|| step(&mut tape)), 0);
+}
+
+#[test]
+fn graph_layer_and_group_norm_steps_never_allocate() {
+    use ferrostat::nn::{GatConv, GcnConv, Graph, GroupNorm, Module, SageConv, Upsample};
+    use ferrostat::tensor::{Tape, Tensor};
+    let mut rng = Rng::seed_from_u64(15);
+    let mut tape = Tape::<f32>::new();
+    let n = 64;
+    let src: Vec<usize> = (0..4 * n).map(|i| (i * 7 + 3) % n).collect();
+    let dst: Vec<usize> = (0..4 * n).map(|i| (i * 13 + 1) % n).collect();
+    let g = Graph::new(n, &src, &dst).unwrap();
+    let gcn = GcnConv::new(&mut tape, 8, 8, &mut rng).unwrap();
+    let mut sage = SageConv::new(&mut tape, 8, 8, &mut rng).unwrap();
+    let mut gat = GatConv::new(&mut tape, 8, 4, 2, true, &mut rng).unwrap();
+    let mut gn = GroupNorm::new(&mut tape, 2, 4).unwrap();
+    let x = tape
+        .param(Tensor::randn(&[n, 8], &mut rng).unwrap())
+        .unwrap();
+    let step =
+        |tape: &mut Tape<f32>, sage: &mut SageConv, gat: &mut GatConv, gn: &mut GroupNorm| {
+            tape.reset();
+            let a = gcn.convolve(tape, &g, x).unwrap();
+            let b = sage.convolve(tape, &g, a).unwrap();
+            let c = gat.convolve(tape, &g, b).unwrap();
+            let im = tape.reshape(c, &[4, 4, 4, 8]).unwrap();
+            let im = gn.forward(tape, im).unwrap();
+            let up = Upsample { factor: 2 }.forward(tape, im).unwrap();
+            let loss = tape.mean_all(up).unwrap();
+            tape.zero_grad();
+            tape.backward(loss).unwrap();
+        };
+    step(&mut tape, &mut sage, &mut gat, &mut gn);
+    step(&mut tape, &mut sage, &mut gat, &mut gn);
+    assert_eq!(
+        allocations(|| step(&mut tape, &mut sage, &mut gat, &mut gn)),
+        0
+    );
+}
+
+#[test]
 fn neural_network_training_steps_never_allocate() {
     use ferrostat::nn::optim::Optimizer;
     use ferrostat::nn::{
@@ -883,4 +1062,37 @@ fn tukey_mcnemar_fisher_rxc_type3_never_allocate() {
     };
     let _ = run(&mut ws);
     assert_eq!(allocations(|| run(&mut ws)), 0);
+}
+
+#[test]
+fn half_and_quantized_kernels_never_allocate() {
+    use ferrostat::tensor::half::{self, Bf16, F16};
+    use ferrostat::tensor::quant::{self, QMatrix, QScratch, QType};
+    let (n, k, m) = (64, 1024, 40);
+    let w: Vec<f32> = data(n * k).iter().map(|&v| v as f32).collect();
+    let x: Vec<f32> = data(m * k).iter().map(|&v| v as f32).collect();
+    let mut b16 = vec![Bf16::default(); w.len()];
+    let mut f16 = vec![F16::default(); w.len()];
+    let mut back = vec![0.0f32; w.len()];
+    let mut out = vec![0.0f32; m * n];
+    let mut scratch = QScratch::new();
+    half::to_bf16(&w, &mut b16).unwrap();
+    for qt in [QType::Q8_0, QType::Q4K, QType::Q6K] {
+        let q = QMatrix::quantize(qt, &w, n, k).unwrap();
+        let mut bytes = vec![0u8; qt.bytes(n * k).unwrap()];
+        // Warm up: the scratch grows once per shape.
+        quant::qmatmul(&x, m, &q, &mut out, &mut scratch).unwrap();
+        quant::qmatmul(&x[..k], 1, &q, &mut out[..n], &mut scratch).unwrap();
+        assert_no_alloc!(
+            quant::qmatmul(&x, m, &q, &mut out, &mut scratch).unwrap(),
+            quant::qmatmul(&x[..k], 1, &q, &mut out[..n], &mut scratch).unwrap(),
+            quant::quantize(qt, &w, &mut bytes).unwrap(),
+            quant::dequantize(qt, &bytes, &mut back).unwrap(),
+            q.row_into(3, &mut back[..k]).unwrap(),
+            half::to_bf16(&w, &mut b16).unwrap(),
+            half::from_bf16(&b16, &mut back).unwrap(),
+            half::to_f16(&w, &mut f16).unwrap(),
+            half::from_f16(&f16, &mut back).unwrap()
+        );
+    }
 }
