@@ -29,6 +29,7 @@
 
 mod dense;
 mod dual;
+pub(crate) mod gemm;
 pub mod half;
 pub(crate) mod kernels;
 mod qkernel;
@@ -126,11 +127,31 @@ pub trait Float:
     fn erf(self) -> Self {
         Self::from_f64(crate::special::erf(self.to_f64()))
     }
+    /// Whether [`product`](Float::product) computes anything.
+    #[doc(hidden)]
+    const FAST: bool = false;
+    /// `c (+)= op(a) · op(b)` by SIMD kernels, `op` transposing where
+    /// `flip` says so; `m × k × n` are the sizes of the product. Says
+    /// whether it did.
+    #[doc(hidden)]
+    fn product(
+        a: &[Self],
+        b: &[Self],
+        flip: [bool; 2],
+        c: &mut [Self],
+        size: [usize; 3],
+        acc: bool,
+        serial: bool,
+    ) -> bool {
+        let _ = (a, b, flip, c, size, acc, serial);
+        false
+    }
 }
 
 macro_rules! float_impl {
-    ($t:ty) => {
+    ($t:ty $(, $extra:item)*) => {
         impl Float for $t {
+            $($extra)*
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
             const NEG_INFINITY: Self = <$t>::NEG_INFINITY;
@@ -202,7 +223,32 @@ macro_rules! float_impl {
         }
     };
 }
-float_impl!(f32);
+float_impl!(
+    f32,
+    const FAST: bool = true;,
+    fn product(
+        a: &[f32],
+        b: &[f32],
+        flip: [bool; 2],
+        c: &mut [f32],
+        [m, k, n]: [usize; 3],
+        acc: bool,
+        serial: bool,
+    ) -> bool {
+        use gemm::Mat;
+        let a = if flip[0] {
+            Mat::rows(a, m).t()
+        } else {
+            Mat::rows(a, k)
+        };
+        let b = if flip[1] {
+            Mat::rows(b, k).t()
+        } else {
+            Mat::rows(b, n)
+        };
+        gemm::gemm(a, b, c, n, [m, k, n], acc, serial).is_ok()
+    }
+);
 float_impl!(f64);
 
 /// A tensor's dimensions: at most [`MAX_DIMS`], stored inline (`Copy`,

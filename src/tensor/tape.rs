@@ -2330,7 +2330,11 @@ impl<T: Float> Tape<T> {
             } else {
                 self.take(sa.numel())?
             };
-            let mut sc = self.take_dirty(if nb == 1 { k::nt_scratch(n, kk) } else { 0 })?;
+            let mut sc = self.take_dirty(if nb == 1 {
+                k::nt_scratch::<T>(n, kk)
+            } else {
+                0
+            })?;
             let db = self.data(b);
             if nb == 1 {
                 k::gemm_nt(dy, db, &mut g, n, kk, false, false, &mut sc);
@@ -2361,7 +2365,11 @@ impl<T: Float> Tape<T> {
             } else {
                 self.take(sb.numel())?
             };
-            let mut sc = self.take_dirty(if nb == 1 { k::tn_scratch(m, kk, n) } else { 0 })?;
+            let mut sc = self.take_dirty(if nb == 1 {
+                k::tn_scratch::<T>(m, kk, n)
+            } else {
+                0
+            })?;
             let da = self.data(a);
             if nb == 1 {
                 k::gemm_tn(da, dy, &mut g, m, kk, n, false, false, &mut sc);

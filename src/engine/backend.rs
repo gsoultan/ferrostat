@@ -10,7 +10,7 @@ use super::view::{Dims, Runs, View, MAX_RANK};
 use super::{eval::max, gomath};
 use crate::error::{Result, StatError};
 use crate::ml::par;
-use crate::tensor::kernels;
+use crate::tensor::gemm::{gemm, Mat};
 
 /// What a [`Kernel`] computes. `Int32` elements lie in the `f32` buffers
 /// as their bits.
@@ -28,7 +28,7 @@ pub(super) enum KernelOp {
     },
     /// The sum or largest element over the dimensions in `mask`.
     Reduce { max: bool, int: bool, mask: u8 },
-    /// `[..., m, k] × [..., k, n]`; both matrices are packed row-major.
+    /// `[..., m, k] × [..., k, n]`.
     MatMul,
     /// `fill`, and over it each input's elements from its `starts` on.
     Assemble {
@@ -155,7 +155,7 @@ impl Backend for Cpu {
             }
             KernelOp::MatMul => {
                 let ((a, va), (b, vb)) = (input(0)?, input(1)?);
-                matmul(a, va, b, vb, out);
+                matmul(a, va, b, vb, out)?;
             }
             KernelOp::Assemble { fill, starts } => {
                 for i in 0..starts.len() {
@@ -407,32 +407,48 @@ fn batch_view(v: &View) -> View {
     out
 }
 
-fn matmul(a: &[f32], va: &View, b: &[f32], vb: &View, out: &mut [f32]) {
+fn matmul(a: &[f32], va: &View, b: &[f32], vb: &View, out: &mut [f32]) -> Result<()> {
     let r = va.shape.rank();
     let (m, k, n) = (va.shape[r - 2], va.shape[r - 1], vb.shape[r - 1]);
     if k == 0 {
         out.fill(0.0);
-        return;
+        return Ok(());
     }
     let (ba, bb) = (batch_view(va), batch_view(vb));
-    let batches = out.len() / (m * n);
-    let pair = |i: usize| {
+    let one = |i: usize, c: &mut [f32], serial: bool| {
         let (oa, ob) = (Runs::new(&ba, i).next(1).0, Runs::new(&bb, i).next(1).0);
-        (&a[oa..oa + m * k], &b[ob..ob + k * n])
+        let a = Mat {
+            data: a,
+            off: oa,
+            rs: va.strides[r - 2],
+            cs: va.strides[r - 1],
+        };
+        let b = Mat {
+            data: b,
+            off: ob,
+            rs: vb.strides[r - 2],
+            cs: vb.strides[r - 1],
+        };
+        gemm(a, b, c, n, [m, k, n], false, serial)
     };
-    if batches >= looma::current_num_threads() {
-        par::rows(out, m * n, m * n * k, |first, blk| {
-            for (i, c) in blk.chunks_exact_mut(m * n).enumerate() {
-                let (a, b) = pair(first + i);
-                kernels::gemm_serial(a, b, c, k, n, false);
-            }
-        });
-    } else {
-        for (i, c) in out.chunks_exact_mut(m * n).enumerate() {
-            let (a, b) = pair(i);
-            kernels::gemm(a, b, c, k, n, false);
-        }
+    if out.len() / (m * n) < looma::current_num_threads() {
+        return out
+            .chunks_exact_mut(m * n)
+            .enumerate()
+            .try_for_each(|(i, c)| one(i, c, false));
     }
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    par::rows(out, m * n, m * n * k, |first, blk| {
+        for (i, c) in blk.chunks_exact_mut(m * n).enumerate() {
+            if one(first + i, c, true).is_err() {
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+    if failed.into_inner() {
+        return Err(StatError::InvalidParameter("out of memory"));
+    }
+    Ok(())
 }
 
 fn assemble<'a>(

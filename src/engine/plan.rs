@@ -10,7 +10,7 @@
 //!    program that reads it if no other kernel does. Movement operations
 //!    become views of what they move.
 //! 2. **Kernels**, in the order of the graph, copying only where a
-//!    reshape or a matrix product cannot read a view.
+//!    reshape cannot be a view.
 //! 3. **Memory**: a value's memory is reused after its last reader; a
 //!    program writes over an input it is the last to read; an assigned
 //!    value is computed over the tensor it replaces if nothing after
@@ -508,7 +508,6 @@ struct Compiler<'a> {
     stored: Vec<bool>,
     loc: Vec<Loc>,
     fills: Vec<(u32, u32)>,
-    packs: Vec<(u32, u32)>,
     p: Plan,
 }
 
@@ -543,7 +542,6 @@ impl<'a> Compiler<'a> {
             stored: vec![false; n],
             loc: vec![Loc::Inner; n],
             fills: Vec::new(),
-            packs: Vec::new(),
             p: Plan::default(),
         }
     }
@@ -718,25 +716,6 @@ impl<'a> Compiler<'a> {
         (v, view)
     }
 
-    /// As [`read`](Self::read), with the rows of each matrix adjacent.
-    fn read_packed(&mut self, l: u32) -> (u32, View) {
-        let (v, view) = self.read(l);
-        let r = view.shape.rank();
-        let (m, k) = (view.shape[r - 2], view.shape[r - 1]);
-        if (k == 1 || view.strides[r - 1] == 1)
-            && (m == 1 || view.strides[r - 2] == k.cast_signed())
-        {
-            return (v, view);
-        }
-        let flat = View::contiguous(view.shape);
-        if let Some(p) = self.packs.iter().find(|p| p.0 == l) {
-            return (p.1, flat);
-        }
-        let c = self.step(KernelOp::Copy, view.shape, &[(v, view)], 1);
-        self.packs.push((l, c));
-        (c, flat)
-    }
-
     fn put(&mut self, l: u32, v: u32) {
         self.loc[l as usize] = Loc::At(v, View::contiguous(self.node(l).shape));
     }
@@ -786,10 +765,7 @@ impl<'a> Compiler<'a> {
                 self.put(l, v);
             }
             Op::MatMul => {
-                let (a, b) = (
-                    self.read_packed(self.src(l, 0)),
-                    self.read_packed(self.src(l, 1)),
-                );
+                let (a, b) = (self.read(self.src(l, 0)), self.read(self.src(l, 1)));
                 let v = self.product(a, b, n.shape);
                 self.put(l, v);
             }
@@ -850,7 +826,7 @@ impl<'a> Compiler<'a> {
     fn product(&mut self, a: (u32, View), b: (u32, View), shape: Dims) -> u32 {
         let r = shape.rank();
         let one = (0..r - 2).all(|i| b.1.strides[i] == 0 || shape[i] == 1);
-        if r > 2 && one && a.1.is_contiguous() && shape.numel() > 0 {
+        if r > 2 && one && shape.numel() > 0 {
             let (k, n) = (a.1.shape[r - 1], shape[r - 1]);
             let rows = shape.numel() / n;
             let pair = |x: usize, y: usize| {
@@ -859,15 +835,15 @@ impl<'a> Compiler<'a> {
                 d.push(y);
                 d
             };
-            let va = View {
-                offset: a.1.offset,
-                ..View::contiguous(pair(rows, k))
-            };
-            let vb = View {
-                offset: b.1.offset,
-                ..View::contiguous(pair(k, n))
-            };
-            return self.step(KernelOp::MatMul, pair(rows, n), &[(a.0, va), (b.0, vb)], 1);
+            if let (Some(va), true) = (a.1.reshape(pair(rows, k)), k > 0) {
+                let mut vb = View {
+                    shape: pair(k, n),
+                    strides: [0; MAX_RANK],
+                    offset: b.1.offset,
+                };
+                (vb.strides[0], vb.strides[1]) = (b.1.strides[r - 2], b.1.strides[r - 1]);
+                return self.step(KernelOp::MatMul, pair(rows, n), &[(a.0, va), (b.0, vb)], 1);
+            }
         }
         self.step(KernelOp::MatMul, shape, &[a, b], 1)
     }
@@ -1039,7 +1015,8 @@ impl<'a> Compiler<'a> {
 
     fn fallible(k: &KernelOp) -> bool {
         match k {
-            KernelOp::Gather { .. } | KernelOp::ScatterAdd { .. } => true,
+            // A product may find no memory for its panels.
+            KernelOp::Gather { .. } | KernelOp::ScatterAdd { .. } | KernelOp::MatMul => true,
             KernelOp::Fused { code, .. } => code.iter().any(|i| i.op == EOp::ModI),
             _ => false,
         }

@@ -339,6 +339,9 @@ pub(crate) fn gemm<T: Float>(a: &[T], b: &[T], c: &mut [T], k: usize, n: usize, 
     if n == 0 {
         return;
     }
+    if T::product(a, b, [false, false], c, [c.len() / n, k, n], acc, false) {
+        return;
+    }
     if k == 0 {
         if !acc {
             c.iter_mut().for_each(|v| *v = T::ZERO);
@@ -593,6 +596,9 @@ pub(crate) fn gemm_serial<T: Float>(a: &[T], b: &[T], c: &mut [T], k: usize, n: 
     if n == 0 {
         return;
     }
+    if T::product(a, b, [false, false], c, [c.len() / n, k, n], acc, true) {
+        return;
+    }
     if k == 0 {
         if !acc {
             c.iter_mut().for_each(|v| *v = T::ZERO);
@@ -616,8 +622,8 @@ fn gemm_nt_rows<T: Float>(a: &[T], b: &[T], c: &mut [T], k: usize, n: usize, acc
 /// Scratch [`gemm_nt`] wants for a `k`-long inner dimension and `n`
 /// output columns: short products run faster as `a · (bᵀ)` with `bᵀ`
 /// materialized.
-pub(crate) fn nt_scratch(k: usize, n: usize) -> usize {
-    if k < 64 {
+pub(crate) fn nt_scratch<T: Float>(k: usize, n: usize) -> usize {
+    if !T::FAST && k < 64 {
         k * n
     } else {
         0
@@ -640,7 +646,10 @@ pub(crate) fn gemm_nt<T: Float>(
     if n == 0 {
         return;
     }
-    let need = nt_scratch(k, n);
+    if T::product(a, b, [false, true], c, [c.len() / n, k, n], acc, serial) {
+        return;
+    }
+    let need = nt_scratch::<T>(k, n);
     if need > 0 && scratch.len() >= need {
         let bt = &mut scratch[..need];
         for j in 0..n {
@@ -733,8 +742,10 @@ fn tn_swaps(kc: usize, n: usize) -> bool {
 
 /// Scratch [`gemm_tn`] wants: one `kc × n` partial sum per block of rows
 /// of a tall `a` (and room for the transposed result when it swaps).
-pub(crate) fn tn_scratch(m: usize, kc: usize, n: usize) -> usize {
-    if tn_swaps(kc, n) {
+pub(crate) fn tn_scratch<T: Float>(m: usize, kc: usize, n: usize) -> usize {
+    if T::FAST {
+        0
+    } else if tn_swaps(kc, n) {
         kc * n + tn_split_len(m, n, kc)
     } else {
         tn_split_len(m, kc, n)
@@ -776,7 +787,10 @@ pub(crate) fn gemm_tn<T: Float>(
     if n == 0 {
         return;
     }
-    if tn_swaps(kc, n) && scratch.len() >= tn_scratch(m, kc, n) {
+    if T::product(a, b, [true, false], c, [kc, m, n], acc, serial) {
+        return;
+    }
+    if tn_swaps(kc, n) && scratch.len() >= tn_scratch::<T>(m, kc, n) {
         let (ct, rest) = scratch.split_at_mut(kc * n);
         gemm_tn(b, a, ct, m, n, kc, false, serial, rest);
         for (q, row) in c.chunks_exact_mut(n).enumerate() {

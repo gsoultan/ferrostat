@@ -476,6 +476,40 @@ fn main() {
         }
     }
 
+    b.group("product");
+    {
+        // mimir's BenchmarkSGEMM sizes, and a decoding step's row, in
+        // the lazy engine.
+        let mut g = ferrostat::engine::Engine::new();
+        for (m, k, n) in [
+            (64, 64, 64),
+            (256, 256, 256),
+            (512, 512, 512),
+            (1024, 1024, 1024),
+            (2048, 2048, 2048),
+            (1, 2048, 2048),
+        ] {
+            if cfg!(debug_assertions) && k > 64 {
+                break;
+            }
+            let made = g
+                .randn(1, &[m, k])
+                .and_then(|x| Ok((x, g.randn(2, &[k, n])?)));
+            if let Ok((x, y)) = made {
+                b.run(
+                    &format!("matmul_{m}x{k}x{n}"),
+                    (2 * m * k * n) as u64,
+                    || -> ferrostat::Result<()> {
+                        let at = g.mark();
+                        let z = g.matmul(x, y)?;
+                        g.realize(&[x, y, z])?;
+                        g.release(at)
+                    },
+                );
+            }
+        }
+    }
+
     b.group("quant");
     {
         // Products by block-quantized weights, mimir's BenchmarkQMatMul
