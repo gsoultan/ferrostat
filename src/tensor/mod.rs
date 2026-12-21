@@ -27,6 +27,7 @@
 //! products, convolutions and reductions run on all cores (looma), and
 //! every result is the same, bit for bit, on any number of threads.
 
+pub(crate) mod conv;
 mod dense;
 mod dual;
 pub(crate) mod gemm;

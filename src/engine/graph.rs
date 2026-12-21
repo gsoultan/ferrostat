@@ -5,7 +5,9 @@ use super::backend::{Backend, Cpu};
 use super::eval::EOp;
 use super::plan::{Plans, Pool};
 use super::view::{Dims, MAX_RANK};
+use super::window::Slide;
 use crate::error::{Result, StatError};
+use crate::tensor::conv::Conv;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The type of a tensor's elements.
@@ -73,6 +75,12 @@ pub(super) enum Op {
     },
     Gather(u8),
     ScatterAdd(u8),
+    /// Windows of the geometry at this place in `Graph::windows`.
+    Slide {
+        kind: Slide,
+        at: u32,
+        fill: f32,
+    },
     Rand {
         seed: u64,
         normal: bool,
@@ -112,6 +120,7 @@ pub(super) struct Graph {
     pub(super) nodes: Vec<Node>,
     pub(super) args: Vec<u32>,
     pub(super) corners: Vec<[usize; MAX_RANK]>,
+    pub(super) windows: Vec<Conv>,
     pub(super) clock: u64,
 }
 
@@ -195,7 +204,7 @@ impl Default for Engine {
 
 static ENGINES: AtomicU32 = AtomicU32::new(0);
 
-fn bad<T>(why: &'static str) -> Result<T> {
+pub(super) fn bad<T>(why: &'static str) -> Result<T> {
     Err(StatError::InvalidParameter(why))
 }
 
@@ -260,7 +269,13 @@ impl Engine {
         }
     }
 
-    fn push(&mut self, op: Op, dtype: DType, shape: Dims, args: &[Lazy]) -> Result<Lazy> {
+    pub(super) fn push(
+        &mut self,
+        op: Op,
+        dtype: DType,
+        shape: Dims,
+        args: &[Lazy],
+    ) -> Result<Lazy> {
         let i = self.g.nodes.len();
         if i >= NONE as usize || self.g.args.len() + args.len() >= NONE as usize {
             return bad("the graph is full");
@@ -331,6 +346,11 @@ impl Engine {
             break;
         }
         self.g.corners.truncate(corners);
+        let windows = self.g.nodes.iter().rev().find_map(|n| match n.op {
+            Op::Slide { at, .. } => Some(at as usize + 1),
+            _ => None,
+        });
+        self.g.windows.truncate(windows.unwrap_or(0));
         self.assigns
             .retain(|&(p, v)| (p as usize) < m.nodes && (v as usize) < m.nodes);
         Ok(())
@@ -809,6 +829,15 @@ impl Engine {
         let mut full = [0; MAX_RANK];
         full[..c.len()].copy_from_slice(c);
         self.g.corners.push(full);
+        Ok(at as u32)
+    }
+
+    pub(super) fn window(&mut self, cv: Conv) -> Result<u32> {
+        let at = self.g.windows.len();
+        if at >= NONE as usize {
+            return bad("the graph is full");
+        }
+        self.g.windows.push(cv);
         Ok(at as u32)
     }
 
@@ -1717,6 +1746,15 @@ impl Engine {
                     let c = self.handle(self.g.src(&n, 2));
                     let d = self.gather(g, usize::from(axis), b)?;
                     to(self, c, d)?;
+                }
+            }
+            Op::Slide { kind, at, .. } => {
+                let want = [need(self, 0), n.nargs > 1 && need(self, 1)];
+                let d = self.slide_back(kind, at, g, [a, b], want)?;
+                for (t, d) in [a, b].into_iter().zip(d) {
+                    if let Some(d) = d {
+                        to(self, t, d)?;
+                    }
                 }
             }
             Op::Act(act) => {

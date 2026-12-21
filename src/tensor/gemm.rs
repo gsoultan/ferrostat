@@ -85,10 +85,10 @@ impl<'a> Mat<'a> {
 type Tile = unsafe fn(kc: usize, a: *const f32, b: *const f32, c: *mut f32, ldc: usize, acc: bool);
 
 /// A kernel and the block sizes that suit it.
-struct Kern {
-    mr: usize,
-    nr: usize,
-    kc: usize,
+pub(super) struct Kern {
+    pub(super) mr: usize,
+    pub(super) nr: usize,
+    pub(super) kc: usize,
     mc: usize,
     nc: usize,
     tile: Tile,
@@ -96,7 +96,7 @@ struct Kern {
 
 const MAX_TILE: usize = 14 * 32;
 
-static PORTABLE: Kern = Kern {
+pub(super) static PORTABLE: Kern = Kern {
     mr: 4,
     nr: 8,
     kc: 256,
@@ -133,7 +133,7 @@ static NEON: Kern = Kern {
 };
 
 #[inline]
-fn kern() -> &'static Kern {
+pub(super) fn kern() -> &'static Kern {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
@@ -436,16 +436,16 @@ use arm::tile_neon;
 /// Memory aligned to a cache line, for panels.
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
-struct Line([f32; 16]);
+pub(super) struct Line([f32; 16]);
 
 thread_local! {
-    static PACK_A: Cell<Vec<Line>> = const { Cell::new(Vec::new()) };
-    static PACK_B: Cell<Vec<Line>> = const { Cell::new(Vec::new()) };
+    pub(super) static PACK_A: Cell<Vec<Line>> = const { Cell::new(Vec::new()) };
+    pub(super) static PACK_B: Cell<Vec<Line>> = const { Cell::new(Vec::new()) };
 }
 
 /// Calls `f` with `n` elements of the thread's scratch, which grows once.
 /// A nested call finds it taken and gets memory of its own.
-fn with_scratch<R>(
+pub(super) fn with_scratch<R>(
     cell: &'static std::thread::LocalKey<Cell<Vec<Line>>>,
     n: usize,
     f: impl FnOnce(&mut [f32]) -> R,
@@ -490,7 +490,7 @@ fn flip(panel: &mut [f32], a: Mat<'_>, rows: usize, kc: usize, mr: usize) -> usi
 
 /// Packs `m × kc` elements of `a` into panels of `mr` rows, zeros past
 /// the last.
-fn pack(dst: &mut [f32], a: Mat<'_>, m: usize, kc: usize, mr: usize) {
+pub(super) fn pack(dst: &mut [f32], a: Mat<'_>, m: usize, kc: usize, mr: usize) {
     for (q, panel) in dst
         .chunks_exact_mut(mr * kc)
         .enumerate()
@@ -534,7 +534,7 @@ fn pack(dst: &mut [f32], a: Mat<'_>, m: usize, kc: usize, mr: usize) {
 
 /// An output that threads write disjoint parts of.
 #[derive(Clone, Copy)]
-struct Out(*mut f32);
+pub(super) struct Out(pub(super) *mut f32);
 // SAFETY: `gemm` gives each task its own rows and columns of the output,
 // which it borrows mutably for as long as the tasks run.
 unsafe impl Send for Out {}
@@ -542,7 +542,7 @@ unsafe impl Send for Out {}
 unsafe impl Sync for Out {}
 
 impl Out {
-    fn at(self, i: usize) -> *mut f32 {
+    pub(super) fn at(self, i: usize) -> *mut f32 {
         self.0.wrapping_add(i)
     }
 }
@@ -692,7 +692,7 @@ pub(crate) fn gemm(
 }
 
 /// Runs tasks `lo..hi` on the pool.
-fn each(lo: usize, hi: usize, f: &(impl Fn(usize) -> Result<()> + Sync)) -> Result<()> {
+pub(super) fn each(lo: usize, hi: usize, f: &(impl Fn(usize) -> Result<()> + Sync)) -> Result<()> {
     if hi - lo == 1 {
         return f(lo);
     }
@@ -740,6 +740,40 @@ fn block(
                     }
                 }
             }
+        }
+    }
+}
+
+/// `c (+)= a · b` for one panel of each, `kc` deep: the first `m` rows of
+/// `n` elements, `ldc` apart.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn tile(
+    g: &Kern,
+    a: &[f32],
+    b: &[f32],
+    kc: usize,
+    c: &mut [f32],
+    ldc: usize,
+    [m, n]: [usize; 2],
+    acc: bool,
+) {
+    let (a, b) = (&a[..g.mr * kc], &b[..g.nr * kc]);
+    let c = &mut c[..(m - 1) * ldc + n];
+    if m == g.mr && n == g.nr && ldc >= n {
+        // SAFETY: the panels hold `kc` steps and `c` the tile's rows, by
+        // the slicing above.
+        unsafe { (g.tile)(kc, a.as_ptr(), b.as_ptr(), c.as_mut_ptr(), ldc, acc) };
+        return;
+    }
+    let mut tmp = [0.0f32; MAX_TILE];
+    // SAFETY: as above; `tmp` holds the largest tile.
+    unsafe {
+        (g.tile)(kc, a.as_ptr(), b.as_ptr(), tmp.as_mut_ptr(), g.nr, false);
+    }
+    for (row, t) in c.chunks_mut(ldc).zip(tmp.chunks_exact(g.nr)).take(m) {
+        for (o, &t) in row[..n].iter_mut().zip(t) {
+            *o = if acc { *o + t } else { t };
         }
     }
 }

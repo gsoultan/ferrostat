@@ -549,6 +549,55 @@ fn main() {
         });
     }
 
+    b.group("conv");
+    {
+        // mimir's BenchmarkConv2d: a layer's forward pass and the gradients
+        // of its weights and, but for a network's first layer, its input,
+        // at the shapes of a small CNN and of ResNet-18.
+        use ferrostat::engine::{Engine, Window};
+        let mut g = Engine::new();
+        for (name, [n, c, o, size, k], stride, first) in [
+            ("cnn_conv1", [128, 1, 32, 28, 3], 1, true),
+            ("cnn_conv2", [128, 32, 64, 14, 3], 1, false),
+            ("resnet18_stem", [16, 3, 64, 224, 7], 2, true),
+            ("resnet18_64", [16, 64, 64, 56, 3], 1, false),
+            ("resnet18_128s2", [16, 64, 128, 56, 3], 2, false),
+            ("resnet18_128", [16, 128, 128, 28, 3], 1, false),
+            ("resnet18_128down", [16, 64, 128, 56, 1], 2, false),
+            ("resnet18_256", [16, 256, 256, 14, 3], 1, false),
+            ("resnet18_512", [16, 512, 512, 7, 3], 1, false),
+        ] {
+            if cfg!(debug_assertions) && n * c > 128 {
+                continue;
+            }
+            let opts = Window {
+                stride,
+                padding: k / 2,
+                ..Window::default()
+            };
+            let out = (size + 2 * opts.padding - k) / stride + 1;
+            let passes = if first { 2 } else { 3 };
+            let flops = 2 * passes * n * o * c * k * k * out * out;
+            let made = g
+                .randn(1, &[n, c, size, size])
+                .and_then(|x| Ok([x, g.randn(2, &[o, c, k, k])?]))
+                .and_then(|t| g.realize(&t).map(|()| t));
+            if let Ok([x, w]) = made {
+                let mut d = Vec::new();
+                b.run(name, flops as u64, || -> ferrostat::Result<()> {
+                    let at = g.mark();
+                    let y = g.conv(x, w, None, opts)?;
+                    let y2 = g.mul(y, y)?;
+                    let l = g.sum(y2, &[])?;
+                    let by = [w, x];
+                    g.grad_into(l, &by[..passes - 1], &mut d)?;
+                    g.realize(&d)?;
+                    g.release(at)
+                });
+            }
+        }
+    }
+
     b.group("engine");
     {
         // One training step of mimir's BenchmarkStepOverhead/mlp: a

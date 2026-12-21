@@ -7,9 +7,11 @@
 
 use super::eval::{self, EOp, Input, Instr, Program, Src, CHUNK, MAX_INS, MAX_OUTS};
 use super::view::{Dims, Runs, View, MAX_RANK};
+use super::window::Slide;
 use super::{eval::max, gomath};
 use crate::error::{Result, StatError};
 use crate::ml::par;
+use crate::tensor::conv::{self, Conv};
 use crate::tensor::gemm::{gemm, Mat};
 
 /// What a [`Kernel`] computes. `Int32` elements lie in the `f32` buffers
@@ -39,6 +41,8 @@ pub(super) enum KernelOp {
     Gather { axis: usize },
     /// `out = in0; out[m with m[axis] = in1[m]] += in2[m]`.
     ScatterAdd { axis: usize, int: bool },
+    /// A convolution, pooling or windows; every input is contiguous.
+    Slide { kind: Slide, cv: Conv, fill: f32 },
     /// Philox4x32-10 uniforms in `[0, 1)` or Box-Muller normals.
     Rand { seed: u64, normal: bool },
 }
@@ -174,6 +178,24 @@ impl Backend for Cpu {
                 let vc = v.coalesce();
                 par::rows(out, 1, 2, |first, blk| eval::load(d, &vc, first, blk));
                 scatter_add(idx, vi, s, vs, &k.shape, *axis, *int, out)?;
+            }
+            KernelOp::Slide { kind, cv, fill } => {
+                let whole = |i: usize| -> Result<&[f32]> {
+                    let (d, v) = input(i)?;
+                    let end = v.offset.checked_add(v.shape.numel()).ok_or(SHORT)?;
+                    d.get(v.offset..end).ok_or(SHORT)
+                };
+                let a = whole(0)?;
+                match kind {
+                    Slide::Unfold => conv::unfold(cv, a, *fill, out)?,
+                    Slide::Fold => conv::fold(cv, a, out)?,
+                    Slide::Conv => conv::forward(cv, a, whole(1)?, out)?,
+                    Slide::ConvImage => conv::image_grad(cv, a, whole(1)?, out)?,
+                    Slide::ConvWeight => conv::weight_grad(cv, a, whole(1)?, out)?,
+                    Slide::MaxPool => conv::max_pool(cv, a, out)?,
+                    Slide::MaxPoolGrad => conv::max_pool_grad(cv, a, whole(1)?, out)?,
+                    Slide::PoolPlaces => conv::pool_places(cv, a, out)?,
+                }
             }
             KernelOp::Rand { seed, normal } => rand(*seed, *normal, out),
         }

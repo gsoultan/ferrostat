@@ -359,6 +359,13 @@ impl Plans {
                         key.extend(c.iter().map(|&c| c as u64));
                     }
                 }
+                Op::Slide { at, .. } => {
+                    let w = &g.windows[at as usize];
+                    key.extend([w.n, w.g, w.c, w.m].map(|v| v as u64));
+                    for d in [w.k, w.stride, w.dil, w.pad, w.i, w.o] {
+                        key.extend(d.map(|v| v as u64));
+                    }
+                }
                 _ => {}
             }
         }
@@ -397,6 +404,7 @@ fn op_key(op: &Op) -> (u64, u32) {
         Op::ScatterAdd(a) => (13, u32::from(a)),
         Op::Rand { normal, .. } => (14, u32::from(normal)),
         Op::Detach | Op::Act(_) => (15, 0),
+        Op::Slide { kind, .. } => (16, kind as u32),
     }
 }
 
@@ -421,6 +429,7 @@ impl Plan {
                 Hole::Whole { kernel } => match (op, &mut self.steps[kernel as usize].k.op) {
                     (Op::Const(v), KernelOp::Fill(o)) => *o = *v,
                     (Op::Assemble { fill, .. }, KernelOp::Assemble { fill: o, .. }) => *o = *fill,
+                    (Op::Slide { fill, .. }, KernelOp::Slide { fill: o, .. }) => *o = *fill,
                     (Op::Rand { seed, .. }, KernelOp::Rand { seed: o, .. }) => *o = *seed,
                     _ => {}
                 },
@@ -809,6 +818,25 @@ impl<'a> Compiler<'a> {
                 );
                 self.put(l, v);
             }
+            Op::Slide { kind, at, .. } => {
+                let mut reads = [(0, View::contiguous(Dims::empty())); 2];
+                let k = (n.nargs as usize).min(2);
+                for (i, r) in reads.iter_mut().enumerate().take(k) {
+                    *r = self.read(self.src(l, i));
+                    if !r.1.is_contiguous() {
+                        let c = self.step(KernelOp::Copy, r.1.shape, &[*r], 1);
+                        *r = (c, View::contiguous(r.1.shape));
+                    }
+                }
+                let op = KernelOp::Slide {
+                    kind,
+                    cv: self.g.windows[at as usize],
+                    fill: 0.0,
+                };
+                let v = self.step(op, n.shape, &reads[..k], 1);
+                self.hole(l);
+                self.put(l, v);
+            }
             Op::Rand { normal, .. } => {
                 let v = self.step(KernelOp::Rand { seed: 0, normal }, n.shape, &[], 1);
                 self.hole(l);
@@ -1016,7 +1044,10 @@ impl<'a> Compiler<'a> {
     fn fallible(k: &KernelOp) -> bool {
         match k {
             // A product may find no memory for its panels.
-            KernelOp::Gather { .. } | KernelOp::ScatterAdd { .. } | KernelOp::MatMul => true,
+            KernelOp::Gather { .. }
+            | KernelOp::ScatterAdd { .. }
+            | KernelOp::MatMul
+            | KernelOp::Slide { .. } => true,
             KernelOp::Fused { code, .. } => code.iter().any(|i| i.op == EOp::ModI),
             _ => false,
         }
