@@ -48,10 +48,9 @@ pub(super) fn quick(b: &[u8]) -> Option<(f32, usize)> {
     let mut exp = 0;
     if b.get(at) == Some(&b'.') {
         let end = digits(b, at + 1, &mut m);
-        exp = at + 1 - end;
-        count += end - at - 1;
+        exp = end - at - 1;
+        count += exp;
         at = end;
-        exp = exp.wrapping_neg();
     }
     // More digits might not fit, and an exponent is for the slow path.
     if count == 0 || count > 19 || m > 1 << 53 || exp > 22 {
