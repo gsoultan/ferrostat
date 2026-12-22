@@ -903,9 +903,7 @@ impl<'a> Compiler<'a> {
             }
             Op::QMatMul(_) | Op::Decode => {
                 let last = self.src(l, n.nargs as usize - 1);
-                let DType::Quant(q) = self.node(last).dtype else {
-                    return Err(StatError::InvalidParameter("the tensor has another type"));
-                };
+                let dtype = self.node(last).dtype;
                 let w = self.read(last);
                 let v = if let Op::QMatMul(exact) = n.op {
                     let mut x = self.read(self.src(l, 0));
@@ -913,9 +911,15 @@ impl<'a> Compiler<'a> {
                         let s = x.1.shape;
                         x = (self.copy(x.0, x.1, DType::F32), View::contiguous(s));
                     }
-                    self.step(KernelOp::QMatMul(q, exact), n.shape, &[x, w], 1)
-                } else {
+                    let op = match dtype {
+                        DType::Quant(q) => KernelOp::QMatMul(q, exact),
+                        half => KernelOp::HMatMul(half),
+                    };
+                    self.step(op, n.shape, &[x, w], 1)
+                } else if let DType::Quant(q) = dtype {
                     self.step(KernelOp::Decode(q), n.shape, &[w], 1)
+                } else {
+                    return Err(StatError::InvalidParameter("the tensor has another type"));
                 };
                 self.put(l, v);
             }
@@ -1245,6 +1249,7 @@ impl<'a> Compiler<'a> {
             | KernelOp::Whole { .. }
             | KernelOp::MatMul
             | KernelOp::QMatMul(..)
+            | KernelOp::HMatMul(_)
             | KernelOp::Decode(_)
             | KernelOp::Slide { .. } => true,
             KernelOp::Fused { code, .. } => code.iter().any(|i| i.op == EOp::ModI),

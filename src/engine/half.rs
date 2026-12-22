@@ -137,6 +137,23 @@ pub(super) fn unpack<H: Half>(d: &[f32], off: usize, out: &mut [f32]) {
     }
 }
 
+/// [`unpack`] with the vector units the CPU has.
+pub(super) fn unpack_wide(brain: bool, d: &[f32], off: usize, out: &mut [f32]) {
+    struct Unpack<'a>(bool, &'a [f32], usize, &'a mut [f32]);
+    impl super::Job for Unpack<'_> {
+        type Out = ();
+        #[inline(always)]
+        fn run(self) {
+            if self.0 {
+                unpack::<Brain>(self.1, self.2, self.3);
+            } else {
+                unpack::<Ieee>(self.1, self.2, self.3);
+            }
+        }
+    }
+    super::simd(Unpack(brain, d, off, out));
+}
+
 /// Copies `n` packed halves of `src` from `from` on over those of `out` from
 /// `to` on. Both ranges must lie in their buffers.
 pub(super) fn copy(out: &mut [f32], to: usize, src: &[f32], from: usize, n: usize) {

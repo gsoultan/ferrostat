@@ -391,6 +391,37 @@ mod x86 {
         sums8(h)
     }
 
+    /// The products of each `y`, in turn, with each `x`, over the length
+    /// of the first `x`, which all have.
+    #[target_feature(enable = "avx512f,avx2,fma")]
+    pub(super) fn dots16(x: [&[f32]; 4], y: [&[f32]; 4]) -> [[f32; 4]; 4] {
+        let n = x[0].len();
+        let (x, y) = (x.map(|x| &x[..n]), y.map(|y| &y[..n]));
+        let mut r = [[_mm512_setzero_ps(); 4]; 4];
+        let mut step = |a: [__m512; 4], b: [__m512; 4]| {
+            for (r, b) in r.iter_mut().zip(b) {
+                for (r, a) in r.iter_mut().zip(a) {
+                    *r = _mm512_fmadd_ps(a, b, *r);
+                }
+            }
+        };
+        // SAFETY: `at + 16` is at most the length of every slice.
+        let load = |s: &[f32], at: usize| unsafe { _mm512_loadu_ps(s.as_ptr().add(at)) };
+        for p in 0..n / 16 {
+            step(x.map(|x| load(x, 16 * p)), y.map(|y| load(y, 16 * p)));
+        }
+        let at = n / 16 * 16;
+        if at < n {
+            let part = |s: &[f32]| {
+                let mut l = [0.0f32; 16];
+                l[..n - at].copy_from_slice(&s[at..]);
+                load(&l, 0)
+            };
+            step(x.map(part), y.map(part));
+        }
+        r.map(|r| sums16(r))
+    }
+
     macro_rules! dots {
         ($name:ident, $feat:literal, $lanes:literal, $zero:expr, $load:path, $fma:path, $add:path, $sum:path) => {
             /// `x` times each `y`, over `x`'s length, which every `y` has.
@@ -843,6 +874,21 @@ pub(super) fn dots(x: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
         }
     }
     y.map(|y| super::kernels::dot(x, y))
+}
+
+/// The products of each `y`, in turn, with each `x`.
+#[inline]
+pub(super) fn dots4(x: [&[f32]; 4], y: [&[f32]; 4]) -> [[f32; 4]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: the CPU has the features.
+        return unsafe { x86::dots16(x, y) };
+    }
+    let d = x.map(|x| dots(x, y));
+    std::array::from_fn(|r| std::array::from_fn(|i| d[i][r]))
 }
 
 /// `c (+)= a · b` for the one row at the start of `a`.

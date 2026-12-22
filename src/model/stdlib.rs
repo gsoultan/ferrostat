@@ -74,8 +74,11 @@ impl Build<'_> {
         match k {
             Kind::MatMul => self.matmul(a),
             Kind::Linear => {
-                let (x, w) = (self.f32(a, 0)?, self.f32(a, 1)?);
-                let y = self.g.matmul_t(x, w)?;
+                if !is_float(a.of[1]) {
+                    return bad("a composite takes floats");
+                }
+                let x = self.f32(a, 0)?;
+                let y = self.g.matmul_exact(x, a.at[1])?;
                 self.bias(y, a)
             }
             Kind::DequantMatMul(block) => {

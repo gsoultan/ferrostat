@@ -205,16 +205,17 @@ pub fn dequantize_at(qt: QType, src: &[u8], i: usize) -> Option<f32> {
 
 /// Decodes the whole blocks `b` of a row.
 fn dequant_row(qt: QType, y: &mut [f32], b: &[u8]) {
-    let blocks = y.chunks_exact_mut(qt.block_size());
-    for (y, b) in blocks.zip(b.chunks_exact(qt.block_bytes())) {
-        crate::engine::wide(
-            #[inline(always)]
-            || dequant_block(qt, y, b),
-        );
+    if qkernel::decode(qt, y, b) {
+        return;
+    }
+    for (y, b) in y
+        .chunks_exact_mut(qt.block_size())
+        .zip(b.chunks_exact(qt.block_bytes()))
+    {
+        dequant_block(qt, y, b);
     }
 }
 
-#[inline(always)]
 fn dequant_block(qt: QType, y: &mut [f32], b: &[u8]) {
     match qt {
         QType::Q8_0 => {
@@ -226,38 +227,21 @@ fn dequant_block(qt: QType, y: &mut [f32], b: &[u8]) {
         QType::Q4K => {
             let (d, dmin) = (f16(b), f16(&b[2..]));
             let (scales, qs) = (&b[4..16], &b[16..144]);
-            let part = |j: usize| {
+            for (j, y) in y.chunks_exact_mut(32).enumerate() {
                 let (sc, m) = scale_min_k4(j, scales);
-                (d * f32::from(sc), dmin * f32::from(m))
-            };
-            let (y, _) = y.as_chunks_mut::<32>();
-            let (y, _) = y.as_chunks_mut::<2>();
-            for (j, ([lo, hi], q)) in y.iter_mut().zip(qs.as_chunks::<32>().0).enumerate() {
-                let ((d1, m1), (d2, m2)) = (part(2 * j), part(2 * j + 1));
-                for (a, &v) in lo.iter_mut().zip(q) {
-                    *a = d1 * f32::from(v & 0xf) - m1;
-                }
-                for (c, &v) in hi.iter_mut().zip(q) {
-                    *c = d2 * f32::from(v >> 4) - m2;
+                let (d, m) = (d * f32::from(sc), dmin * f32::from(m));
+                for (o, &v) in y.iter_mut().zip(&qs[j / 2 * 32..]) {
+                    *o = d * f32::from(v >> (j % 2 * 4) & 0xf) - m;
                 }
             }
         }
         QType::Q6K => {
             let d = f16(&b[208..]);
-            for (j, y) in y.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-                // Four runs of 32 share the high bits of 32 bytes.
-                let (n, k) = (j / 4, j % 4);
-                let lo = &b[64 * n + 32 * (k % 2)..][..32];
-                let hi = &b[128 + 32 * n..][..32];
-                let (down, up) = (4 * (k / 2), 2 * k);
-                for h in 0..2 {
-                    let s = d * f32::from(b[192 + 8 * n + 2 * k + h].cast_signed());
-                    let r = 16 * h..16 * h + 16;
-                    for ((o, &l), &u) in y[r.clone()].iter_mut().zip(&lo[r.clone()]).zip(&hi[r]) {
-                        let q = (l >> down & 0xf) | (u >> up & 3) << 4;
-                        *o = s * f32::from(q.wrapping_sub(32).cast_signed());
-                    }
-                }
+            for (i, y) in y.iter_mut().enumerate() {
+                let (n, k, l) = (i / 128, i / 32 % 4, i % 32);
+                let s = d * f32::from(b[192 + i / 16].cast_signed());
+                let q = q6(&b[64 * n..], &b[128 + 32 * n..], k, l) - 32;
+                *y = s * q as f32;
             }
         }
     }
@@ -837,15 +821,11 @@ fn fits(x: &[f32], m: usize, w: &QRef<'_>, out: &mut [f32]) -> Result<bool> {
     Ok(on > 0 && k > 0)
 }
 
-/// The rows of weights that are decoded at a time.
-const DECODED: usize = 4;
-
 thread_local! {
     static ROWS: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
 }
 
-/// `out = x · Wᵀ` with the exact values that `w` stands for. They are
-/// decoded a few rows at a time, which then lie in the cache.
+/// `out = x · Wᵀ` with the exact values that `w` stands for.
 pub(crate) fn exact(
     x: &[f32],
     m: usize,
@@ -856,48 +836,65 @@ pub(crate) fn exact(
     if !fits(x, m, w, out)? {
         return Ok(());
     }
-    let (n, k, stride) = (w.rows, w.cols, w.row_bytes());
+    let stride = w.row_bytes();
+    let decode = |i: usize, y: &mut [f32]| dequant_row(w.qt, y, &w.data[i * stride..]);
+    by_rows(x, [m, w.cols, w.rows], decode, out, scratch)
+}
+
+/// `out = x · Wᵀ`, `[m, k] · [n, k]ᵀ`, by weights of which `decode` writes
+/// whole rows from the one given on. They are decoded a few rows at a time,
+/// which then lie in the cache. No size may be 0.
+pub(crate) fn by_rows(
+    x: &[f32],
+    [m, k, n]: [usize; 3],
+    decode: impl Fn(usize, &mut [f32]) + Sync,
+    out: &mut [f32],
+    scratch: &mut QScratch,
+) -> Result<()> {
+    // More rows of `x` go by faster if they meet more rows of weights.
+    let most = if m < 8 { 4 } else { 16 };
     if m > 1 {
         grown(&mut scratch.sums, n * m)?;
     }
     let failed = AtomicBool::new(false);
     let run = |first: usize, block: &mut [f32]| {
         let mut v = ROWS.with(Cell::take);
-        if grown(&mut v, DECODED * k).is_err() {
+        if grown(&mut v, most * k).is_err() {
             failed.store(true, Ordering::Relaxed);
             return;
         }
-        for (t, sums) in block.chunks_mut(DECODED * m).enumerate() {
-            let at = first + t * DECODED;
+        for (t, sums) in block.chunks_mut(most * m).enumerate() {
             let rows = sums.len() / m;
-            let v = &mut v[..DECODED * k];
-            for (y, b) in v
-                .chunks_exact_mut(k)
-                .zip(w.data[at * stride..].chunks_exact(stride))
-            {
-                dequant_row(w.qt, y, b);
-            }
-            let row = |i: usize| &v[i.min(rows - 1) * k..][..k];
-            let y = [row(0), row(1), row(2), row(3)];
-            for (i, x) in x.chunks_exact(k).enumerate() {
-                for (r, d) in super::gemm::dots(x, y).into_iter().take(rows).enumerate() {
-                    sums[r * m + i] = d;
+            let v = &mut v[..rows * k];
+            decode((first + t) * most, v);
+            let row = |r: usize| &v[r.min(rows - 1) * k..][..k];
+            for (i, x) in x.chunks(4 * k).enumerate() {
+                for r in (0..rows).step_by(4) {
+                    let y = [row(r), row(r + 1), row(r + 2), row(r + 3)];
+                    let to = &mut sums[r * m..];
+                    if x.len() == 4 * k {
+                        let x = [0, 1, 2, 3].map(|j| &x[j * k..][..k]);
+                        for (to, d) in to.chunks_mut(m).zip(super::gemm::dots4(x, y)) {
+                            to[4 * i..4 * i + 4].copy_from_slice(&d);
+                        }
+                    } else {
+                        for (j, x) in x.chunks_exact(k).enumerate() {
+                            for (to, d) in to.chunks_mut(m).zip(super::gemm::dots(x, y)) {
+                                to[4 * i + j] = d;
+                            }
+                        }
+                    }
                 }
             }
         }
         ROWS.with(|c| c.set(v));
     };
-    let work = (m + 2) * k * DECODED;
-    let quads = |to: &mut [f32]| {
-        par::rows(to, DECODED * m, work, |first, block| {
-            run(first * DECODED, block)
-        });
-    };
+    let work = (m + 2) * k * most;
     if m == 1 {
-        quads(out);
+        par::rows(out, most, work, run);
     } else {
         let sums = &mut scratch.sums[..n * m];
-        quads(sums);
+        par::rows(sums, most * m, work, run);
         let sums = &scratch.sums[..n * m];
         par::rows(out, n, n, |first, block| {
             for (t, row) in block.chunks_exact_mut(n).enumerate() {

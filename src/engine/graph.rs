@@ -381,12 +381,13 @@ impl Engine {
             .get_mut(..args.len())
             .ok_or(StatError::InvalidParameter("too many operands"))?;
         for (k, (w, &a)) in wide.iter_mut().zip(args).enumerate() {
-            // Gathering reads halves itself: tables may be large.
-            *w = if k == 0 && matches!(op, Op::Gather(_) | Op::Take(_)) {
-                a
-            } else {
-                self.widened(a)?
+            // Tables and weights may be large: these read halves themselves.
+            let native = match op {
+                Op::Gather(_) | Op::Take(_) => k == 0,
+                Op::QMatMul(_) => k == 1,
+                _ => false,
             };
+            *w = if native { a } else { self.widened(a)? };
         }
         if !dtype.is_half() {
             return self.record(op, dtype, shape, wide);
@@ -1536,17 +1537,19 @@ impl Engine {
     }
 
     /// [`matmul_t`](Engine::matmul_t), with quantized weights by the exact
-    /// values that they stand for.
+    /// values that they stand for, and without a gradient for `w`. A matrix
+    /// of halves in memory is not widened as a whole.
     pub(crate) fn matmul_exact(&mut self, t: Lazy, w: Lazy) -> Result<Lazy> {
         self.by_weights(t, w, true)
     }
 
     fn by_weights(&mut self, t: Lazy, w: Lazy, exact: bool) -> Result<Lazy> {
         let (n, m) = (*self.at(t)?, *self.at(w)?);
-        let DType::Quant(_) = m.dtype else {
+        let rows = exact && m.dtype.is_half() && m.buf != NONE && m.shape.rank() == 2;
+        if !(rows || matches!(m.dtype, DType::Quant(_))) {
             let w = self.transpose(w)?;
             return self.matmul(t, w);
-        };
+        }
         if !n.dtype.is_float() {
             return bad("the operation takes floats");
         }

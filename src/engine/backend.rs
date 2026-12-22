@@ -43,6 +43,8 @@ pub(super) enum KernelOp {
     MatMul,
     /// `x · wᵀ` by block-quantized weights `w`.
     QMatMul(QType, bool),
+    /// The same by the rows of packed halves.
+    HMatMul(DType),
     /// The values of block-quantized weights.
     Decode(QType),
     /// `fill`, and over it each input's elements from its `starts` on.
@@ -271,6 +273,27 @@ impl Backend for Cpu {
                     quant::multiply
                 };
                 let r = product(x, n / rows.max(1), &w, out, &mut s);
+                QUANT.with(|c| c.set(s));
+                r?;
+            }
+            KernelOp::HMatMul(half) => {
+                let ((x, vx), (w, vw)) = (input(0)?, input(1)?);
+                let (rows, cols) = (vw.shape[0], vw.shape[1]);
+                let end = vx.offset.checked_add(vx.shape.numel()).ok_or(SHORT)?;
+                let x = x.get(vx.offset..end).ok_or(SHORT)?;
+                let words = (vw.offset + rows * cols).div_ceil(2);
+                if w.len() < words || n == 0 {
+                    return if n == 0 { Ok(()) } else { Err(SHORT) };
+                }
+                if cols == 0 {
+                    out.fill(0.0);
+                    return Ok(());
+                }
+                let decode = |i: usize, y: &mut [f32]| {
+                    half::unpack_wide(*half == DType::BF16, w, vw.offset + i * cols, y);
+                };
+                let mut s = QUANT.with(Cell::take);
+                let r = quant::by_rows(x, [n / rows, cols, rows], decode, out, &mut s);
                 QUANT.with(|c| c.set(s));
                 r?;
             }
