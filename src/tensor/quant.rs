@@ -18,6 +18,8 @@ use super::half::F16;
 use super::qkernel::{self, q6, scale_min_k4};
 use crate::error::{Result, StatError};
 use crate::ml::par;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A block-quantized element type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -164,10 +166,7 @@ pub fn dequantize(qt: QType, src: &[u8], dst: &mut [f32]) -> Result<()> {
     let whole = dst.len() / width * width;
     let (head, tail) = dst.split_at_mut(whole);
     let one = |out: &mut [f32], from: usize| {
-        for (i, y) in out.chunks_exact_mut(bs).enumerate() {
-            let b = &src[(from + i) * bb..(from + i + 1) * bb];
-            dequant_block(qt, y, b);
-        }
+        dequant_row(qt, out, &src[from * bb..]);
     };
     par::rows(head, width, width, |first, out| {
         one(out, first * width / bs)
@@ -204,42 +203,59 @@ pub fn dequantize_at(qt: QType, src: &[u8], i: usize) -> Option<f32> {
     })
 }
 
+/// Decodes the whole blocks `b` of a row.
+fn dequant_row(qt: QType, y: &mut [f32], b: &[u8]) {
+    let blocks = y.chunks_exact_mut(qt.block_size());
+    for (y, b) in blocks.zip(b.chunks_exact(qt.block_bytes())) {
+        crate::engine::wide(
+            #[inline(always)]
+            || dequant_block(qt, y, b),
+        );
+    }
+}
+
+#[inline(always)]
 fn dequant_block(qt: QType, y: &mut [f32], b: &[u8]) {
     match qt {
         QType::Q8_0 => {
             let d = f16(b);
             for (o, &q) in y.iter_mut().zip(&b[2..34]) {
-                #[allow(clippy::cast_possible_wrap)]
-                let q = q as i8;
-                *o = f32::from(q) * d;
+                *o = f32::from(q.cast_signed()) * d;
             }
         }
         QType::Q4K => {
             let (d, dmin) = (f16(b), f16(&b[2..]));
             let (scales, qs) = (&b[4..16], &b[16..144]);
-            for j in 0..4 {
-                let q = &qs[32 * j..32 * j + 32];
-                let yj = &mut y[64 * j..64 * j + 64];
-                let (sc, m) = scale_min_k4(2 * j, scales);
-                let (d1, m1) = (d * f32::from(sc), dmin * f32::from(m));
-                let (sc, m) = scale_min_k4(2 * j + 1, scales);
-                let (d2, m2) = (d * f32::from(sc), dmin * f32::from(m));
-                let (lo, hi) = yj.split_at_mut(32);
-                for ((a, c), &v) in lo.iter_mut().zip(hi.iter_mut()).zip(q) {
+            let part = |j: usize| {
+                let (sc, m) = scale_min_k4(j, scales);
+                (d * f32::from(sc), dmin * f32::from(m))
+            };
+            let (y, _) = y.as_chunks_mut::<32>();
+            let (y, _) = y.as_chunks_mut::<2>();
+            for (j, ([lo, hi], q)) in y.iter_mut().zip(qs.as_chunks::<32>().0).enumerate() {
+                let ((d1, m1), (d2, m2)) = (part(2 * j), part(2 * j + 1));
+                for (a, &v) in lo.iter_mut().zip(q) {
                     *a = d1 * f32::from(v & 0xf) - m1;
+                }
+                for (c, &v) in hi.iter_mut().zip(q) {
                     *c = d2 * f32::from(v >> 4) - m2;
                 }
             }
         }
         QType::Q6K => {
             let d = f16(&b[208..]);
-            for n in 0..2 {
-                let (ql, qh, sc) = (&b[64 * n..], &b[128 + 32 * n..], &b[192 + 8 * n..]);
-                for k in 0..4 {
-                    for l in 0..32 {
-                        #[allow(clippy::cast_possible_wrap)]
-                        let s = d * f32::from(sc[l / 16 + 2 * k] as i8);
-                        y[128 * n + 32 * k + l] = s * (q6(ql, qh, k, l) - 32) as f32;
+            for (j, y) in y.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                // Four runs of 32 share the high bits of 32 bytes.
+                let (n, k) = (j / 4, j % 4);
+                let lo = &b[64 * n + 32 * (k % 2)..][..32];
+                let hi = &b[128 + 32 * n..][..32];
+                let (down, up) = (4 * (k / 2), 2 * k);
+                for h in 0..2 {
+                    let s = d * f32::from(b[192 + 8 * n + 2 * k + h].cast_signed());
+                    let r = 16 * h..16 * h + 16;
+                    for ((o, &l), &u) in y[r.clone()].iter_mut().zip(&lo[r.clone()]).zip(&hi[r]) {
+                        let q = (l >> down & 0xf) | (u >> up & 3) << 4;
+                        *o = s * f32::from(q.wrapping_sub(32).cast_signed());
                     }
                 }
             }
@@ -785,14 +801,9 @@ pub(super) fn grown<T: Copy + Default>(v: &mut Vec<T>, n: usize) -> Result<()> {
     Ok(())
 }
 
-/// [`qmatmul`] by borrowed weights.
-pub(crate) fn multiply(
-    x: &[f32],
-    m: usize,
-    w: &QRef<'_>,
-    out: &mut [f32],
-    scratch: &mut QScratch,
-) -> Result<()> {
+/// Checks the sizes of a product, and returns whether there is anything to
+/// compute.
+fn fits(x: &[f32], m: usize, w: &QRef<'_>, out: &mut [f32]) -> Result<bool> {
     if !w.cols.is_multiple_of(w.qt.block_size()) {
         return Err(StatError::InvalidParameter(
             "quantized rows must be a whole number of blocks",
@@ -820,13 +831,100 @@ pub(crate) fn multiply(
             found: out.len(),
         });
     }
-    if on == 0 {
-        return Ok(());
-    }
     if k == 0 {
         out.fill(0.0);
+    }
+    Ok(on > 0 && k > 0)
+}
+
+/// The rows of weights that are decoded at a time.
+const DECODED: usize = 4;
+
+thread_local! {
+    static ROWS: Cell<Vec<f32>> = const { Cell::new(Vec::new()) };
+}
+
+/// `out = x · Wᵀ` with the exact values that `w` stands for. They are
+/// decoded a few rows at a time, which then lie in the cache.
+pub(crate) fn exact(
+    x: &[f32],
+    m: usize,
+    w: &QRef<'_>,
+    out: &mut [f32],
+    scratch: &mut QScratch,
+) -> Result<()> {
+    if !fits(x, m, w, out)? {
         return Ok(());
     }
+    let (n, k, stride) = (w.rows, w.cols, w.row_bytes());
+    if m > 1 {
+        grown(&mut scratch.sums, n * m)?;
+    }
+    let failed = AtomicBool::new(false);
+    let run = |first: usize, block: &mut [f32]| {
+        let mut v = ROWS.with(Cell::take);
+        if grown(&mut v, DECODED * k).is_err() {
+            failed.store(true, Ordering::Relaxed);
+            return;
+        }
+        for (t, sums) in block.chunks_mut(DECODED * m).enumerate() {
+            let at = first + t * DECODED;
+            let rows = sums.len() / m;
+            let v = &mut v[..DECODED * k];
+            for (y, b) in v
+                .chunks_exact_mut(k)
+                .zip(w.data[at * stride..].chunks_exact(stride))
+            {
+                dequant_row(w.qt, y, b);
+            }
+            let row = |i: usize| &v[i.min(rows - 1) * k..][..k];
+            let y = [row(0), row(1), row(2), row(3)];
+            for (i, x) in x.chunks_exact(k).enumerate() {
+                for (r, d) in super::gemm::dots(x, y).into_iter().take(rows).enumerate() {
+                    sums[r * m + i] = d;
+                }
+            }
+        }
+        ROWS.with(|c| c.set(v));
+    };
+    let work = (m + 2) * k * DECODED;
+    let quads = |to: &mut [f32]| {
+        par::rows(to, DECODED * m, work, |first, block| {
+            run(first * DECODED, block)
+        });
+    };
+    if m == 1 {
+        quads(out);
+    } else {
+        let sums = &mut scratch.sums[..n * m];
+        quads(sums);
+        let sums = &scratch.sums[..n * m];
+        par::rows(out, n, n, |first, block| {
+            for (t, row) in block.chunks_exact_mut(n).enumerate() {
+                for (o, s) in row.iter_mut().zip(sums.chunks_exact(m)) {
+                    *o = s[first + t];
+                }
+            }
+        });
+    }
+    if failed.into_inner() {
+        return Err(StatError::InvalidParameter("out of memory"));
+    }
+    Ok(())
+}
+
+/// [`qmatmul`] by borrowed weights.
+pub(crate) fn multiply(
+    x: &[f32],
+    m: usize,
+    w: &QRef<'_>,
+    out: &mut [f32],
+    scratch: &mut QScratch,
+) -> Result<()> {
+    if !fits(x, m, w, out)? {
+        return Ok(());
+    }
+    let (n, k) = (w.rows, w.cols);
     let qt = w.qt;
     let (abs, abb) = qt.act_block();
     let xstride = k / abs * abb;

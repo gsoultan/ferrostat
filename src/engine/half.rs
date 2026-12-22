@@ -137,6 +137,31 @@ pub(super) fn unpack<H: Half>(d: &[f32], off: usize, out: &mut [f32]) {
     }
 }
 
+/// Copies `n` packed halves of `src` from `from` on over those of `out` from
+/// `to` on. Both ranges must lie in their buffers.
+pub(super) fn copy(out: &mut [f32], to: usize, src: &[f32], from: usize, n: usize) {
+    if (to | from) & 1 == 0 {
+        let w = n / 2;
+        out[to / 2..to / 2 + w].copy_from_slice(&src[from / 2..from / 2 + w]);
+        if n & 1 == 0 {
+            return;
+        }
+        put(out, to + n - 1, at(src, from + n - 1));
+        return;
+    }
+    for i in 0..n {
+        put(out, to + i, at(src, from + i));
+    }
+}
+
+/// Sets element `i` of packed halves.
+#[inline(always)]
+fn put(d: &mut [f32], i: usize, h: u32) {
+    let s = 16 * (i & 1);
+    let w = d[i / 2].to_bits() & !(0xFFFF << s) | h << s;
+    d[i / 2] = f32::from_bits(w);
+}
+
 /// Writes the elements nearest to `x` from the first of `out` on.
 #[inline(always)]
 pub(super) fn pack<H: Half>(out: &mut [f32], x: &[f32]) {
@@ -155,8 +180,87 @@ pub(super) fn round<H: Half>(x: f32) -> f32 {
     H::wide(H::near(x))
 }
 
+/// `x` as an `f32` rounded to odd: cut short, with the last bit set if
+/// anything was cut. Rounding that to a type of at most 22 bits gives the
+/// value nearest to `x`.
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)]
+pub(super) fn odd(x: f64) -> f32 {
+    let near = x as f32;
+    let b = near.to_bits();
+    // One toward zero if it was rounded away from it.
+    let b = b - u32::from(f64::from(near).abs() > x.abs());
+    f32::from_bits(b | u32::from(f64::from(near) != x && !x.is_nan()))
+}
+
+/// The nearest multiple of `2^(e - bits)` for `x` in `2^e..2^(e+1)`, ties
+/// to even, where `e` is at least `low`, and at most `most`.
+#[inline(always)]
+fn tiny(x: f32, bits: i32, low: i32, most: f32) -> f32 {
+    let e = ((x.to_bits() >> 23 & 0xFF).cast_signed() - 127).max(low);
+    // Adding 1.5·2²³ units leaves a whole number of them.
+    let unit = f32::from_bits(((e - bits + 127).max(1)).cast_unsigned() << 23);
+    let big = 12_582_912.0 * unit;
+    let r = (x.abs() + big) - big;
+    let r = if r > most { most } else { r };
+    r.copysign(x)
+}
+
+/// The nearest FP8 E4M3, which has no infinity.
+#[inline(always)]
+pub(super) fn e4m3(x: f32) -> f32 {
+    let y = tiny(x.clamp(-512.0, 512.0), 3, -6, 448.0);
+    if x.is_nan() {
+        x
+    } else {
+        y
+    }
+}
+
+/// The bits of an FP8 E4M3.
+#[inline(always)]
+pub(super) fn e4m3_bits(x: f32) -> u32 {
+    let (sign, m) = (x.to_bits() >> 24 & 0x80, x.to_bits() & 0x7FFF_FFFF);
+    let normal = (m >> 20).wrapping_sub(120 << 3);
+    // A multiple of 2⁻⁹ in the lowest bits of the sum.
+    let small = (f32::from_bits(m) + 16_384.0).to_bits() & 7;
+    let v = if m < 121 << 23 { small } else { normal };
+    sign | if x.is_nan() { 0x7F } else { v & 0x7F }
+}
+
+/// The FP8 E4M3 of the lowest 8 bits.
+#[inline(always)]
+pub(super) fn of_e4m3(b: u32) -> f32 {
+    let m = b & 0x7F;
+    // The product corrects the bias and normalizes subnormal numbers.
+    let v = f32::from_bits(m << 20) * f32::from_bits((127 + 120) << 23);
+    let v = if m == 0x7F { f32::NAN } else { v };
+    f32::from_bits((b & 0x80) << 24 | v.to_bits())
+}
+
+/// The nearest FP8 E5M2.
+#[inline(always)]
+pub(super) fn e5m2(x: f32) -> f32 {
+    let y = tiny(x.clamp(-65_536.0, 65_536.0), 2, -14, 57_344.0);
+    if x.is_nan() || x.is_infinite() {
+        x
+    } else {
+        y
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bits_of_small_floats() {
+        for b in 0..256u32 {
+            let x = super::of_e4m3(b);
+            let want = mim::f8_e4m3_to_f32(b as u8);
+            assert_eq!(x.to_bits(), want.to_bits(), "{b}");
+            assert_eq!(super::e4m3_bits(x), b);
+        }
+    }
+
     use super::*;
 
     /// mimir's `f16ToF32`.

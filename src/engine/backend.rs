@@ -42,7 +42,7 @@ pub(super) enum KernelOp {
     /// `[..., m, k] × [..., k, n]`.
     MatMul,
     /// `x · wᵀ` by block-quantized weights `w`.
-    QMatMul(QType),
+    QMatMul(QType, bool),
     /// The values of block-quantized weights.
     Decode(QType),
     /// `fill`, and over it each input's elements from its `starts` on.
@@ -56,6 +56,13 @@ pub(super) enum KernelOp {
     ScatterAdd { axis: usize, int: bool },
     /// The same with `=` for `+=`: the last along the axis stays.
     Scatter { axis: usize },
+    /// The slices of the first input along the axis at the positions of the
+    /// second, the nearest end for one out of range. Inputs are contiguous.
+    Take { axis: usize, from: DType },
+    /// The first input, which may be the output's memory, with its slices
+    /// along the axis at the positions of the second replaced by those of
+    /// the third. Inputs are contiguous.
+    Put { axis: usize, of: DType },
     /// A convolution, pooling or windows; every input is contiguous.
     Slide { kind: Slide, cv: Conv, fill: f32 },
     /// A kernel over whole inputs, which are contiguous but for a mask.
@@ -206,7 +213,11 @@ impl Backend for Cpu {
             }
             return eval::run(&p, lanes);
         }
-        let out = outs[0].first_mut(n)?;
+        let size = match k.op {
+            KernelOp::Put { of, .. } => words(of, n),
+            _ => n,
+        };
+        let out = outs[0].first_mut(size)?;
         let input = |i: usize| -> Result<(&[f32], &View)> {
             match (ins.get(i), k.views.get(i)) {
                 (Some(Ok(d)), Some(v)) => Ok((d.words(), v)),
@@ -240,7 +251,7 @@ impl Backend for Cpu {
                 let ((a, va), (b, vb)) = (input(0)?, input(1)?);
                 matmul(a, va, b, vb, out)?;
             }
-            KernelOp::QMatMul(qt) => {
+            KernelOp::QMatMul(qt, exact) => {
                 let ((x, vx), w) = (input(0)?, raw(1)?);
                 let s = &k.views[1].shape;
                 let (rows, cols) = (s[0], s[1]);
@@ -254,7 +265,12 @@ impl Backend for Cpu {
                     data: w.get(..bytes).ok_or(SHORT)?,
                 };
                 let mut s = QUANT.with(Cell::take);
-                let r = quant::multiply(x, n / rows.max(1), &w, out, &mut s);
+                let product = if *exact {
+                    quant::exact
+                } else {
+                    quant::multiply
+                };
+                let r = product(x, n / rows.max(1), &w, out, &mut s);
                 QUANT.with(|c| c.set(s));
                 r?;
             }
@@ -276,15 +292,7 @@ impl Backend for Cpu {
                 if let DType::Quant(q) = *from {
                     let d = raw(0)?;
                     let get = |i| quant::dequantize_at(q, d, i).unwrap_or(f32::NAN);
-                    let (bs, bb) = (q.block_size(), q.block_bytes());
-                    let run = |at: usize, o: &mut [f32]| {
-                        let bytes = at / bs * bb..(at + o.len()) / bs * bb;
-                        let whole = at.is_multiple_of(bs) && o.len().is_multiple_of(bs);
-                        match d.get(bytes) {
-                            Some(b) if whole && quant::dequantize(q, b, o).is_ok() => {}
-                            _ => o.iter_mut().enumerate().for_each(|(i, o)| *o = get(at + i)),
-                        }
-                    };
+                    let run = |at: usize, o: &mut [f32]| quant_run(q, d, at, o);
                     return gather(v, idx, vi, *axis, out, get, run);
                 }
                 let d = input(0)?.0;
@@ -304,6 +312,39 @@ impl Backend for Cpu {
                         gather(v, idx, vi, *axis, out, |i| d[i], run)?;
                     }
                 }
+            }
+            KernelOp::Take { axis, from } => {
+                let ((idx, vi), v) = (input(1)?, k.views.first().ok_or(SHORT)?);
+                let ix = idx.get(vi.offset..vi.offset + vi.shape.numel());
+                let (ix, at) = (ix.ok_or(SHORT)?, v.offset);
+                let size = split(&v.shape, *axis);
+                if let DType::Quant(q) = *from {
+                    let d = raw(0)?;
+                    return take(size, ix, out, |i, o| quant_run(q, d, at + i, o));
+                }
+                let d = input(0)?.0;
+                match from {
+                    DType::BF16 => take(size, ix, out, |i, o| half::unpack::<Brain>(d, at + i, o)),
+                    DType::F16 => take(size, ix, out, |i, o| half::unpack::<Ieee>(d, at + i, o)),
+                    _ => take(size, ix, out, |i, o| {
+                        o.copy_from_slice(&d[at + i..at + i + o.len()]);
+                    }),
+                }?;
+            }
+            KernelOp::Put { axis, of } => {
+                let ((idx, vi), (s, vs)) = (input(1)?, input(2)?);
+                let ix = idx.get(vi.offset..vi.offset + vi.shape.numel());
+                if let Some(Ok(d)) = ins.first() {
+                    let v = k.views.first().ok_or(SHORT)?;
+                    // A half type at an odd offset is copied before.
+                    let from = words(*of, v.offset);
+                    let d = d.words().get(from..from + size).ok_or(SHORT)?;
+                    par::rows(out, 1, 1, |first, o| {
+                        o.copy_from_slice(&d[first..first + o.len()]);
+                    });
+                }
+                let (pre, a, post) = split(&k.shape, *axis);
+                put(*of, (pre, a, post), ix.ok_or(SHORT)?, s, vs.offset, out);
             }
             KernelOp::Scatter { axis } => {
                 let ((d, v), (idx, vi), (s, vs)) = (input(0)?, input(1)?, input(2)?);
@@ -350,6 +391,76 @@ impl Backend for Cpu {
             KernelOp::Rand { seed, normal } => rand(*seed, *normal, out),
         }
         Ok(())
+    }
+}
+
+/// The values of the quantized elements of `d` from `at` on.
+fn quant_run(q: QType, d: &[u8], at: usize, o: &mut [f32]) {
+    let (bs, bb) = (q.block_size(), q.block_bytes());
+    let bytes = at / bs * bb..(at + o.len()) / bs * bb;
+    let whole = at.is_multiple_of(bs) && o.len().is_multiple_of(bs);
+    match d.get(bytes) {
+        Some(b) if whole && quant::dequantize(q, b, o).is_ok() => {}
+        _ => o
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, o)| *o = quant::dequantize_at(q, d, at + i).unwrap_or(f32::NAN)),
+    }
+}
+
+/// The elements before, along and after an axis.
+fn split(s: &Dims, axis: usize) -> (usize, usize, usize) {
+    let (lead, rest) = s.as_slice().split_at(axis.min(s.rank()));
+    let (a, tail) = rest.split_first().unwrap_or((&1, &[]));
+    (lead.iter().product(), *a, tail.iter().product())
+}
+
+/// The position that the bits of `x` give, moved into `0..n`.
+#[inline(always)]
+fn clamped(x: f32, n: usize) -> usize {
+    let i = x.to_bits().cast_signed().max(0).cast_unsigned() as usize;
+    i.min(n - 1)
+}
+
+/// Rows of `post` elements of `run`, `ix.len()` for each of the leading
+/// ones.
+fn take(
+    (_, a, post): (usize, usize, usize),
+    ix: &[f32],
+    out: &mut [f32],
+    run: impl Fn(usize, &mut [f32]) + Sync,
+) -> Result<()> {
+    if a == 0 {
+        return Err(INDEX);
+    }
+    par::rows(out, post, post + 16, |first, blk| {
+        for (r, o) in blk.chunks_exact_mut(post).enumerate() {
+            let (p, j) = ((first + r) / ix.len(), (first + r) % ix.len());
+            run((p * a + clamped(ix[j], a)) * post, o);
+        }
+    });
+    Ok(())
+}
+
+/// Writes the slices of `s`, in order, over those of `out`.
+fn put(
+    of: DType,
+    (pre, a, post): (usize, usize, usize),
+    ix: &[f32],
+    s: &[f32],
+    at: usize,
+    out: &mut [f32],
+) {
+    for p in 0..pre {
+        for (j, &i) in ix.iter().enumerate() {
+            let to = (p * a + clamped(i, a)) * post;
+            let from = at + (p * ix.len() + j) * post;
+            if of.is_half() {
+                half::copy(out, to, s, from, post);
+            } else {
+                out[to..to + post].copy_from_slice(&s[from..from + post]);
+            }
+        }
     }
 }
 

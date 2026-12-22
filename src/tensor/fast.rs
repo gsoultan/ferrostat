@@ -59,13 +59,13 @@ fn exp64(x: f64) -> f64 {
 
 /// `eˣ`.
 #[inline(always)]
-pub(super) fn exp(x: f32) -> f32 {
+pub(crate) fn exp(x: f32) -> f32 {
     exp64(within(f64::from(x), 120.0)) as f32
 }
 
 /// `tanh x`.
 #[inline(always)]
-pub(super) fn tanh(x: f32) -> f32 {
+pub(crate) fn tanh(x: f32) -> f32 {
     let x = f64::from(x);
     let e = exp64(2.0 * within(x, 20.0));
     // Near 0 the difference would cancel.
@@ -75,13 +75,13 @@ pub(super) fn tanh(x: f32) -> f32 {
 
 /// `1 / (1 + e⁻ˣ)`.
 #[inline(always)]
-pub(super) fn sigmoid(x: f32) -> f32 {
+pub(crate) fn sigmoid(x: f32) -> f32 {
     (1.0 / (1.0 + exp64(-within(f64::from(x), 120.0)))) as f32
 }
 
 /// `x / (1 + e⁻ˣ)`.
 #[inline(always)]
-pub(super) fn silu(x: f32) -> f32 {
+pub(crate) fn silu(x: f32) -> f32 {
     let x = f64::from(x);
     // Past the clamp, 0 times an infinity would be NaN.
     let y = pick(x < -120.0, -0.0, x);
@@ -118,7 +118,7 @@ fn erfcx(x: f64) -> f64 {
 
 /// `erf x`.
 #[inline(always)]
-pub(super) fn erf(x: f32) -> f32 {
+pub(crate) fn erf(x: f32) -> f32 {
     let x = f64::from(x);
     let a = within(x.abs(), 11.0);
     let u = a * a;
@@ -151,7 +151,7 @@ fn normal(x: f64) -> (f64, f64) {
 
 /// `x Φ(x)`.
 #[inline(always)]
-pub(super) fn gelu(x: f32) -> f32 {
+pub(crate) fn gelu(x: f32) -> f32 {
     let x = f64::from(x);
     // Past -15.5 the product is less than any `f32`.
     let y = pick(x < -15.5, -0.0, x);
@@ -160,10 +160,78 @@ pub(super) fn gelu(x: f32) -> f32 {
 
 /// The derivative of [`gelu`], `Φ(x) + x φ(x)`.
 #[inline(always)]
-pub(super) fn gelu_slope(x: f32) -> f32 {
+pub(crate) fn gelu_slope(x: f32) -> f32 {
     let x = f64::from(x);
     let (cdf, e) = normal(x);
     (cdf + within(x, 15.5) * (0.398_942_280_401_432_7 * e)) as f32
+}
+
+/// `x Φ(x)` with `Φ` by its tanh approximation.
+#[inline(always)]
+pub(crate) fn gelu_tanh(x: f32) -> f32 {
+    let x = f64::from(x);
+    let u = within(x, 12.0);
+    let t = std::f64::consts::FRAC_2_SQRT_PI * FRAC_1_SQRT_2 * (u + 0.044_715 * (u * u * u));
+    // (1 + tanh t)/2, without the difference that cancels for x < 0.
+    let p = 1.0 / (1.0 + exp64(-2.0 * within(t, 60.0)));
+    let y = pick(x < -12.0, -0.0, x);
+    (y * p) as f32
+}
+
+/// `ln x` for `x` that are 0, infinite, or at least as large as the least
+/// `f32`, with a relative error below 1e-14; NaN for the others.
+#[inline(always)]
+fn ln64(x: f64) -> f64 {
+    let b = x.to_bits();
+    // The fraction in √½..√2, and the power of two.
+    let k = b.wrapping_sub(0x3FE6_A09E_667F_3BCD) >> 52 << 52;
+    let m = f64::from_bits(b.wrapping_sub(k));
+    // The exponent as a float: its bits in the fraction of 1.5·2⁵².
+    let e = f64::from_bits((k >> 52).wrapping_add(1 << 11) & 0xFFF | 0x4330_0000_0000_0000)
+        - 4_503_599_627_372_544.0;
+    let s = (m - 1.0) / (m + 1.0);
+    let z = s * s;
+    let p = poly(
+        z,
+        [
+            2.0 / 19.0,
+            2.0 / 17.0,
+            2.0 / 15.0,
+            2.0 / 13.0,
+            2.0 / 11.0,
+            2.0 / 9.0,
+            2.0 / 7.0,
+            2.0 / 5.0,
+            2.0 / 3.0,
+            2.0,
+        ],
+    );
+    let y = e * LN_2 + s * p;
+    let y = pick(x == 0.0, f64::NEG_INFINITY, y);
+    let y = pick(x == f64::INFINITY, x, y);
+    pick(x >= 0.0, y, f64::NAN)
+}
+
+/// `ln x`.
+#[inline(always)]
+pub(crate) fn ln(x: f32) -> f32 {
+    ln64(f64::from(x)) as f32
+}
+
+/// `xʸ`, as IEEE 754 defines it but for a NaN, which always wins.
+#[inline(always)]
+pub(crate) fn pow(x: f32, y: f32) -> f32 {
+    let (x, y) = (f64::from(x), f64::from(y));
+    let a = x.abs();
+    let p = exp64(within(y * ln64(a), 120.0));
+    let p = pick(y == 0.0 || a == 1.0, 1.0, p);
+    // Floats of 2⁵² and above are even integers, as are the infinities.
+    let whole = y == y.trunc();
+    let h = 0.5 * y;
+    let odd = whole && h != h.trunc();
+    let p = pick(odd, p.copysign(x), p);
+    let p = pick(x < 0.0 && !whole && a < f64::INFINITY, f64::NAN, p);
+    (pick(x.is_nan() || y.is_nan(), f64::NAN, p)) as f32
 }
 
 #[cfg(test)]
@@ -188,6 +256,54 @@ mod tests {
                 assert!(y.is_nan());
             } else {
                 assert!(ulps(y, e) <= tol, "{x}: {y} for {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn logarithms_and_powers_are_the_exact_ones_rounded() {
+        let mut rng = crate::random::Rng::seed_from_u64(4);
+        for _ in 0..400_000 {
+            let r = rng.next_u64();
+            let x = f32::from_bits((r as u32) & 0x7FFF_FFFF);
+            if !x.is_finite() || x == 0.0 {
+                continue;
+            }
+            assert!(ulps(ln(x), f64::from(x).ln()) < 0.501, "ln {x}");
+            // Powers whose results are normal floats.
+            let y = ((r >> 32) as f64 / 4_294_967_296.0 * 170.0 - 85.0) as f32;
+            let y = y / (x.ln().abs().max(1e-3));
+            let want = f64::from(x).powf(f64::from(y));
+            if want < 3e38 && want > 1.2e-38 {
+                assert!(ulps(pow(x, y), want) < 0.501, "{x}^{y}");
+            }
+        }
+        let inf = f32::INFINITY;
+        for x in [0.0f32, -0.0, 1.0, -1.0, 2.0, -8.0, 0.5, -0.5, inf, -inf] {
+            for y in [
+                0.0f32, -0.0, 1.0, 3.0, -3.0, 2.0, 0.5, -0.5, 2.5, inf, -inf, 1e30,
+            ] {
+                let (p, want) = (pow(x, y), x.powf(y));
+                assert!(
+                    p.to_bits() == want.to_bits() || p.is_nan() && want.is_nan(),
+                    "{x}^{y}: {p} {want}"
+                );
+            }
+        }
+        assert!(pow(1.0, f32::NAN).is_nan() && pow(f32::NAN, 0.0).is_nan());
+        assert!(ln(-1.0).is_nan() && ln(f32::NAN).is_nan());
+        assert_eq!((ln(0.0), ln(inf), ln(1.0)), (-inf, inf, 0.0));
+    }
+
+    #[test]
+    fn gelu_by_tanh_is_the_exact_one_rounded() {
+        for i in -140_000..140_000 {
+            let x = i as f32 * 1e-4;
+            let v = f64::from(x);
+            let t = (2.0 / std::f64::consts::PI).sqrt() * (v + 0.044_715 * v * v * v);
+            let want = v / (1.0 + (-2.0 * t).exp());
+            if want.abs() > 1e-37 {
+                assert!(ulps(gelu_tanh(x), want) < 0.501, "{x}");
             }
         }
     }

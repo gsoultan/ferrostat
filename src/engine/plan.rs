@@ -207,6 +207,13 @@ struct Plan {
     results: Vec<(u32, u32)>,
 }
 
+/// A plan and the nodes of the graph it computes.
+#[derive(Default)]
+pub(super) struct Recording {
+    plan: Plan,
+    nodes: Vec<u32>,
+}
+
 /// The plans made so far, and the scratch of finding them.
 #[derive(Default)]
 pub(super) struct Plans {
@@ -246,11 +253,13 @@ impl Plans {
         backend: &K,
         targets: &[Lazy],
         assigns: &[(u32, u32)],
+        eager: bool,
     ) -> Result<()> {
         self.walk(g, targets, assigns)?;
         if self.nodes.is_empty() {
             return Ok(());
         }
+        self.key.push(u64::from(eager));
         let h = hash(&self.key);
         self.clock += 1;
         let at = match self
@@ -261,7 +270,7 @@ impl Plans {
             Some(at) => at,
             None => {
                 let mut p =
-                    Compiler::new(g, &self.nodes, &self.local, targets, assigns).compile()?;
+                    Compiler::new(g, &self.nodes, &self.local, targets, assigns).compile(eager)?;
                 (p.hash, p.key) = (h, self.key.clone());
                 self.made += 1;
                 if self.list.len() >= MAX_PLANS {
@@ -276,43 +285,46 @@ impl Plans {
         };
         let plan = &mut self.list[at];
         plan.used = self.clock;
-        self.bufs.clear();
-        for &n in &plan.slots {
-            match pool.take(backend, n) {
-                Ok(b) => self.bufs.push(b),
-                Err(e) => {
-                    for b in self.bufs.drain(..) {
-                        let n = K::len(pool.get(b));
-                        pool.give_len(b, n);
-                    }
-                    return Err(e);
-                }
-            }
+        plan.fill(g, &self.nodes);
+        plan.execute(g, &self.nodes, pool, backend, &mut self.bufs)
+    }
+
+    /// As [`realize`](Plans::realize), with a plan that is kept to compute
+    /// the same nodes again.
+    pub(super) fn record<K: Backend>(
+        &mut self,
+        g: &mut Graph,
+        pool: &mut Pool<K::Buffer>,
+        backend: &K,
+        targets: &[Lazy],
+        assigns: &[(u32, u32)],
+        eager: bool,
+    ) -> Result<Recording> {
+        self.walk(g, targets, assigns)?;
+        let mut plan = Plan::default();
+        if !self.nodes.is_empty() {
+            plan = Compiler::new(g, &self.nodes, &self.local, targets, assigns).compile(eager)?;
+            self.made += 1;
         }
         plan.fill(g, &self.nodes);
-        let done = plan.run(g, &self.nodes, pool, backend, &self.bufs);
-        if done.is_ok() {
-            g.clock += 1;
-            let clock = g.clock;
-            for &(l, v) in &plan.results {
-                let node = &mut g.nodes[self.nodes[l as usize] as usize];
-                if node.buf != NONE {
-                    node.written = clock;
-                }
-                if let Home::Slot(s) = plan.vals[v as usize].home {
-                    // The node's old memory, if any, goes back in the
-                    // buffer's place.
-                    std::mem::swap(&mut node.buf, &mut self.bufs[s as usize]);
-                }
-            }
+        let nodes = self.nodes.clone();
+        plan.execute(g, &nodes, pool, backend, &mut self.bufs)?;
+        Ok(Recording { plan, nodes })
+    }
+
+    /// Computes the nodes of `r`, which must still be in `g`, from what
+    /// the memory of the leaves holds now.
+    pub(super) fn replay<K: Backend>(
+        &mut self,
+        g: &mut Graph,
+        pool: &mut Pool<K::Buffer>,
+        backend: &K,
+        r: &Recording,
+    ) -> Result<()> {
+        if r.nodes.last().is_some_and(|&n| n as usize >= g.nodes.len()) {
+            return Err(StatError::InvalidParameter("the recording was released"));
         }
-        for b in self.bufs.drain(..) {
-            if b != NONE {
-                let n = K::len(pool.get(b));
-                pool.give_len(b, n);
-            }
-        }
-        done
+        r.plan.execute(g, &r.nodes, pool, backend, &mut self.bufs)
     }
 
     /// Finds the nodes to compute, in graph order, and writes the key.
@@ -429,7 +441,7 @@ fn op_key(op: &Op) -> (u64, u32) {
         Op::Flip(m) => (8, u32::from(m)),
         Op::Reduce { max, mask } => (9, u32::from(max) << 8 | u32::from(mask)),
         Op::MatMul => (10, 0),
-        Op::QMatMul => (19, 0),
+        Op::QMatMul(exact) => (19, u32::from(exact)),
         Op::Decode => (20, 0),
         Op::Assemble { .. } => (11, 0),
         Op::Gather(a) => (12, u32::from(a)),
@@ -439,6 +451,8 @@ fn op_key(op: &Op) -> (u64, u32) {
         Op::Scatter(a) => (17, u32::from(a)),
         Op::Whole { op, .. } => (18, op.key()),
         Op::Slide { kind, .. } => (16, kind as u32),
+        Op::Take(a) => (21, u32::from(a)),
+        Op::Put(a) => (22, u32::from(a)),
     }
 }
 
@@ -470,6 +484,54 @@ impl Plan {
                 },
             }
         }
+    }
+
+    /// Takes the memory of the slots, runs the kernels, and gives the
+    /// results their memory.
+    fn execute<K: Backend>(
+        &self,
+        g: &mut Graph,
+        nodes: &[u32],
+        pool: &mut Pool<K::Buffer>,
+        backend: &K,
+        bufs: &mut Vec<u32>,
+    ) -> Result<()> {
+        bufs.clear();
+        for &n in &self.slots {
+            match pool.take(backend, n) {
+                Ok(b) => bufs.push(b),
+                Err(e) => {
+                    for b in bufs.drain(..) {
+                        let n = K::len(pool.get(b));
+                        pool.give_len(b, n);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let done = self.run(g, nodes, pool, backend, bufs);
+        if done.is_ok() {
+            g.clock += 1;
+            let clock = g.clock;
+            for &(l, v) in &self.results {
+                let node = &mut g.nodes[nodes[l as usize] as usize];
+                if node.buf != NONE {
+                    node.written = clock;
+                }
+                if let Home::Slot(s) = self.vals[v as usize].home {
+                    // The node's old memory, if any, goes back in the
+                    // buffer's place.
+                    std::mem::swap(&mut node.buf, &mut bufs[s as usize]);
+                }
+            }
+        }
+        for b in bufs.drain(..) {
+            if b != NONE {
+                let n = K::len(pool.get(b));
+                pool.give_len(b, n);
+            }
+        }
+        done
     }
 
     fn run<K: Backend>(
@@ -610,13 +672,15 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn compile(mut self) -> Result<Plan> {
+    /// `eager`: a value may be computed over the tensor it is assigned to
+    /// though a kernel after it can fail.
+    fn compile(mut self, eager: bool) -> Result<Plan> {
         self.fuse();
         for l in 0..self.nodes.len() as u32 {
             self.emit(l)?;
         }
         self.claim();
-        self.place();
+        self.place(eager);
         Ok(self.p)
     }
 
@@ -709,6 +773,7 @@ impl<'a> Compiler<'a> {
         let k = self.p.steps.len();
         let types = match &op {
             KernelOp::Fused { types, .. } => *types,
+            KernelOp::Put { of, .. } => [*of; MAX_OUTS],
             _ => [DType::F32; MAX_OUTS],
         };
         let mut outs = [0; MAX_OUTS];
@@ -836,21 +901,21 @@ impl<'a> Compiler<'a> {
                 let v = self.product(a, b, n.shape);
                 self.put(l, v);
             }
-            Op::QMatMul | Op::Decode => {
+            Op::QMatMul(_) | Op::Decode => {
                 let last = self.src(l, n.nargs as usize - 1);
                 let DType::Quant(q) = self.node(last).dtype else {
                     return Err(StatError::InvalidParameter("the tensor has another type"));
                 };
                 let w = self.read(last);
-                let v = if n.op == Op::Decode {
-                    self.step(KernelOp::Decode(q), n.shape, &[w], 1)
-                } else {
+                let v = if let Op::QMatMul(exact) = n.op {
                     let mut x = self.read(self.src(l, 0));
                     if !x.1.is_contiguous() {
                         let s = x.1.shape;
                         x = (self.copy(x.0, x.1, DType::F32), View::contiguous(s));
                     }
-                    self.step(KernelOp::QMatMul(q), n.shape, &[x, w], 1)
+                    self.step(KernelOp::QMatMul(q, exact), n.shape, &[x, w], 1)
+                } else {
+                    self.step(KernelOp::Decode(q), n.shape, &[w], 1)
                 };
                 self.put(l, v);
             }
@@ -914,6 +979,26 @@ impl<'a> Compiler<'a> {
                     KernelOp::ScatterAdd { axis, int }
                 };
                 let v = self.step(op, n.shape, &r, 1);
+                self.put(l, v);
+            }
+            Op::Take(axis) | Op::Put(axis) => {
+                let mut reads = [(0, View::contiguous(Dims::empty())); 3];
+                let k = n.nargs as usize;
+                for (i, r) in reads.iter_mut().enumerate().take(k) {
+                    let s = self.src(l, i);
+                    let of = self.node(s).dtype;
+                    *r = self.read(s);
+                    if !r.1.is_contiguous() || of.is_half() && r.1.offset & 1 == 1 {
+                        *r = (self.copy(r.0, r.1, of), View::contiguous(r.1.shape));
+                    }
+                }
+                let axis = usize::from(axis);
+                let from = self.node(self.src(l, 0)).dtype;
+                let op = match n.op {
+                    Op::Take(_) => KernelOp::Take { axis, from },
+                    _ => KernelOp::Put { axis, of: n.dtype },
+                };
+                let v = self.step(op, n.shape, &reads[..k], 1);
                 self.put(l, v);
             }
             Op::Slide { kind, at, .. } => {
@@ -1154,11 +1239,12 @@ impl<'a> Compiler<'a> {
         match k {
             // A product may find no memory for its panels.
             KernelOp::Gather { .. }
+            | KernelOp::Take { .. }
             | KernelOp::ScatterAdd { .. }
             | KernelOp::Scatter { .. }
             | KernelOp::Whole { .. }
             | KernelOp::MatMul
-            | KernelOp::QMatMul(_)
+            | KernelOp::QMatMul(..)
             | KernelOp::Decode(_)
             | KernelOp::Slide { .. } => true,
             KernelOp::Fused { code, .. } => code.iter().any(|i| i.op == EOp::ModI),
@@ -1167,7 +1253,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Gives every value its memory.
-    fn place(&mut self) {
+    fn place(&mut self, eager: bool) {
         let Plan {
             steps,
             vals,
@@ -1180,7 +1266,7 @@ impl<'a> Compiler<'a> {
         // nothing may read the old value later, or fail after the write.
         let safe = steps
             .iter()
-            .rposition(|s| Self::fallible(&s.k.op))
+            .rposition(|s| !eager && Self::fallible(&s.k.op))
             .map_or(0, |i| i + 1);
         for &(to, v) in results.iter() {
             if self.g.nodes[self.nodes[to as usize] as usize].buf == NONE {
@@ -1281,14 +1367,20 @@ fn own(steps: &mut [Step], holes: &mut [(u32, Hole)], k: usize, v: u32, x: u32) 
     if reads.is_empty() {
         return true;
     }
-    let KernelOp::Fused { code, .. } = &mut s.k.op else {
-        return false;
-    };
     let [i] = reads[..] else { return false };
     let view = &s.k.views[i];
     if !view.is_contiguous() || view.offset != 0 || view.shape.numel() != s.k.shape.numel() {
         return false;
     }
+    let code = match &mut s.k.op {
+        KernelOp::Fused { code, .. } => code,
+        KernelOp::Put { .. } if i == 0 => {
+            s.own[0] = 0;
+            s.owned = 1;
+            return true;
+        }
+        _ => return false,
+    };
     // A half type is read into a register already.
     let loads = |c: &Instr| matches!(c.op, EOp::LoadB | EOp::LoadH) && c.a == Src::In(i as u8);
     if code.iter().any(loads) {

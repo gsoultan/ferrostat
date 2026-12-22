@@ -267,6 +267,59 @@ impl Engine {
         self.with_bias(y, bias, ws[0], s)
     }
 
+    /// [`conv`](Engine::conv) in two dimensions with strides and dilations
+    /// of each, and padding before and after each: `[top, bottom, left,
+    /// right]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn conv2(
+        &mut self,
+        x: Lazy,
+        w: Lazy,
+        bias: Option<Lazy>,
+        strides: [usize; 2],
+        dilations: [usize; 2],
+        pads: [usize; 4],
+        groups: usize,
+    ) -> Result<Lazy> {
+        self.floats(&[x, w])?;
+        let dtype = self.promoted(&[x, w])?;
+        let (xs, ws, g) = (self.shape(x)?, self.shape(w)?, groups);
+        if xs.rank() != 4 || ws.rank() != 4 {
+            return bad("a convolution takes [n, c, d…] and weights of as many dimensions");
+        }
+        if g == 0 || ws[0] % g != 0 || ws[1].checked_mul(g) != Some(xs[1]) {
+            return Err(StatError::DimensionMismatch {
+                expected: xs[1],
+                found: ws[1].saturating_mul(g),
+            });
+        }
+        let one = Window::default();
+        let mut cv = geometry(&[1, 1], &xs.as_slice()[2..], one, true)?;
+        for q in 0..2 {
+            let (d, k) = (q + 1, ws[q + 2]);
+            let span = k
+                .checked_sub(1)
+                .and_then(|k| k.checked_mul(dilations[q]))
+                .and_then(|k| k.checked_add(1))
+                .ok_or(FIT)?;
+            let room = xs[q + 2]
+                .checked_add(pads[2 * q])
+                .and_then(|r| r.checked_add(pads[2 * q + 1]))
+                .and_then(|r| r.checked_sub(span))
+                .ok_or(FIT)?;
+            if strides[q] == 0 || dilations[q] == 0 {
+                return Err(FIT);
+            }
+            (cv.k[d], cv.stride[d], cv.dil[d]) = (k, strides[q], dilations[q]);
+            (cv.pad[d], cv.o[d]) = (pads[2 * q], room / strides[q] + 1);
+        }
+        (cv.n, cv.g, cv.c, cv.m) = (xs[0], g, ws[1], ws[0] / g);
+        let out = shape(&[xs[0], ws[0]], &[(&cv.o, 2)])?;
+        let y = self.slide(Slide::Conv, cv, out, &[x, w])?;
+        let y = self.cast(y, dtype)?;
+        self.with_bias(y, bias, ws[0], 2)
+    }
+
     /// The transposed convolution of `x`, `[n, c, d…]`, with the weights
     /// `w`, `[c, out / groups, k…]`, plus `bias`, `[out]`: the gradient of
     /// [`conv`](Engine::conv) with respect to its input. `extra` elements
