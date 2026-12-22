@@ -266,6 +266,21 @@ fn patch<S: Simd>(
     }
 }
 
+/// `Bᵀ` times the four elements of a column of a tile, from `at` on.
+#[inline(always)]
+fn lines_of<S: Simd>(x: &[f32], rs: usize, at: usize) -> [S::V; 4] {
+    let (a, b) = (S::at(x, at), S::at(x, at + rs));
+    let (c, d) = (S::at(x, at + 2 * rs), S::at(x, at + 3 * rs));
+    [S::sub(a, c), S::add(b, c), S::sub(c, b), S::sub(b, d)]
+}
+
+/// `A` times the two elements of a column of the output's gradient.
+#[inline(always)]
+fn halves_of<S: Simd>(x: &[f32], rs: usize, at: usize) -> [S::V; 4] {
+    let (a, b) = (S::at(x, at), S::at(x, at + rs));
+    [a, S::add(a, b), S::sub(a, b), S::sub(S::sub(b, b), b)]
+}
+
 /// Where transformed tiles go: element `(ch, s)` of matrix `ξ` at
 /// `ξ·xs + s/nr·pan + ch·nr + s%nr`. Rows may be overwritten past their
 /// end by a vector, so channels are written in order, and panels are a
@@ -320,39 +335,44 @@ simd! {
         }
     }
 
-    /// The adjoint of the output transform: the tiles of the output's
-    /// gradient, as [`image_tiles`].
-    fn grad_tiles<S>(plane: &[f32], cv: &Conv, r0: usize, r1: usize, tw: usize, tmp: &mut [f32], v: &mut [f32], lay: Lay, ch: usize, s0: usize) {
-        let (rows, cols) = (r1 - r0, 2 * tw);
-        let size = (rows + 1) * tw + 2 * L;
-        let (sums, img) = tmp.split_at_mut(8 * size);
-        let from = [(2 * r0).cast_signed(), 0];
-        patch::<S>(plane, [cv.o[1], cv.o[2]], from, [2 * rows, cols], img);
-        for y in 0..2 * rows {
-            let to = (y & 1) * 4 * size + y / 2 * tw;
-            for t in (0..tw).step_by(L) {
-                let [e, o] = S::halves(img, y * cols + 2 * t);
-                let none = S::sub(o, o);
-                S::put(sums, to + t, e);
-                S::put(sums, to + size + t, S::add(e, o));
-                S::put(sums, to + 2 * size + t, S::sub(e, o));
-                S::put(sums, to + 3 * size + t, S::sub(none, o));
+    /// Transforms a row of `tw` tiles of the image, whose pixels hold `w`
+    /// channels each, `rs` elements from one line to the next: element
+    /// `(t, c)` of matrix `ξ` at `v[ξ·xs + t·w + c]`. Vectors run past the
+    /// last pixel and tile where `w` is less than one.
+    fn image_channels<S>(x: &[f32], rs: usize, w: usize, tw: usize, v: &mut [f32], xs: usize) {
+        for k in (0..w).step_by(L) {
+            // Tiles share two columns.
+            let (mut c0, mut c1) = (lines_of::<S>(x, rs, k), lines_of::<S>(x, rs, w + k));
+            for t in 0..tw {
+                let at = (2 * t + 2) * w + k;
+                let (c2, c3) = (lines_of::<S>(x, rs, at), lines_of::<S>(x, rs, at + w));
+                for y in 0..4 {
+                    let to = 4 * y * xs + t * w + k;
+                    S::put(v, to, S::sub(c0[y], c2[y]));
+                    S::put(v, to + xs, S::add(c1[y], c2[y]));
+                    S::put(v, to + 2 * xs, S::sub(c2[y], c1[y]));
+                    S::put(v, to + 3 * xs, S::sub(c1[y], c3[y]));
+                }
+                (c0, c1) = (c2, c3);
             }
         }
-        let (even, odd) = sums.split_at(4 * size);
-        for x in 0..4 {
-            let (e, o) = (&even[x * size..][..size], &odd[x * size..][..size]);
-            let mut i = 0;
-            while i < rows * tw {
-                let s = s0 + i;
-                let to = s / lay.nr * lay.pan + ch * lay.nr + s % lay.nr;
-                let (y0, y1) = (S::at(e, i), S::at(o, i));
-                let none = S::sub(y1, y1);
-                S::put(v, x * lay.xs + to, y0);
-                S::put(v, (4 + x) * lay.xs + to, S::add(y0, y1));
-                S::put(v, (8 + x) * lay.xs + to, S::sub(y0, y1));
-                S::put(v, (12 + x) * lay.xs + to, S::sub(none, y1));
-                i += L.min(lay.nr - s % lay.nr);
+    }
+
+    /// The adjoint of the output transform: the tiles of the output's
+    /// gradient, as [`image_channels`].
+    fn grad_channels<S>(x: &[f32], rs: usize, w: usize, tw: usize, v: &mut [f32], xs: usize) {
+        for k in (0..w).step_by(L) {
+            for t in 0..tw {
+                let at = 2 * t * w + k;
+                let (c0, c1) = (halves_of::<S>(x, rs, at), halves_of::<S>(x, rs, at + w));
+                for y in 0..4 {
+                    let (a, b) = (c0[y], c1[y]);
+                    let to = 4 * y * xs + t * w + k;
+                    S::put(v, to, a);
+                    S::put(v, to + xs, S::add(a, b));
+                    S::put(v, to + 2 * xs, S::sub(a, b));
+                    S::put(v, to + 3 * xs, S::sub(S::sub(b, b), b));
+                }
             }
         }
     }
@@ -365,10 +385,13 @@ simd! {
         let size = rows * tw + L;
         let sums = &mut tmp[..4 * size];
         for i in (0..rows * tw).step_by(L) {
-            let m = |xi: usize| S::at(m, xi * ms + i);
-            let (mut top, mut low) = ([m(0); 4], [m(0); 4]);
+            // No closure here: one may not be compiled for the vectors.
+            let none = S::at(m, i);
+            let (mut top, mut low) = ([none; 4], [none; 4]);
             for x in 0..4 {
-                let (a, b, c, d) = (m(x), m(4 + x), m(8 + x), m(12 + x));
+                let at = x * ms + i;
+                let (a, b) = (S::at(m, at), S::at(m, at + 4 * ms));
+                let (c, d) = (S::at(m, at + 8 * ms), S::at(m, at + 12 * ms));
                 top[x] = S::add(S::add(a, b), c);
                 low[x] = S::sub(S::sub(b, c), d);
             }
@@ -610,6 +633,106 @@ fn block(
     }
 }
 
+/// Panels of transformed tiles, `w` channels each: element `(t, c)` of
+/// matrix `ξ` of panel `q` at `ξ·xs + q·pan + t·w + c`.
+#[derive(Clone, Copy)]
+struct Panels {
+    w: usize,
+    pan: usize,
+    xs: usize,
+}
+
+impl Panels {
+    fn new(w: usize, count: usize, tiles: usize) -> Self {
+        // The last tile's vector may run past it.
+        let pan = (tiles * w + L).next_multiple_of(L);
+        Self {
+            w,
+            pan,
+            xs: count * pan + SKEW,
+        }
+    }
+}
+
+/// The planes of an image or of the output's gradient, and what one row of
+/// tiles reads of them.
+struct Planes<'a> {
+    data: &'a [f32],
+    /// Channels of a group.
+    c: usize,
+    size: [usize; 2],
+    pad: [usize; 2],
+    /// Lines and columns a tile reads past its own two.
+    more: usize,
+    turn: fn(&[f32], usize, usize, usize, &mut [f32], usize),
+}
+
+impl Planes<'_> {
+    /// Elements of scratch [`Planes::fill`] takes for `rows` rows of `tw`
+    /// tiles in panels of `w` channels.
+    fn scratch(&self, rows: usize, tw: usize, w: usize) -> usize {
+        let lines = 2 * rows + self.more;
+        lines * (self.size[1] + 2 * tw + self.more) * w + 2 * L
+    }
+
+    /// Transforms the tiles of block `blk` of channels `c` of group `grp`
+    /// of `g`, the first the start of a panel, into `v`. Returns how many
+    /// tiles there are.
+    #[allow(clippy::too_many_arguments)]
+    fn fill(
+        &self,
+        b: &Blocks,
+        blk: usize,
+        [grp, g]: [usize; 2],
+        c: std::ops::Range<usize>,
+        v: &mut [f32],
+        lay: Panels,
+        tmp: &mut [f32],
+    ) -> usize {
+        let ([h, wide], w, tw) = (self.size, lay.w, b.tw);
+        let cols = 2 * tw + self.more;
+        b.each(blk, |n, r0, r1, s0| {
+            // The lines read, `top` of them above the image.
+            let lines = 2 * (r1 - r0) + self.more;
+            let y0 = (2 * r0).saturating_sub(self.pad[0]);
+            let top = self.pad[0].saturating_sub(2 * r0).min(lines);
+            let held = h.saturating_sub(y0).min(lines - top);
+            let left = self.pad[1].min(cols);
+            let whole = held == lines && left == 0 && cols == wide;
+            let span = held * wide * w;
+            for (q, i) in c.clone().step_by(w).enumerate() {
+                let (src, patch) = tmp.split_at_mut(if whole { span + L } else { span });
+                let rows = w.min(c.end - i);
+                let at = ((n * g + grp) * self.c + i) * h * wide + y0 * wide;
+                if held > 0 {
+                    let planes = Mat {
+                        off: at,
+                        ..Mat::rows(self.data, h * wide)
+                    };
+                    pack(&mut src[..span], planes, rows, held * wide, w);
+                }
+                let from: &[f32] = if whole {
+                    src
+                } else {
+                    let patch = &mut patch[..lines * cols * w + L];
+                    patch.fill(0.0);
+                    let len = wide.min(cols - left) * w;
+                    for y in 0..held {
+                        let to = ((top + y) * cols + left) * w;
+                        patch[to..to + len].copy_from_slice(&src[y * wide * w..][..len]);
+                    }
+                    patch
+                };
+                for r in 0..r1 - r0 {
+                    let to = q * lay.pan + (s0 + r * tw) * w;
+                    let from = &from[2 * r * cols * w..];
+                    (self.turn)(from, cols * w, w, tw, &mut v[to..], lay.xs);
+                }
+            }
+        })
+    }
+}
+
 pub(super) fn weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> Result<()> {
     let g = kern();
     let (mp, cp) = (cv.m.div_ceil(g.mr), cv.c.div_ceil(g.nr));
@@ -624,22 +747,34 @@ pub(super) fn weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> 
     let step = (cv.g * cp).div_ceil(split);
     let most = (BLOCK / (8 * (cv.c + cv.m))).max(64).min(g.kc);
     let b = blocks(cv, tiles.div_ceil(most).max(parts));
+    let image = Planes {
+        data: x,
+        c: cv.c,
+        size: [cv.i[1], cv.i[2]],
+        pad: [cv.pad[1], cv.pad[2]],
+        more: 2,
+        turn: image_channels,
+    };
+    let grad = Planes {
+        data: dy,
+        c: cv.m,
+        size: [cv.o[1], cv.o[2]],
+        pad: [0, 0],
+        more: 0,
+        turn: grad_channels,
+    };
     let failed = Failed::default();
     with_scratch(&PACK_A, parts * size, |sums| {
         let task = |part: usize, q0: usize, acc: &mut [f32]| {
             let slots = b.most() * b.tw;
-            // A line of tiles per channel, and a vector past the last.
-            let wide = slots.next_multiple_of(L);
-            let xs = (cv.c.min(acc.len() / line * g.nr) + 1) * wide + SKEW;
-            let ys = (cv.m + 1) * wide + SKEW;
-            let (na, nb) = (mp * g.mr * slots, g.nr * slots);
-            let nt = temporary(b.most(), b.tw);
-            let need = 16 * (xs + ys) + na + nb + nt;
-            failed.note(with_scratch(&PACK_B, need, |s| {
-                let (v, s) = s.split_at_mut(16 * xs);
-                let (d, s) = s.split_at_mut(16 * ys);
-                let (ap, s) = s.split_at_mut(na);
-                let (bp, tmp) = s.split_at_mut(nb);
+            let bs = Panels::new(g.nr, cp.min(acc.len() / line), slots);
+            let gs = Panels::new(g.mr, mp, slots);
+            let nt = image
+                .scratch(b.most(), b.tw, g.nr)
+                .max(grad.scratch(b.most(), b.tw, g.mr));
+            failed.note(with_scratch(&PACK_B, 16 * (bs.xs + gs.xs) + nt, |s| {
+                let (v, s) = s.split_at_mut(16 * bs.xs);
+                let (d, tmp) = s.split_at_mut(16 * gs.xs);
                 let mut first = true;
                 for blk in block_range(part, b.count, parts) {
                     // Runs of panels that lie in one group.
@@ -649,31 +784,15 @@ pub(super) fn weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> 
                         let to = end.min((grp + 1) * cp);
                         let c0 = q % cp * g.nr;
                         let c1 = (c0 + (to - q) * g.nr).min(cv.c);
-                        let tiles =
-                            transforms(cv, x, dy, &b, blk, grp, c0..c1, wide, v, xs, d, ys, tmp);
+                        image.fill(&b, blk, [grp, cv.g], c0..c1, v, bs, tmp);
+                        let tiles = grad.fill(&b, blk, [grp, cv.g], 0..cv.m, d, gs, tmp);
                         for xi in 0..16 {
-                            pack(
-                                ap,
-                                Mat {
-                                    off: xi * ys,
-                                    ..Mat::rows(d, wide)
-                                },
-                                cv.m,
-                                tiles,
-                                g.mr,
-                            );
-                            for (i, j) in (c0..c1).step_by(g.nr).enumerate() {
-                                let n = g.nr.min(c1 - j);
-                                let b = Mat {
-                                    off: xi * xs + (j - c0) * wide,
-                                    ..Mat::rows(v, wide)
-                                };
-                                pack(bp, b, n, tiles, g.nr);
+                            for i in 0..to - q {
+                                let bp = &v[xi * bs.xs + i * bs.pan..];
                                 let acc = &mut acc[(q - q0 + i) * line + xi * mp * cell..];
-                                for (a, c) in
-                                    ap.chunks(g.mr * tiles).zip(acc.chunks_mut(cell)).take(mp)
-                                {
-                                    tile(g, a, bp, tiles, c, g.nr, [g.mr, g.nr], !first);
+                                for (p, c) in acc.chunks_mut(cell).take(mp).enumerate() {
+                                    let ap = &d[xi * gs.xs + p * gs.pan..];
+                                    tile(g, ap, bp, tiles, c, g.nr, [g.mr, g.nr], !first);
                                 }
                             }
                         }
@@ -710,45 +829,4 @@ pub(super) fn weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> 
             });
     })?;
     failed.done()
-}
-
-/// The transforms of block `blk`: of image channels `c` into `v` and of
-/// all channels of the output's gradient into `d`, a row of `wide` tiles
-/// each. Returns the number of tiles.
-#[allow(clippy::too_many_arguments)]
-fn transforms(
-    cv: &Conv,
-    x: &[f32],
-    dy: &[f32],
-    b: &Blocks,
-    blk: usize,
-    grp: usize,
-    c: std::ops::Range<usize>,
-    wide: usize,
-    v: &mut [f32],
-    xs: usize,
-    d: &mut [f32],
-    ys: usize,
-    tmp: &mut [f32],
-) -> usize {
-    let (pi, po) = (cv.i[1] * cv.i[2], cv.o[1] * cv.o[2]);
-    let lay = |xs| Lay {
-        xs,
-        nr: wide,
-        pan: 0,
-    };
-    let mut tiles = 0;
-    for (i, c) in c.enumerate() {
-        tiles = b.each(blk, |n, r0, r1, s0| {
-            let img = &x[((n * cv.g + grp) * cv.c + c) * pi..][..pi];
-            image_tiles(img, cv, r0, r1, b.tw, tmp, v, lay(xs), i, s0);
-        });
-    }
-    for o in 0..cv.m {
-        b.each(blk, |n, r0, r1, s0| {
-            let img = &dy[((n * cv.g + grp) * cv.m + o) * po..][..po];
-            grad_tiles(img, cv, r0, r1, b.tw, tmp, d, lay(ys), o, s0);
-        });
-    }
-    tiles
 }

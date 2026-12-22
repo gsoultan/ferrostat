@@ -17,7 +17,7 @@
 //! disjoint tiles of one output.
 #![allow(unsafe_code)]
 
-use super::gemm::{each, kern, pack, tile, with_scratch, Kern, Mat, Out, PACK_A, PACK_B};
+use super::gemm::{dots, each, kern, pack, tile, with_scratch, Kern, Mat, Out, PACK_A, PACK_B};
 use crate::error::{Result, StatError};
 use crate::ml::par::block_range;
 use looma::prelude::*;
@@ -312,7 +312,15 @@ fn planes(cv: &Conv, x: usize, w: usize) -> Result<(usize, usize)> {
 /// enough to do, `work` per part.
 fn share(out: &mut [f32], size: usize, work: usize, f: impl Fn((usize, &mut [f32])) + Sync) {
     if (out.len() / size).saturating_mul(work) >= 1 << 15 {
-        out.par_chunks_mut(size).enumerate().for_each(f);
+        // Small parts go to a thread several at a time.
+        let some = (1 << 13) / work.max(1) + 1;
+        let f = &f;
+        out.par_chunks_mut(some * size)
+            .enumerate()
+            .for_each(|(i, o)| {
+                let parts = o.chunks_mut(size).enumerate();
+                parts.for_each(|(k, o)| f((i * some + k, o)));
+            });
     } else {
         out.chunks_mut(size).enumerate().for_each(f);
     }
@@ -324,6 +332,8 @@ fn share(out: &mut [f32], size: usize, work: usize, f: impl Fn((usize, &mut [f32
 fn key(x: f32) -> i32 {
     let b = x.to_bits().cast_signed();
     let b = if b == i32::MIN { 0 } else { b };
+    // Of either sign: the NaN that processors make is negative.
+    let b = if x.is_nan() { b & i32::MAX } else { b };
     b ^ ((b >> 31) & i32::MAX)
 }
 
@@ -359,6 +369,96 @@ simd! {
     }
 }
 
+/// Whether the windows are the 2×2 squares side by side.
+fn squares(cv: &Conv) -> bool {
+    cv.i[0] == 1
+        && cv.k == [1, 2, 2]
+        && cv.stride[1..] == [2, 2]
+        && cv.dil[1..] == [1, 1]
+        && cv.pad == [0; 3]
+        && cv.o == [1, cv.i[1] / 2, cv.i[2] / 2]
+}
+
+/// Squares side by side that are done at once.
+const SQUARES: usize = 8;
+
+/// The first `N` elements of `x`, with zeros past its end.
+#[inline(always)]
+fn front<const N: usize>(x: &[f32]) -> [f32; N] {
+    if let Some(x) = x.first_chunk() {
+        return *x;
+    }
+    let mut o = [0.0; N];
+    o.iter_mut().zip(x).for_each(|(o, &x)| *o = x);
+    o
+}
+
+/// Writes `v` to `o`, as far as that goes.
+#[inline(always)]
+fn put<const N: usize>(o: &mut [f32], v: [f32; N]) {
+    if let Some(o) = o.first_chunk_mut() {
+        *o = v;
+        return;
+    }
+    o.iter_mut().zip(v).for_each(|(o, v)| *o = v);
+}
+
+simd! {
+    /// The largest of each 2×2 square of the rows of `w` in `x`, `ow` of
+    /// them side by side.
+    fn square_max(x: &[f32], w: usize, ow: usize, out: &mut [f32]) {
+        for (x, out) in x.chunks_exact(2 * w).zip(out.chunks_exact_mut(ow)) {
+            let (a, b) = x.split_at(w);
+            for (i, o) in out.chunks_mut(SQUARES).enumerate() {
+                let at = i * 2 * SQUARES;
+                let a: [f32; 2 * SQUARES] = front(&a[at..]);
+                let b: [f32; 2 * SQUARES] = front(&b[at..]);
+                let k: [i32; 2 * SQUARES] = std::array::from_fn(|i| key(a[i]).max(key(b[i])));
+                let v: [f32; SQUARES] = std::array::from_fn(|i| unkey(k[2 * i].max(k[2 * i + 1])));
+                put(o, v);
+            }
+        }
+    }
+
+    /// Gives the first largest of each square its `d`, and the rest 0.
+    fn square_grad(x: &[f32], w: usize, ow: usize, d: &[f32], out: &mut [f32]) {
+        const N: usize = 2 * SQUARES;
+        for ((x, d), out) in x
+            .chunks_exact(2 * w)
+            .zip(d.chunks_exact(ow))
+            .zip(out.chunks_exact_mut(2 * w))
+        {
+            let (a, b) = x.split_at(w);
+            let (oa, ob) = out.split_at_mut(w);
+            for (i, d) in d.chunks(SQUARES).enumerate() {
+                let (at, end) = (i * N, i * N + 2 * d.len());
+                let (a, b): ([f32; N], [f32; N]) = (front(&a[at..end]), front(&b[at..end]));
+                let d: [f32; SQUARES] = front(d);
+                let (a, b) = (a.map(key), b.map(key));
+                // Each with its neighbour in the square: `i ^ 1`.
+                let na: [i32; N] = std::array::from_fn(|i| a[i ^ 1]);
+                let nb: [i32; N] = std::array::from_fn(|i| b[i ^ 1]);
+                let d: [f32; N] = std::array::from_fn(|i| 0.0 + d[i / 2]);
+                let give = |yes: bool, d: f32| if yes { d } else { 0.0 };
+                // The right one of a pair must be larger than the left.
+                let left: [bool; N] = std::array::from_fn(|i| i & 1 == 0);
+                let va: [f32; N] = std::array::from_fn(|i| {
+                    let (p, q) = (a[i].max(na[i]), b[i].max(nb[i]));
+                    give((p >= q) & ((a[i] > na[i]) | (a[i] == na[i]) & left[i]), d[i])
+                });
+                let vb: [f32; N] = std::array::from_fn(|i| {
+                    let (p, q) = (a[i].max(na[i]), b[i].max(nb[i]));
+                    give((q > p) & ((b[i] > nb[i]) | (b[i] == nb[i]) & left[i]), d[i])
+                });
+                put(&mut oa[at..end], va);
+                put(&mut ob[at..end], vb);
+            }
+            oa[2 * ow..].fill(0.0);
+            ob[2 * ow..].fill(0.0);
+        }
+    }
+}
+
 /// The largest element of every window of the planes, `[…, o]`. The
 /// padding holds none; a NaN wins.
 ///
@@ -369,6 +469,12 @@ pub(crate) fn max_pool(cv: &Conv, x: &[f32], out: &mut [f32]) -> Result<()> {
     let oo = cv.positions();
     let (plane, whole) = planes(cv, x.len(), out.len().saturating_mul(cv.taps()))?;
     if out.is_empty() {
+        return Ok(());
+    }
+    if squares(cv) {
+        share(out, oo, whole, |(u, o)| {
+            square_max(&x[u * plane..][..plane], cv.i[2], cv.o[2], o);
+        });
         return Ok(());
     }
     share(out, oo, whole, |(u, best)| {
@@ -442,6 +548,15 @@ pub(crate) fn max_pool_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -
         return Err(MISFIT);
     }
     if out.is_empty() {
+        return Ok(());
+    }
+    if squares(cv) {
+        share(out, plane, whole, |(u, o)| {
+            let (w, ow) = (cv.i[2], cv.o[2]);
+            let end = cv.o[1] * 2 * w;
+            square_grad(&x[u * plane..][..plane], w, ow, &dy[u * oo..][..oo], o);
+            o[end..].fill(0.0);
+        });
         return Ok(());
     }
     let failed = Failed::default();
@@ -772,6 +887,9 @@ pub(crate) fn weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> 
     }
     let g = kern();
     let (oo, ck, img) = (cv.positions(), cv.c * cv.taps(), cv.c * cv.image());
+    if 2 * ck < g.nr && oo >= NARROW {
+        return narrow_weight_grad(cv, x, dy, out);
+    }
     let (mp, jp) = (cv.m.div_ceil(g.mr), ck.div_ceil(g.nr));
     // Sums as tiles of `mr` output channels by `nr` window elements, those
     // of a panel of window elements together.
@@ -829,6 +947,58 @@ pub(crate) fn weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> 
                 row.copy_from_slice(&sums[at..at + row.len()]);
             }
         });
+    })?;
+    failed.done()
+}
+
+/// The fewest window positions worth dot products over them.
+const NARROW: usize = 32;
+/// Positions a dot product covers at a time, to stay in cache.
+const REACH: usize = 1 << 11;
+
+/// [`weight_grad`] for windows of few elements, which would leave most of a
+/// panel empty: dot products of the gradient's rows, as they lie, with rows
+/// of the windows.
+fn narrow_weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> Result<()> {
+    let (oo, ck, img) = (cv.positions(), cv.c * cv.taps(), cv.c * cv.image());
+    let line = cv.m * ck;
+    let size = cv.g * line;
+    let parts = parts(cv, size);
+    let work = (cv.n * size).saturating_mul(oo);
+    let split = tasks(work).div_ceil(parts).min(cv.g);
+    let step = cv.g.div_ceil(split);
+    let failed = Failed::default();
+    with_scratch(&PACK_A, parts * size, |sums| {
+        let task = |part: usize, g0: usize, acc: &mut [f32]| {
+            acc.fill(0.0);
+            let width = oo.min(REACH);
+            failed.note(with_scratch(&PACK_B, ck * width, |t| {
+                for n in block_range(part, cv.n, parts) {
+                    for (grp, acc) in acc.chunks_mut(line).enumerate() {
+                        let u = n * cv.g + g0 + grp;
+                        for j0 in (0..oo).step_by(REACH) {
+                            let len = REACH.min(oo - j0);
+                            windows(cv, &x[u * img..][..img], 0..ck, j0, len, len, t);
+                            for (m, row) in acc.chunks_mut(ck).enumerate() {
+                                let d = &dy[(u * cv.m + m) * oo + j0..][..len];
+                                for (q, row) in row.chunks_mut(4).enumerate() {
+                                    let y = [0, 1, 2, 3].map(|i| {
+                                        let r = 4 * q + i.min(row.len() - 1);
+                                        &t[r * len..][..len]
+                                    });
+                                    for (o, v) in row.iter_mut().zip(dots(d, y)) {
+                                        *o += v;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
+        };
+        split_parts(sums, size, line, step, parts * split > 1, &task);
+        add_parts(sums, size);
+        out.copy_from_slice(&sums[..size]);
     })?;
     failed.done()
 }
@@ -1049,6 +1219,14 @@ mod tests {
                 cv.i[d] = span + r(9);
                 cv.o[d] = (cv.i[d] + 2 * cv.pad[d] - span) / cv.stride[d] + 1;
             }
+            // The squares side by side have kernels of their own.
+            let square = case % 3 == 0;
+            if square {
+                (cv.k, cv.stride) = ([1, 2, 2], [1, 2, 2]);
+                (cv.dil, cv.pad) = ([1; 3], [0; 3]);
+                cv.i = [1, 2 + r(9), 2 + r(70)];
+                cv.o = [1, cv.i[1] / 2, cv.i[2] / 2];
+            }
             let units = Conv {
                 n: cv.n * cv.c,
                 c: 1,
@@ -1058,6 +1236,14 @@ mod tests {
             let mut x: Vec<f32> = (0..units.n * plane).map(|_| r(7) as f32 - 3.0).collect();
             if case % 9 == 0 {
                 x[0] = f32::NAN;
+            }
+            if square {
+                let odd = [f32::NAN, -f32::NAN, -0.0, f32::NEG_INFINITY, f32::INFINITY];
+                for x in &mut x {
+                    if r(4) == 0 {
+                        *x = odd[r(5)];
+                    }
+                }
             }
             let dy: Vec<f32> = (0..units.n * oo).map(|_| r(7) as f32 - 3.0).collect();
             let dw: Vec<f32> = (0..units.n * oo * taps)

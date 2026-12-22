@@ -781,7 +781,7 @@ pub(super) fn tile(
 
 /// `x` times each `y`.
 #[inline]
-fn dots(x: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
+pub(super) fn dots(x: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
