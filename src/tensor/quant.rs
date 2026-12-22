@@ -851,6 +851,9 @@ pub(crate) fn by_rows(
     out: &mut [f32],
     scratch: &mut QScratch,
 ) -> Result<()> {
+    if super::gemm::decoded(x, [m, k, n], &decode, out)? {
+        return Ok(());
+    }
     // More rows of `x` go by faster if they meet more rows of weights.
     let most = if m < 8 { 4 } else { 16 };
     if m > 1 {
@@ -874,12 +877,12 @@ pub(crate) fn by_rows(
                     let to = &mut sums[r * m..];
                     if x.len() == 4 * k {
                         let x = [0, 1, 2, 3].map(|j| &x[j * k..][..k]);
-                        for (to, d) in to.chunks_mut(m).zip(super::gemm::dots4(x, y)) {
+                        for (to, d) in to.chunks_mut(m).zip(super::gemm::dots4(x, y, 0)) {
                             to[4 * i..4 * i + 4].copy_from_slice(&d);
                         }
                     } else {
                         for (j, x) in x.chunks_exact(k).enumerate() {
-                            for (to, d) in to.chunks_mut(m).zip(super::gemm::dots(x, y)) {
+                            for (to, d) in to.chunks_mut(m).zip(super::gemm::dots(x, y, 0)) {
                                 to[4 * i + j] = d;
                             }
                         }

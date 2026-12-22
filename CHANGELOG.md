@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased: encoders, speech and pictures (mimir engine port, step E7)
+
+- `text::Encoder` turns texts into embeddings for search and scores texts
+  against a question, with BERT, Nomic BERT, XLM-RoBERTa and their
+  re-rankers. It has the tokenizers that these need: WordPiece, and
+  `text::Unigram` of SentencePiece. Embeddings are within 3e-6 of `f64`
+  references.
+- `vision::Clip` puts pictures and texts in one space, within 1e-6 of
+  Hugging Face Transformers. Pictures are resized to the bit as Pillow 11
+  resizes them.
+- `audio::Whisper` transcribes speech in the languages of its model, or
+  translates it into English, in windows of 30 seconds.
+- `vision::Vlm` answers questions about pictures and reads the fields of
+  documents, by joining CLIP and a language model as LLaVA does. It trains
+  its projector, and LoRA pairs if asked. Its loss and gradients follow
+  mimir's, and each reads the other's files. The fields of one page share
+  the reading of the picture, which mimir repeats for each.
+- `llm::Pretrained` takes vectors in the place of tokens' embeddings
+  (`feed_vectors`, `hidden_vectors`, `loss_vectors`), and gives their
+  gradient.
+- All of these allocate nothing once warm; the transcript of a sound is
+  allocated.
+- Products with weights in memory are faster. A few rows, or up to 160 of
+  them, are multiplied by weights read where they lie, instead of packed
+  copies, and those of 16 bits or quantized are decoded a part at a time.
+- On 4 cores (Xeon, 2.1 GHz, AVX-512) against mimir, on a machine that
+  other programs share:
+
+  | | ferrostat | mimir |
+  |---|---|---|
+  | embedding of a question, BERT of 33 million weights | 5 ms | 21 ms |
+  | the same, 16 texts of 400 letters | 250 ms | 576 ms |
+  | the same, 64 texts of 20 to 620 letters | 1.08 s | 3.59 s |
+  | preparing a picture of 2000 × 1500 pixels | 3 ms | 182 ms |
+  | CLIP ViT-B/32, 1 picture | 55 to 61 ms | 55 ms |
+  | the same, 8 pictures | 254 ms | 314 ms |
+  | the same, 1 text | 12 ms | 19 ms |
+  | the same, 16 texts | 97 ms | 165 ms |
+  | Whisper base, spectrogram of 30 s | 7 ms | 78 ms |
+  | the same, encoder with the spectrogram | 400 ms | 553 ms |
+  | the same, one token | 6.5 ms | 9.8 ms |
+
+  One picture reads 350 MB of weights once, so the speed of the memory sets
+  its time, and the two are level.
+
 ## Unreleased: model files (mimir engine port, step E5)
 
 - `model` runs `.mim` files, the format of mimir-model: all 33 operations

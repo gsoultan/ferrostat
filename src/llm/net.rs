@@ -4,6 +4,7 @@ use super::LlmConfig;
 use crate::engine::{Attention, DType, Dims, Engine, Lazy};
 use crate::error::{Result, StatError};
 use crate::map::Map;
+use crate::model::parts::{rotate, Keys};
 use crate::model::{file_error, stored, Stored};
 use crate::tensor::Var;
 use mim::{MetadataView, ValueRef};
@@ -73,82 +74,27 @@ fn bad<T>(what: &'static str) -> Result<T> {
     Err(StatError::BadModel(what))
 }
 
-/// The hyperparameters under an architecture's prefix.
-struct Keys<'a> {
-    md: MetadataView<'a>,
-    arch: Arch,
-    key: String,
-}
-
-impl<'a> Keys<'a> {
-    fn get(&mut self, key: &str) -> Option<ValueRef<'a>> {
-        self.key.clear();
-        self.key.push_str(self.arch.name());
-        self.key.push('.');
-        self.key.push_str(key);
-        self.md.get(&self.key)
-    }
-
-    fn int(&mut self, key: &str, default: Option<usize>) -> Result<usize> {
-        let n = match self.get(key) {
-            None => {
-                return default.ok_or(StatError::BadModel(
-                    "a hyperparameter of the language model is missing",
-                ))
-            }
-            Some(ValueRef::Int(n)) => n,
-            Some(ValueRef::Uint(n)) => i64::try_from(n).unwrap_or(-1),
-            Some(_) => -1,
-        };
-        if (1..=MOST).contains(&n) {
-            Ok(n as usize)
-        } else {
-            bad("a hyperparameter of the language model is out of range")
-        }
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn float(&mut self, key: &str, default: f64) -> Result<f64> {
-        let x = match self.get(key) {
-            None => return Ok(default),
-            Some(ValueRef::Float(x)) => x,
-            Some(ValueRef::Int(n)) => n as f64,
-            Some(ValueRef::Uint(n)) => n as f64,
-            Some(_) => -1.0,
-        };
-        if x > 0.0 && x.is_finite() {
-            Ok(x)
-        } else {
-            bad("a hyperparameter of the language model is out of range")
-        }
-    }
-}
-
 /// Reads the shape of a model, and what multiplies its rotated features.
 #[allow(clippy::cast_precision_loss)]
 fn config(md: MetadataView<'_>, arch: Arch) -> Result<(LlmConfig, f64)> {
-    let k = &mut Keys {
-        md,
-        arch,
-        key: String::new(),
-    };
+    let k = &mut Keys::new(md, arch.name());
     let (embed, heads) = (
-        k.int("embedding_length", None)?,
-        k.int("attention.head_count", None)?,
+        k.int("embedding_length", None, 1..=MOST)?,
+        k.int("attention.head_count", None, 1..=MOST)?,
     );
     let mut c = LlmConfig::llama(
         1,
-        k.int("context_length", Some(2048))?,
+        k.int("context_length", Some(2048), 1..=MOST)?,
         embed,
-        k.int("feed_forward_length", None)?,
-        k.int("block_count", None)?,
+        k.int("feed_forward_length", None, 1..=MOST)?,
+        k.int("block_count", None, 1..=MOST)?,
         heads,
-        k.int("attention.head_count_kv", Some(heads))?,
+        k.int("attention.head_count_kv", Some(heads), 1..=MOST)?,
     );
     c.rope_base = k.float("rope.freq_base", 10_000.0)?;
     c.eps = k.float("attention.layer_norm_rms_epsilon", 1e-5)?;
-    c.head_dim = k.int("attention.key_length", Some(c.head_dim))?;
-    c.rope_dim = k.int("rope.dimension_count", Some(c.head_dim))?;
+    c.head_dim = k.int("attention.key_length", Some(c.head_dim), 1..=MOST)?;
+    c.rope_dim = k.int("rope.dimension_count", Some(c.head_dim), 1..=MOST)?;
     c.rope_interleaved = arch == Arch::Llama;
     c.qkv_bias = arch == Arch::Qwen2;
     c.head_norms = matches!(arch, Arch::Qwen3 | Arch::Gemma3);
@@ -183,14 +129,20 @@ fn config(md: MetadataView<'_>, arch: Arch) -> Result<(LlmConfig, f64)> {
             c.attn_softcap = k.float("attn_logit_softcapping", 0.0)?;
         }
         c.final_softcap = k.float("final_logit_softcapping", 0.0)?;
-        c.window = k.int("attention.sliding_window", Some(c.window))?;
-        c.local_every = k.int("attention.sliding_window_pattern", Some(c.local_every))?;
+        c.window = k.int("attention.sliding_window", Some(c.window), 1..=MOST)?;
+        c.local_every = k.int(
+            "attention.sliding_window_pattern",
+            Some(c.local_every),
+            1..=MOST,
+        )?;
         c.local_base = k.float("rope.freq_base_swa", c.local_base)?;
         if c.window == 0 {
             (c.local_every, c.local_base) = (0, 0.0);
         }
     }
-    if k.int("attention.value_length", Some(c.head_dim))? != c.head_dim || c.layers > MOST_LAYERS {
+    if k.int("attention.value_length", Some(c.head_dim), 1..=MOST)? != c.head_dim
+        || c.layers > MOST_LAYERS
+    {
         return Err(FIT);
     }
     c.check().map_err(|_| FIT)?;
@@ -569,38 +521,9 @@ impl Net {
         g.mul(y, w)
     }
 
-    /// Rotates the pairs of features of `x`, `[batch, heads, positions,
-    /// head_dim]`. The first of each pair come first in the result,
-    /// wherever they lie in `x`: attention is the same in any order.
     fn rotate(&self, g: &mut Engine, x: Lazy, t: Turn) -> Result<Lazy> {
         let c = &self.cfg;
-        let half = c.rope_dim / 2;
-        if half == 0 {
-            return Ok(x);
-        }
-        let s = g.shape(x)?;
-        let shape = [s[0], s[1], s[2], half];
-        let part = |g: &mut Engine, from: usize, n: usize| {
-            g.shrink(x, &[0, 0, 0, from], &[s[0], s[1], s[2], n])
-        };
-        let (a, b) = if c.rope_interleaved {
-            let y = part(g, 0, 2 * half)?;
-            let y = g.reshape(y, &[s[0], s[1], s[2], half, 2])?;
-            let one = [s[0], s[1], s[2], half, 1];
-            let a = g.shrink(y, &[0; 5], &one)?;
-            let b = g.shrink(y, &[0, 0, 0, 0, 1], &one)?;
-            (g.reshape(a, &shape)?, g.reshape(b, &shape)?)
-        } else {
-            (part(g, 0, half)?, part(g, half, half)?)
-        };
-        let (ac, bs) = (g.mul(a, t.cos)?, g.mul(b, t.sin)?);
-        let (bc, as_) = (g.mul(b, t.cos)?, g.mul(a, t.sin)?);
-        let (y, z) = (g.sub(ac, bs)?, g.add(bc, as_)?);
-        if c.rope_dim == c.head_dim {
-            return g.cat(&[y, z], 3);
-        }
-        let rest = part(g, c.rope_dim, c.head_dim - c.rope_dim)?;
-        g.cat(&[y, z, rest], 3)
+        rotate(g, x, [t.cos, t.sin], c.rope_dim / 2, c.rope_interleaved)
     }
 
     #[allow(clippy::cast_possible_truncation)]

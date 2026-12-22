@@ -32,14 +32,46 @@ struct Cache {
 #[derive(Debug)]
 struct Step {
     n: usize,
+    /// It reads embeddings, not tokens.
+    plain: bool,
     /// It gives the logits of every token, not of the last alone.
     all: bool,
-    ids: Lazy,
+    input: Lazy,
     at: Lazy,
     turn: [Turn; 2],
     mask: [Lazy; 2],
     out: Lazy,
     tape: Tape,
+}
+
+/// What a model reads: tokens, or vectors in the place of theirs.
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Tokens(&'a [u32]),
+    /// `[positions, embed]`, and `embed`.
+    Vectors(&'a [f32], usize),
+}
+
+impl<'a> Input<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Tokens(t) => t.len(),
+            Self::Vectors(x, e) => x.len() / e.max(1),
+        }
+    }
+
+    fn split_at(self, n: usize) -> [Self; 2] {
+        match self {
+            Self::Tokens(t) => {
+                let (a, b) = t.split_at(n);
+                [Self::Tokens(a), Self::Tokens(b)]
+            }
+            Self::Vectors(x, e) => {
+                let (a, b) = x.split_at(n * e);
+                [Self::Vectors(a, e), Self::Vectors(b, e)]
+            }
+        }
+    }
 }
 
 /// How well a model predicts tokens, as [`Pretrained::score`] finds it.
@@ -237,6 +269,13 @@ impl Pretrained {
         Ok(())
     }
 
+    /// The number of tokens that the caches hold at most: that of the last
+    /// [`start`](Self::start), or 0 before one.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.cache.as_ref().map_or(0, |c| c.capacity)
+    }
+
     /// The number of tokens fed since the [`start`](Self::start).
     #[must_use]
     pub fn position(&self) -> usize {
@@ -270,7 +309,22 @@ impl Pretrained {
     /// caches are then as before. If the engine fails, the text has to
     /// start again.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<&[f32]> {
-        let out = self.advance(tokens, None)?;
+        self.check(tokens)?;
+        let out = self.advance(Input::Tokens(tokens), None)?;
+        self.g.read(out)
+    }
+
+    /// As [`feed`](Self::feed), of vectors in the place of the embeddings
+    /// of tokens, `[positions, embed]`: a picture's in a vision-language
+    /// model. See [`embed_tokens`](Self::embed_tokens).
+    ///
+    /// # Errors
+    ///
+    /// As [`feed`](Self::feed), and [`StatError::DimensionMismatch`] unless
+    /// `x` holds whole vectors.
+    pub fn feed_vectors(&mut self, x: &[f32]) -> Result<&[f32]> {
+        self.positions(x)?;
+        let out = self.advance(Input::Vectors(x, self.net.cfg.embed), None)?;
         self.g.read(out)
     }
 
@@ -281,21 +335,36 @@ impl Pretrained {
     ///
     /// As [`feed`](Self::feed).
     pub fn feed_all(&mut self, tokens: &[u32], out: &mut Vec<f32>) -> Result<()> {
-        self.advance(tokens, Some(out)).map(|_| ())
+        self.check(tokens)?;
+        self.advance(Input::Tokens(tokens), Some(out)).map(|_| ())
     }
 
-    fn advance(&mut self, tokens: &[u32], mut all: Option<&mut Vec<f32>>) -> Result<Lazy> {
-        self.check(tokens)?;
+    /// How many vectors `x` holds.
+    fn positions(&self, x: &[f32]) -> Result<usize> {
+        let e = self.net.cfg.embed;
+        if x.is_empty() {
+            return Err(StatError::EmptyInput);
+        }
+        if !x.len().is_multiple_of(e) {
+            return Err(StatError::DimensionMismatch {
+                expected: x.len().next_multiple_of(e),
+                found: x.len(),
+            });
+        }
+        Ok(x.len() / e)
+    }
+
+    fn advance(&mut self, input: Input<'_>, mut all: Option<&mut Vec<f32>>) -> Result<Lazy> {
         let c = self.cache.as_ref();
         let c = c.ok_or(StatError::InvalidParameter("start a text first"))?;
-        if tokens.len() > c.capacity - c.len {
+        if input.len() > c.capacity - c.len {
             return Err(StatError::InvalidParameter("the caches are too small"));
         }
         self.sync()?;
-        let mut rest = tokens;
+        let mut rest = input;
         loop {
             let n = CHUNK.min(1 << rest.len().ilog2());
-            let (now, later) = rest.split_at(n);
+            let [now, later] = rest.split_at(n);
             let r = self.step(now, all.is_some());
             let Some(c) = &mut self.cache else {
                 return Err(StatError::EmptyInput);
@@ -313,7 +382,7 @@ impl Pretrained {
             if let Some(v) = &mut all {
                 v.extend_from_slice(self.g.read(out)?);
             }
-            if later.is_empty() {
+            if later.len() == 0 {
                 return Ok(out);
             }
             rest = later;
@@ -334,16 +403,18 @@ impl Pretrained {
     /// Runs one step at the caches' position: what differs from the last
     /// of its shape is all in its inputs.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    fn step(&mut self, tokens: &[u32], all: bool) -> Result<Lazy> {
+    fn step(&mut self, input: Input<'_>, all: bool) -> Result<Lazy> {
         let Some(c) = &mut self.cache else {
             return Err(StatError::EmptyInput);
         };
-        let n = tokens.len();
-        let i = if let Some(i) = c.steps.iter().position(|s| s.n == n && s.all == all) {
+        let n = input.len();
+        let plain = matches!(input, Input::Vectors(..));
+        let same = |s: &Step| s.n == n && s.all == all && s.plain == plain;
+        let i = if let Some(i) = c.steps.iter().position(same) {
             i
         } else {
             let mark = self.g.mark();
-            match record(&self.net, &mut self.g, c, n, all) {
+            match record(&self.net, &mut self.g, c, n, [all, plain]) {
                 Ok(s) => c.steps.push(s),
                 Err(e) => {
                     self.g.release(mark)?;
@@ -353,9 +424,14 @@ impl Pretrained {
             c.steps.len() - 1
         };
         let s = &c.steps[i];
-        self.ids.clear();
-        self.ids.extend(tokens.iter().map(|&t| t as i32));
-        self.g.set_i32(s.ids, &self.ids)?;
+        match input {
+            Input::Tokens(t) => {
+                self.ids.clear();
+                self.ids.extend(t.iter().map(|&t| t as i32));
+                self.g.set_i32(s.input, &self.ids)?;
+            }
+            Input::Vectors(x, _) => self.g.set(s.input, x)?,
+        }
         self.ids.clear();
         self.ids.extend((c.len..c.len + n).map(|p| p as i32));
         self.g.set_i32(s.at, &self.ids)?;
@@ -489,8 +565,13 @@ impl Pretrained {
 
     /// The graph of all blocks and the final norm.
     fn whole(&mut self, tokens: impl Iterator<Item = u32>, shape: [usize; 2]) -> Result<Lazy> {
-        let p = self.pass(shape[1])?;
-        let mut x = self.embedded(tokens, shape)?;
+        let x = self.embedded(tokens, shape)?;
+        self.through(x, shape[1])
+    }
+
+    /// [`whole`](Self::whole) from the embeddings of `n` positions on.
+    fn through(&mut self, mut x: Lazy, n: usize) -> Result<Lazy> {
+        let p = self.pass(n)?;
         for l in 0..self.net.layers.len() {
             x = self.block(l, x, &p)?;
         }
@@ -519,6 +600,52 @@ impl Pretrained {
         let shape = [batch, tokens.len() / batch];
         self.briefly(|m| {
             let h = m.whole(tokens.iter().copied(), shape)?;
+            m.g.realize(&[h])?;
+            Ok(m.g.read(h)?.to_vec())
+        })
+    }
+
+    /// Appends the embeddings of `tokens`, `[tokens, embed]`, to `out`, as
+    /// the first block reads them.
+    ///
+    /// # Errors
+    ///
+    /// [`StatError::EmptyInput`] without tokens, and
+    /// [`StatError::InvalidParameter`] for one that is not in the
+    /// vocabulary.
+    pub fn embed_tokens(&mut self, tokens: &[u32], out: &mut Vec<f32>) -> Result<()> {
+        self.check(tokens)?;
+        self.briefly(|m| {
+            let x = m.embedded(tokens.iter().copied(), [1, tokens.len()])?;
+            m.g.realize(&[x])?;
+            out.extend_from_slice(m.g.read(x)?);
+            Ok(())
+        })
+    }
+
+    /// The rows of `batch` equal parts of `x`.
+    fn rows_of(&self, x: &[f32], batch: usize) -> Result<[usize; 3]> {
+        let n = self.positions(x)?;
+        if batch == 0 || !n.is_multiple_of(batch) {
+            return Err(StatError::InvalidParameter(
+                "vectors must hold batch rows of equal length",
+            ));
+        }
+        Ok([batch, n / batch, self.net.cfg.embed])
+    }
+
+    /// As [`hidden`](Self::hidden), of vectors in the place of the
+    /// embeddings of tokens, `[batch, length, embed]`.
+    ///
+    /// # Errors
+    ///
+    /// As [`hidden`](Self::hidden), and [`StatError::DimensionMismatch`]
+    /// unless `x` holds whole vectors.
+    pub fn hidden_vectors(&mut self, x: &[f32], batch: usize) -> Result<Vec<f32>> {
+        let shape = self.rows_of(x, batch)?;
+        self.briefly(|m| {
+            let x = m.g.data(x, &shape)?;
+            let h = m.through(x, shape[1])?;
             m.g.realize(&[h])?;
             Ok(m.g.read(h)?.to_vec())
         })
@@ -672,13 +799,85 @@ impl Pretrained {
         let b = self.batch(texts, learn)?;
         self.briefly(|m| {
             if m.recompute {
-                return m.backward_by_blocks(texts, &b);
+                let shape = [texts.len(), b.width];
+                let first = |m: &mut Self| m.embedded(b.tokens(texts), shape);
+                return m.backward_by_blocks(first, shape, &b, None);
             }
             let h = m.whole(b.tokens(texts), [texts.len(), b.width])?;
             let loss = m.loss(h, &b)?;
             let (at, params) = m.pairs.on(&m.net, None);
             let grads = m.g.grad(loss, &params)?;
-            m.finish(loss, &at, &grads, None)?;
+            m.finish(&[loss], &at, &grads, None)?;
+            Ok(f64::from(m.g.read(loss)?[0]))
+        })
+    }
+
+    /// The loss after vectors in the place of the embeddings of tokens,
+    /// `[batch, length, embed]`: the mean cross-entropy of the tokens that
+    /// `next` has for the positions, `[batch, length]`, each the one after
+    /// its position. With `grad`, writes the gradient of the vectors there,
+    /// for what made them to learn, and adds that of each LoRA pair as
+    /// [`backward`](Self::backward) does.
+    ///
+    /// # Errors
+    ///
+    /// [`StatError::EmptyInput`] if `next` has no token,
+    /// [`StatError::DimensionMismatch`] if a length does not fit, and
+    /// [`StatError::InvalidParameter`] for a token that is not in the
+    /// vocabulary.
+    pub fn loss_vectors(
+        &mut self,
+        x: &[f32],
+        batch: usize,
+        next: &[Option<u32>],
+        grad: Option<&mut Vec<f32>>,
+    ) -> Result<f64> {
+        let shape = self.rows_of(x, batch)?;
+        let n = shape[0] * shape[1];
+        if next.len() != n {
+            return Err(StatError::DimensionMismatch {
+                expected: n,
+                found: next.len(),
+            });
+        }
+        i32::try_from(n).map_err(|_| StatError::MemoryBudget)?;
+        let mut b = Batch {
+            width: shape[1],
+            at: Vec::new(),
+            next: Vec::new(),
+        };
+        for (i, &t) in next.iter().enumerate() {
+            if let Some(t) = t {
+                self.check(&[t])?;
+                b.at.push(i32::try_from(i).unwrap_or(0));
+                b.next.push(i32::try_from(t).map_err(|_| VOCAB)?);
+            }
+        }
+        if b.next.is_empty() {
+            return Err(StatError::EmptyInput);
+        }
+        self.briefly(|m| {
+            let Some(grad) = grad else {
+                let x = m.g.data(x, &shape)?;
+                let h = m.through(x, shape[1])?;
+                let loss = m.loss(h, &b)?;
+                m.g.realize(&[loss])?;
+                return Ok(f64::from(m.g.read(loss)?[0]));
+            };
+            if m.recompute {
+                let first = |m: &mut Self| m.g.data(x, &shape);
+                return m.backward_by_blocks(first, [shape[0], shape[1]], &b, Some(grad));
+            }
+            let x = m.g.data(x, &shape)?;
+            let h = m.through(x, shape[1])?;
+            let loss = m.loss(h, &b)?;
+            let (at, mut params) = m.pairs.on(&m.net, None);
+            params.push(x);
+            let mut grads = m.g.grad(loss, &params)?;
+            let dx = grads.pop().ok_or(StatError::EmptyInput)?;
+            m.finish(&[dx, loss], &at, &grads, None)?;
+            grad.clear();
+            grad.extend_from_slice(m.g.read(dx)?);
             Ok(f64::from(m.g.read(loss)?[0]))
         })
     }
@@ -697,13 +896,13 @@ impl Pretrained {
     /// Computes `with` and the gradients, and adds those to the pairs'.
     fn finish(
         &mut self,
-        with: Lazy,
+        with: &[Lazy],
         at: &[crate::tensor::Var],
         grads: &[Lazy],
         keep: Option<(Lazy, Lazy)>,
     ) -> Result<()> {
         let mut all = grads.to_vec();
-        all.push(with);
+        all.extend_from_slice(with);
         if let Some((to, from)) = keep {
             self.g.assign(to, from)?;
         }
@@ -715,9 +914,15 @@ impl Pretrained {
     }
 
     /// [`backward`](Self::backward) that holds the inputs of all blocks,
-    /// and what one block computes.
-    fn backward_by_blocks(&mut self, texts: &[&[u32]], b: &Batch) -> Result<f64> {
-        let shape = [texts.len(), b.width];
+    /// and what one block computes. `first` makes the embeddings, whose
+    /// gradient goes to `grad`.
+    fn backward_by_blocks(
+        &mut self,
+        first: impl FnOnce(&mut Self) -> Result<Lazy>,
+        shape: [usize; 2],
+        b: &Batch,
+        grad: Option<&mut Vec<f32>>,
+    ) -> Result<f64> {
         let dims = [shape[0], shape[1], self.net.cfg.embed];
         let p = self.pass(b.width)?;
         let kind = if self.half { DType::BF16 } else { DType::F32 };
@@ -728,11 +933,12 @@ impl Pretrained {
             xs.push(self.g.zeroed(kind, &dims)?);
         }
         let back = self.g.zeroed(DType::F32, &dims)?;
+        let mut first = Some(first);
         for l in 0..=layers {
             let mark = self.g.mark();
-            let y = match l {
-                0 => self.embedded(b.tokens(texts), shape)?,
-                _ => self.block(l - 1, xs[l - 1], &p)?,
+            let y = match first.take() {
+                Some(f) => f(self)?,
+                None => self.block(l - 1, xs[l - 1], &p)?,
             };
             self.g.assign(xs[l], y)?;
             self.g.realize(&[])?;
@@ -743,7 +949,7 @@ impl Pretrained {
         let h = self.net.normed(&mut self.g, x)?;
         let loss = self.loss(h, b)?;
         let d = self.g.grad(loss, &[x])?;
-        self.finish(loss, &[], &[], Some((back, d[0])))?;
+        self.finish(&[loss], &[], &[], Some((back, d[0])))?;
         let value = f64::from(self.g.read(loss)?[0]);
         self.g.release(mark)?;
         for l in (0..layers).rev() {
@@ -757,8 +963,12 @@ impl Pretrained {
             params.push(x);
             let mut grads = self.g.grad(sum, &params)?;
             let d = grads.pop().map(|d| (back, d));
-            self.finish(sum, &at, &grads, d)?;
+            self.finish(&[sum], &at, &grads, d)?;
             self.g.release(mark)?;
+        }
+        if let Some(grad) = grad {
+            grad.clear();
+            grad.extend_from_slice(self.g.read(back)?);
         }
         Ok(value)
     }
@@ -801,10 +1011,14 @@ fn hide(mask: &mut Vec<f32>, past: usize, n: usize, keys: usize, window: usize) 
 
 /// Builds and runs a step of `n` tokens, at the caches' position though it
 /// writes nothing that counts there, and records it.
-fn record(net: &Net, g: &mut Engine, c: &Cache, n: usize, all: bool) -> Result<Step> {
+fn record(net: &Net, g: &mut Engine, c: &Cache, n: usize, [all, plain]: [bool; 2]) -> Result<Step> {
     let cfg = &net.cfg;
     let half = cfg.rope_dim / 2;
-    let ids = g.zeroed(DType::I32, &[n])?;
+    let input = if plain {
+        g.zeroed(DType::F32, &[1, n, cfg.embed])?
+    } else {
+        g.zeroed(DType::I32, &[n])?
+    };
     let at = g.zeroed(DType::I32, &[n])?;
     // Until the inputs are set, the positions are all the next one, which
     // is free.
@@ -829,7 +1043,11 @@ fn record(net: &Net, g: &mut Engine, c: &Cache, n: usize, all: bool) -> Result<S
         turn: [global, local],
         sees: [Sees::Masked(mask), Sees::Masked(near)],
     };
-    let mut x = net.embedded(g, ids, [1, n])?;
+    let mut x = if plain {
+        input
+    } else {
+        net.embedded(g, input, [1, n])?
+    };
     for (l, &[k, v]) in c.kv.iter().enumerate() {
         x = net.block(g, l, x, &pass, Some(Held { k, v, at }))?;
     }
@@ -841,8 +1059,9 @@ fn record(net: &Net, g: &mut Engine, c: &Cache, n: usize, all: bool) -> Result<S
     let tape = g.record_step(&[out])?;
     Ok(Step {
         n,
+        plain,
         all,
-        ids,
+        input,
         at,
         turn: [global, local],
         mask: [mask, near],

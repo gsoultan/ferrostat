@@ -1028,7 +1028,7 @@ fn narrow_weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> Resu
                                         let r = 4 * q + i.min(row.len() - 1);
                                         &t[r * len..][..len]
                                     });
-                                    for (o, v) in row.iter_mut().zip(dots(d, y)) {
+                                    for (o, v) in row.iter_mut().zip(dots(d, y, 0)) {
                                         *o += v;
                                     }
                                 }

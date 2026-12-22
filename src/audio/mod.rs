@@ -21,8 +21,10 @@
 //! ```
 
 pub mod fft;
+mod whisper;
 
 pub use fft::{Complex, Fft, RealFft};
+pub use whisper::{Segment, Speech, Transcript, Whisper, WhisperConfig};
 
 use std::cell::RefCell;
 
@@ -411,6 +413,10 @@ impl Spectrogram {
         if start >= pad && start - pad + n <= t {
             // Inside the clip: no padding to work out.
             let src = &clip[start - pad..start - pad + n];
+            if src.iter().all(|&x| x == 0.0) {
+                sc.power.fill(0.0);
+                return;
+            }
             for ((v, &w), &x) in sc.frame.iter_mut().zip(&self.window).zip(src) {
                 *v = f64::from(x) * w;
             }
@@ -534,6 +540,7 @@ pub struct MelSpectrogram {
     first: Vec<usize>,
     at: Vec<usize>,
     weights: Vec<f64>,
+    log: fn(f64) -> f64,
     /// Frame-major log mel rows of the last batch.
     rows: Vec<f64>,
 }
@@ -541,8 +548,12 @@ pub struct MelSpectrogram {
 impl MelSpectrogram {
     /// The log mel spectrogram of settings `cfg`.
     pub fn new(cfg: Mel) -> Result<Self> {
+        Self::with(cfg, &filterbank(cfg)?, |p| (p + 1e-6).ln())
+    }
+
+    /// One of other filters, `[bins, mels]`, and another logarithm.
+    pub(crate) fn with(cfg: Mel, fb: &[f64], log: fn(f64) -> f64) -> Result<Self> {
         let spec = Spectrogram::new(cfg)?;
-        let fb = filterbank(cfg)?;
         let (bins, mels) = (cfg.bins(), cfg.mels);
         let (mut first, mut at, mut weights) = (
             Vec::with_capacity(mels),
@@ -565,6 +576,7 @@ impl MelSpectrogram {
             first,
             at,
             weights,
+            log,
             rows: Vec::new(),
         })
     }
@@ -581,6 +593,7 @@ impl MelSpectrogram {
         let mels = self.spec.cfg.mels;
         self.rows.resize(batch * frames * mels, 0.0);
         let (spec, first, at, weights) = (&self.spec, &self.first, &self.at, &self.weights);
+        let log = self.log;
         let work = spec.cfg.fft * 8;
         par::rows(&mut self.rows, mels, work, |row0, block| {
             with_scratch(|sc| {
@@ -595,12 +608,18 @@ impl MelSpectrogram {
                             .zip(&sc.power[a..a + w.len()])
                             .map(|(w, p)| w * p)
                             .sum();
-                        *v = (s + 1e-6).ln();
+                        *v = log(s);
                     }
                 }
             });
         });
         Ok(frames)
+    }
+
+    /// The log mel spectrogram of one clip, `[frames, mels]`.
+    pub(crate) fn by_frame(&mut self, x: &[f32]) -> Result<&[f64]> {
+        self.compute(x, 1)?;
+        Ok(&self.rows)
     }
 
     /// The log mel spectrogram of `batch` clips `x` into `out`, `[batch,

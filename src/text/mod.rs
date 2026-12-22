@@ -16,10 +16,16 @@
 //! assert_eq!(tape.value(logits).unwrap().dims(), &[1, 3]);
 //! ```
 
+pub(crate) mod bpe;
+mod embed;
 pub mod tokenizer;
 mod unicode;
+mod unigram;
+
+pub use embed::{chance, Encoder, EncoderArch, EncoderConfig, Pooling};
 
 pub use tokenizer::{build_vocab, Tokenizer, CLS, MASK, PAD, SEP, UNK};
+pub use unigram::Unigram;
 
 use crate::error::{Result, StatError};
 use crate::nn::{Activation, Dropout, Embedding, LayerNorm, Linear, Module, TransformerBlock};
