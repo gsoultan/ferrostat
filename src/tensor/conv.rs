@@ -1123,7 +1123,9 @@ mod tests {
     #[test]
     fn kernels_match_the_definition() {
         let mut rng = Rng::seed_from_u64(11);
-        for case in 0..400 {
+        // The definition is slow where the compiler does not optimize.
+        let slow = cfg!(debug_assertions);
+        for case in 0..if slow { 24 } else { 400 } {
             let mut r = |n: usize| (rng.next_u64() % n as u64) as usize;
             let wino = case % 2 == 0;
             let dims = if wino { 2 } else { 1 + r(3) };
@@ -1200,6 +1202,9 @@ mod tests {
                 ..base
             },
         ] {
+            if slow && cv.n * cv.c > 100 {
+                continue;
+            }
             check(&cv, &mut rng);
         }
     }

@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased: the CPU backend (mimir engine port, step E3)
+
+- The lazy engine has the rest of mimir's operations: convolutions in one
+  to three dimensions, transposed and grouped, pooling, `unfold` and
+  `fold`; `attention`; running sums, maxima and `logcumsumexp`; `sort`,
+  `argsort`, `topk`; sparse patterns; FFTs; Cholesky, triangular and
+  general solves, `inv`, `det`, `slogdet`, QR, SVD and `eigh`; Gamma and
+  Poisson draws; the special functions. All have gradients but the draws of
+  Poisson.
+- Half precision in the graph: `DType::BF16` and `DType::F16` tensors take
+  two bytes an element; kernels work in `f32` and round each result, bit
+  for bit as mimir.
+- `map::Map` maps a file into memory, and `Engine::mapped` makes tensors
+  of its parts without copying them. A write gives a tensor memory of its
+  own first.
+- `Engine::quantized` and `matmul_t` multiply by `Q8_0`, `Q4_K` and `Q6_K`
+  weights, with gradients to the activations.
+- `f32` and `f64` matrix products with AVX-512, AVX2 and NEON kernels;
+  Winograd's algorithm for 3×3 convolutions; blocked linear algebra; four
+  rows of quantized weights at a time. The tape uses the same kernels.
+- A repeated graph of any of these allocates nothing after its first runs.
+- `unsafe` is allowed in `tensor::{gemm, gemm64, conv, qkernel}`,
+  `engine::eval` and `map`, for SIMD kernels and file mappings only.
+- On 4 cores (Xeon, 2.1 GHz, AVX-512) against mimir's assembly, medians
+  against means, run in turns on a machine that other programs share, so a
+  difference below a fifth means little:
+
+  | | ferrostat | mimir |
+  |---|---|---|
+  | training step, CNN, batch 128 | 15.5 ms | 14.7 ms |
+  | training step, MLP 784-256-10, batch 128 | 1.4 ms | 1.2 ms |
+  | attention, forward, 256 and 1024 long | 5.9, 72 ms | 7.3, 67 ms |
+  | attention, training, 256 and 1024 long | 23, 237 ms | 28, 236 ms |
+  | `Q8_0` product, 1 and 64 rows by 2048² | 121 µs, 1.6 ms | 184 µs, 4.8 ms |
+  | `Q4_K` product, 1 and 64 rows | 97 µs, 0.89 ms | 90 µs, 1.4 ms |
+  | `Q6_K` product, 1 and 64 rows | 88 µs, 1.2 ms | 126 µs, 1.6 ms |
+  | Cholesky, SVD, `eigh` of 1024² | 7.4, 389, 190 ms | 10, 604, 232 ms |
+
+  Whole convolution steps are still a little behind mimir, whose kernels
+  apply the bias and activation as they write a convolution.
+
 ## Unreleased: the lazy engine (mimir engine port, step E2)
 
 - `engine::Engine`: lazy tensors, the port of mimir's graph, scheduler
