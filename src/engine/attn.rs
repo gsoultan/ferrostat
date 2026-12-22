@@ -161,28 +161,32 @@ impl Job for Scale<'_> {
     }
 }
 
-/// The largest element; NaN wins.
+/// The largest element, `−∞` for none. NaNs are passed over, unless there
+/// is nothing else than them and `−∞`.
 struct Largest<'a>(&'a [f32]);
 impl Job for Largest<'_> {
     type Out = f32;
     #[inline(always)]
     fn run(self) -> f32 {
-        let mut m = [f32::NEG_INFINITY; 16];
-        let (blocks, rest) = self.0.as_chunks::<16>();
-        let mut odd = false;
+        let up = |a: f32, b: f32| if b > a { b } else { a };
+        // Two rows of accumulators, so that they wait less for each other.
+        let mut m = [[f32::NEG_INFINITY; 16]; 2];
+        let (blocks, rest) = self.0.as_chunks::<32>();
         for b in blocks {
-            for (m, &x) in m.iter_mut().zip(b) {
-                *m = if x > *m { x } else { *m };
-                odd |= x.is_nan();
+            let (lo, hi) = b.split_at(16);
+            for (m, &x) in m[0].iter_mut().zip(lo) {
+                *m = up(*m, x);
+            }
+            for (m, &x) in m[1].iter_mut().zip(hi) {
+                *m = up(*m, x);
             }
         }
-        for &x in rest {
-            m[0] = max(m[0], x);
-        }
-        if odd {
+        let rest = rest.iter().fold(f32::NEG_INFINITY, |m, &x| up(m, x));
+        let m = m.as_flattened().iter().fold(rest, |m, &x| up(m, x));
+        if m == f32::NEG_INFINITY && self.0.iter().any(|x| x.is_nan()) {
             return f32::NAN;
         }
-        m.into_iter().fold(f32::NEG_INFINITY, max)
+        m
     }
 }
 
