@@ -97,7 +97,7 @@ impl Session {
                     Some(g.zeroed(storage(v.of)?, &shape)?)
                 }
                 Start::Tensor(t) => {
-                    let w = g.mapped(&t.map, t.at, t.dtype, &t.shape)?;
+                    let w = t.leaf(&mut g)?;
                     Some(if variable {
                         // Runs write over it.
                         let c = g.copied(w)?;
@@ -164,7 +164,7 @@ impl Session {
             };
             if let Start::Tensor(s) = &v.start {
                 let m = self.g.mark();
-                let w = self.g.mapped(&s.map, s.at, s.dtype, &s.shape)?;
+                let w = s.leaf(&mut self.g)?;
                 self.g.assign(t, w)?;
                 let r = self.g.realize(&[]);
                 self.g.release(m)?;

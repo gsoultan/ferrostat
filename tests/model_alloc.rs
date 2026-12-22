@@ -34,8 +34,12 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
+/// The count is of the whole process, so the tests take turns.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn repeated_runs_allocate_nothing() {
+    let _turn = TURN.lock().unwrap();
     for name in [
         "torch-tiny-llama-kv",
         "torch-tiny-llama",
@@ -87,5 +91,38 @@ fn repeated_runs_allocate_nothing() {
         }
         assert_eq!(last, 0, "{name}");
         println!("{name}");
+    }
+}
+
+#[test]
+fn feeding_a_language_model_allocates_nothing() {
+    use ferrostat::llm::{LoraConfig, Pretrained};
+    let _turn = TURN.lock().unwrap();
+    for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/llm")
+            .join(format!("{name}-exact.mim"));
+        let mut m = Pretrained::open(path).unwrap();
+        for lora in [false, true] {
+            if lora {
+                m.add_lora(LoraConfig::default()).unwrap();
+            }
+            m.start(48).unwrap();
+            let prompt: Vec<u32> = (3..16).collect();
+            let round = |m: &mut Pretrained| {
+                m.rewind(0).unwrap();
+                m.feed(&prompt).unwrap();
+                for t in 0..20 {
+                    m.feed(&[t + 5]).unwrap();
+                }
+            };
+            for _ in 0..3 {
+                round(&mut m);
+            }
+            let before = ALLOCS.load(Relaxed);
+            round(&mut m);
+            let n = ALLOCS.load(Relaxed) - before;
+            assert_eq!(n, 0, "{name}, adapters {lora}");
+        }
     }
 }

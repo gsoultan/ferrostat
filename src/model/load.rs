@@ -2,7 +2,7 @@
 //! checked, so that a run meets no malformed one.
 
 use super::{bad, Dim, ValueInfo};
-use crate::engine::{DType, EOp, MAX_RANK};
+use crate::engine::{DType, EOp, Engine, Lazy, MAX_RANK};
 use crate::error::{Result, StatError};
 use crate::map::Map;
 use crate::tensor::quant::QType;
@@ -58,11 +58,47 @@ pub(super) fn position(i: usize) -> Result<i32> {
 
 /// A tensor of the file as the engine reads it.
 #[derive(Clone, Debug)]
-pub(super) struct Stored {
-    pub(super) map: Map,
-    pub(super) at: usize,
-    pub(super) dtype: DType,
-    pub(super) shape: Vec<usize>,
+pub(crate) struct Stored {
+    pub(crate) map: Map,
+    pub(crate) at: usize,
+    pub(crate) dtype: DType,
+    pub(crate) shape: Vec<usize>,
+}
+
+impl Stored {
+    /// The tensor on `g`, which reads it where it is.
+    pub(crate) fn leaf(&self, g: &mut Engine) -> Result<Lazy> {
+        g.mapped(&self.map, self.at, self.dtype, &self.shape)
+    }
+
+    pub(crate) fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    /// The elements as they lie in the file.
+    pub(crate) fn bytes(&self) -> Result<&[u8]> {
+        let n = self.numel();
+        let size = match self.dtype {
+            DType::Quant(q) => q.bytes(n),
+            DType::F16 | DType::BF16 => n.checked_mul(2),
+            _ => n.checked_mul(4),
+        };
+        size.and_then(|n| self.map.bytes().get(self.at..self.at.checked_add(n)?))
+            .ok_or(StatError::BadModel("a tensor does not lie in the file"))
+    }
+
+    /// The type as the format names it.
+    pub(crate) fn file_type(&self) -> Type {
+        match self.dtype {
+            DType::F32 => Type::F32,
+            DType::F16 => Type::F16,
+            DType::BF16 => Type::BF16,
+            DType::I32 => Type::I32,
+            DType::Quant(QType::Q8_0) => Type::Q8_0,
+            DType::Quant(QType::Q4K) => Type::Q4_K,
+            DType::Quant(QType::Q6K) => Type::Q6_K,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -572,7 +608,7 @@ fn done(a: &Attrs<'_>, op: &Row<'_>, k: Kind) -> Result<Kind> {
 
 /// Reads the tensor `t` of `f`, whose bytes are those of `map`: in place
 /// if the engine holds its type, else decoded.
-pub(super) fn stored(map: &Map, f: &mim::File<'_>, t: &mim::TensorInfo<'_>) -> Result<Stored> {
+pub(crate) fn stored(map: &Map, f: &mim::File<'_>, t: &mim::TensorInfo<'_>) -> Result<Stored> {
     let dtype = storage(t.dtype)?;
     let shape: Vec<usize> = t.shape.dims().iter().map(|&d| d as usize).collect();
     if shape.len() > MAX_RANK {

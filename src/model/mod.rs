@@ -34,6 +34,8 @@ mod stdlib;
 
 pub use run::{Feed, Session};
 
+pub(crate) use load::{stored, Stored};
+
 use crate::error::{Result, StatError};
 use crate::map::Map;
 use load::Program;
@@ -46,7 +48,7 @@ pub(super) fn bad<T>(what: &'static str) -> Result<T> {
 
 /// The error of the `mim` crate as one of this crate.
 #[allow(clippy::needless_pass_by_value)]
-fn file_error(e: mim::Error) -> StatError {
+pub(crate) fn file_error(e: mim::Error) -> StatError {
     match e.code() {
         mim::Code::UnsupportedVersion => {
             StatError::Unsupported("another version of the file format")

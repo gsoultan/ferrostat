@@ -831,6 +831,11 @@ impl Engine {
         Ok(())
     }
 
+    /// The memory of a realized tensor of any type, as words.
+    pub(crate) fn words_of(&self, t: Lazy) -> Result<&[f32]> {
+        self.memory_of(t, self.at(t)?.dtype)
+    }
+
     fn memory_of(&self, t: Lazy, dtype: DType) -> Result<&[f32]> {
         let node = self.at(t)?;
         if node.dtype != dtype {

@@ -12,6 +12,12 @@ use crate::error::{Result, StatError};
 #[derive(Default)]
 pub(crate) struct Tape(Recording);
 
+impl std::fmt::Debug for Tape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tape")
+    }
+}
+
 impl Engine {
     /// The sizes before, along and after `axis`, and the shape with the
     /// axis replaced by the dimensions of `idx`.

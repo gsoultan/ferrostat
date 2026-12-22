@@ -362,7 +362,7 @@ fn unit(
     let local = row0 % s.rows();
     // Keys that no row sees are left out.
     let mut n = (0..rows).map(|r| s.sees(a, local + r)).max().unwrap_or(0);
-    if let (Some(m), true) = (mask, rows <= FEW) {
+    if let Some(m) = mask {
         n = (0..rows).map(|r| m.extent(row0 + r, n)).max().unwrap_or(0);
     }
     let wide = if rows <= FEW { n.max(1) } else { KEYS };
