@@ -232,6 +232,7 @@ macro_rules! tile_kernel {
 pub(super) use tile_kernel;
 
 /// A kernel that takes the rows of one operand from where they lie.
+#[cfg(target_arch = "x86_64")]
 macro_rules! stream_kernel {
     ($name:ident, $feat:literal, $mr:literal of $lanes:literal,
      $zero:expr, $load:path, $splat:path, $fma:expr, $store:path, $soon:path) => {
@@ -758,6 +759,7 @@ const FEW: usize = 4;
 /// which it takes less time to read the other matrix where it lies than to
 /// pack it.
 const DOTS: usize = 10;
+#[cfg(target_arch = "x86_64")]
 const LOW: usize = 160;
 /// Multiply-adds worth a task where a matrix streams from memory once for
 /// few rows, so that each takes longer.
