@@ -688,17 +688,17 @@ impl QScratch {
 fn quantize_row(dst: &mut [u8], x: &[f32], bs: usize, sums: bool) {
     let stride = 4 + bs + if sums { 32 } else { 0 };
     for (v, out) in x.chunks_exact(bs).zip(dst.chunks_exact_mut(stride)) {
-        let mut amax = 0f32;
-        let mut finite = true;
-        for &f in v {
-            let a = f.abs();
-            if a.to_bits() >= 0x7f80_0000 {
-                finite = false;
-            }
-            if a > amax {
-                amax = a;
+        // Every length is a multiple of 16: lanes that vectors hold.
+        let (mut most, mut big) = ([0f32; 16], [0u32; 16]);
+        for v in v.as_chunks::<16>().0 {
+            for ((m, b), &f) in most.iter_mut().zip(&mut big).zip(v) {
+                let a = f.abs();
+                *b |= u32::from(a.to_bits() >= 0x7f80_0000);
+                *m = if a > *m { a } else { *m };
             }
         }
+        let finite = big.iter().all(|&b| b == 0);
+        let amax = most.iter().fold(0f32, |m, &a| if a > m { a } else { m });
         let (head, rest) = out.split_at_mut(4);
         let (q, s) = rest.split_at_mut(bs);
         let d = if !finite {
@@ -709,8 +709,21 @@ fn quantize_row(dst: &mut [u8], x: &[f32], bs: usize, sums: bool) {
             0.0
         } else {
             let id = 127.0 / amax;
-            for (o, &f) in q.iter_mut().zip(v) {
-                *o = round_even(f * id).clamp(-127, 127) as i8 as u8;
+            for (q, v) in q
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(v.as_chunks::<16>().0)
+            {
+                let mut r = [0i32; 16];
+                for (r, &f) in r.iter_mut().zip(v) {
+                    // `id` is infinite for the smallest of scales.
+                    let i = round_even(f * id).clamp(-127, 127);
+                    *r = if f == 0.0 { 0 } else { i };
+                }
+                for (q, r) in q.iter_mut().zip(r) {
+                    *q = r as u8;
+                }
             }
             amax / 127.0
         };
@@ -730,12 +743,14 @@ fn quantize_row(dst: &mut [u8], x: &[f32], bs: usize, sums: bool) {
 }
 
 /// `f` rounded to the nearest integer, ties to even, as mimir's
-/// `roundEven` (exact for |f| ≤ 2²²).
+/// `roundEven`, for |f| ≤ 2²²: the sum's low bits are the integer.
 #[inline]
-#[allow(clippy::cast_possible_truncation)]
-fn round_even(f: f32) -> i32 {
+const fn round_even(f: f32) -> i32 {
     const MAGIC: f32 = 12_582_912.0; // 1.5·2²³
-    (f + MAGIC - MAGIC) as i32
+    (f + MAGIC)
+        .to_bits()
+        .wrapping_sub(MAGIC.to_bits())
+        .cast_signed()
 }
 
 /// `out = x · Wᵀ`: `x` is `m × w.cols()` row-major, `out` is
@@ -761,7 +776,7 @@ pub fn qmatmul(
 }
 
 /// `v` with at least `n` elements.
-fn grown<T: Copy + Default>(v: &mut Vec<T>, n: usize) -> Result<()> {
+pub(super) fn grown<T: Copy + Default>(v: &mut Vec<T>, n: usize) -> Result<()> {
     if v.len() < n {
         v.try_reserve_exact(n - v.len())
             .map_err(|_| StatError::InvalidParameter("out of memory"))?;
@@ -830,7 +845,8 @@ pub(crate) fn multiply(
     });
     let act = &act[..m * xstride];
     let wstride = w.row_bytes();
-    if m >= TILE_MIN_ROWS && qkernel::has_tiles() {
+    let wide = qkernel::has_tiles();
+    if m >= TILE_MIN_ROWS && wide {
         return tiled(w, act, m, xstride, out, scratch_tiles, scratch_sums);
     }
     let simd = qkernel::has_simd();
@@ -842,10 +858,25 @@ pub(crate) fn multiply(
     grown(scratch_sums, n * width)?;
     let sums = &mut scratch_sums[..n * width];
     par::rows(sums, width, m * k / 8, |first, block| {
-        for (t, acc) in block.chunks_exact_mut(width).enumerate() {
+        block.fill(0.0);
+        let mut first = first;
+        if wide {
+            // Four rows of W at a time.
+            let mut quads = block.chunks_exact_mut(4 * width);
+            for acc in &mut quads {
+                let wr = &w.data[first * wstride..(first + 4) * wstride];
+                qkernel::quad_rows(qt, wr, wstride, act, xstride, acc);
+                first += 4;
+            }
+        }
+        let done = if wide {
+            block.len() / (4 * width) * 4
+        } else {
+            0
+        };
+        for (t, acc) in block[done * width..].chunks_exact_mut(width).enumerate() {
             let j = first + t;
             let wr = &w.data[j * wstride..(j + 1) * wstride];
-            acc.fill(0.0);
             for (a, x) in acc.chunks_mut(tile * lanes).zip(act.chunks(tile * xstride)) {
                 qkernel::row(qt, simd, wr, x, xstride, a);
             }
@@ -868,12 +899,8 @@ pub(crate) fn multiply(
 /// the CPU has the kernels: below it, repacking costs more than it saves.
 const TILE_MIN_ROWS: usize = 8;
 
-/// The tiles one worker multiplies a row of weights by before the next
-/// row: their blocks stay in cache.
-const TILE_GROUP: usize = 32;
-
-/// `x · Wᵀ` in tiles of sixteen rows of activations (see
-/// [`qkernel::tile_row`]); the same sums as the row kernels, bit for bit.
+/// `x · Wᵀ` in tiles of sixteen rows of activations and
+/// four of weights; the same sums as the row kernels, bit for bit.
 fn tiled(
     w: &QRef<'_>,
     act: &[u8],
@@ -900,36 +927,21 @@ fn tiled(
         }
     });
     let tiles = &tiles[..];
-    let per = qkernel::TILE * qkernel::lanes(qt);
-    let width = nt * per;
-    grown(sums, n * width)?;
-    let sums = &mut sums[..n * width];
-    par::rows(sums, width, m * w.cols / 32, |first, block| {
-        for (t, acc) in block.chunks_exact_mut(width).enumerate() {
-            let j = first + t;
-            let wr = &w.data[j * wstride..(j + 1) * wstride];
-            acc.fill(0.0);
-            for (a, x) in acc
-                .chunks_mut(TILE_GROUP * per)
-                .zip(tiles.chunks(TILE_GROUP * tile_bytes))
-            {
-                qkernel::tile_row(qt, wr, x, nb, a);
-            }
-        }
-    });
+    grown(sums, n * m)?;
+    let sums = &mut sums[..n * m];
+    #[cfg(target_arch = "x86_64")]
+    qkernel::wide::product(qt, w.data, [wstride, nb], tiles, m, sums)?;
+    let _ = (wstride, &tiles);
     let sums = &sums[..];
-    let lanes = qkernel::lanes(qt);
-    par::rows(out, n, n, |first, block| {
-        for (t, row) in block.chunks_exact_mut(n).enumerate() {
-            let i = first + t;
-            let (tile, r) = (i / qkernel::TILE, i % qkernel::TILE);
-            for (j, o) in row.iter_mut().enumerate() {
-                let base = j * width + tile * per + r;
-                let mut a = [0f32; 4];
-                for (l, v) in a.iter_mut().enumerate().take(lanes) {
-                    *v = sums[base + qkernel::TILE * l];
+    // Rows of the output that share the sums' cache lines together.
+    let work = qkernel::TILE * n;
+    par::rows(out, work, work, |first, block| {
+        for (t, rows) in block.chunks_mut(work).enumerate() {
+            let i0 = (first + t) * qkernel::TILE;
+            for (j, s) in sums.chunks_exact(m).enumerate() {
+                for (row, s) in rows.chunks_exact_mut(n).zip(&s[i0..]) {
+                    row[j] = *s;
                 }
-                *o = qkernel::combine(qt, &a);
             }
         }
     });
@@ -988,6 +1000,26 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tiny_activations_round_to_the_nearest() {
+        let mut x = [0.0f32; 32];
+        (x[3], x[4], x[5]) = (1e-40, -1e-40, -0.0);
+        let mut b = [1u8; 36];
+        quantize_row(&mut b, &x, 32, false);
+        assert_eq!(b[4..10], [0, 0, 0, 127, 129, 0]);
+        // Ties go to even, and a NaN or an infinity spoils the block.
+        x = [0.0; 32];
+        (x[0], x[1], x[2], x[3]) = (127.0, 2.5, 3.5, -0.5);
+        quantize_row(&mut b, &x, 32, false);
+        assert_eq!(b[4..8], [127, 2, 4, 0]);
+        for bad in [f32::NAN, f32::NEG_INFINITY] {
+            x[31] = bad;
+            quantize_row(&mut b, &x, 32, false);
+            assert!(f32::from_le_bytes([b[0], b[1], b[2], b[3]]).is_nan());
+            assert!(b[4..].iter().all(|&q| q == 0));
         }
     }
 

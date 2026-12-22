@@ -371,6 +371,11 @@ mod avx2 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(super) mod wide;
+
+/// Rows of weights the AVX-512 kernels multiply at once.
+pub(super) const QUAD: usize = 4;
 /// Rows of activations per tile of the AVX-512 kernels.
 pub(super) const TILE: usize = 16;
 
@@ -381,6 +386,7 @@ pub(super) fn has_tiles() -> bool {
     {
         std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("avx512vnni")
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -464,267 +470,48 @@ pub(super) fn repack(qt: QType, act: &[u8], xstride: usize, nb: usize, dst: &mut
     }
 }
 
-/// Adds to `acc` (per tile: `lanes` vectors of sixteen floats, zeroed by
-/// the caller) the products of the weights `w`, one row of `nb` blocks of
-/// `qt`, with the tiles at `tiles` (see [`repack`]). Requires
-/// [`has_tiles`].
+/// Adds to `acc` what [`row`] does, for four rows of weights `ws` bytes
+/// apart, `[4, rows of activations, lanes]`. Requires [`has_tiles`].
 #[inline]
-pub(super) fn tile_row(qt: QType, w: &[u8], tiles: &[u8], nb: usize, acc: &mut [f32]) {
+pub(super) fn quad_rows(
+    qt: QType,
+    w: &[u8],
+    ws: usize,
+    act: &[u8],
+    xstride: usize,
+    acc: &mut [f32],
+) {
     #[cfg(target_arch = "x86_64")]
     if has_tiles() {
-        // SAFETY: `has_tiles` found AVX2, AVX-512F and AVX-512 VNNI on
-        // this CPU, which is all the callee requires.
-        unsafe { avx512::tile_row(qt, w, tiles, nb, acc) };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (qt, w, tiles, nb, acc);
-}
-
-#[cfg(target_arch = "x86_64")]
-mod avx512 {
-    use super::{f16, lanes, scale_min_k4, tile_block_bytes, QType};
-    use std::arch::x86_64::{
-        __m256i, __m512, __m512i, _mm256_and_si256, _mm256_loadu_si256, _mm256_or_si256,
-        _mm256_set1_epi8, _mm256_slli_epi16, _mm256_srli_epi16, _mm256_storeu_si256,
-        _mm256_xor_si256, _mm512_add_ps, _mm512_castsi512_ps, _mm512_cvtepi32_ps,
-        _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_loadu_ps, _mm512_loadu_si512,
-        _mm512_mul_ps, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_si512, _mm512_storeu_ps,
-        _mm512_sub_epi32,
-    };
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn load32(b: &[u8], at: usize) -> __m256i {
-        match b[at..at + 32].first_chunk::<32>() {
-            // SAFETY: `c` points to 32 readable bytes; the load is unaligned.
-            Some(c) => unsafe { _mm256_loadu_si256(c.as_ptr().cast()) },
-            None => _mm256_set1_epi8(0),
-        }
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn store32(b: &mut [u8], at: usize, v: __m256i) {
-        if let Some(c) = b[at..at + 32].first_chunk_mut::<32>() {
-            // SAFETY: `c` points to 32 writable bytes; the store is unaligned.
-            unsafe { _mm256_storeu_si256(c.as_mut_ptr().cast(), v) };
-        }
-    }
-
-    /// The 64 bytes of `b` from `at`. With `at` known at compile time the
-    /// bounds check folds away.
-    #[inline]
-    #[target_feature(enable = "avx512f")]
-    fn load64<const N: usize>(b: &[u8; N], at: usize) -> __m512i {
-        match b[at..at + 64].first_chunk::<64>() {
-            // SAFETY: `c` points to 64 readable bytes; the load is unaligned.
-            Some(c) => unsafe { _mm512_loadu_si512(c.as_ptr().cast()) },
-            None => _mm512_setzero_si512(),
-        }
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx512f")]
-    fn loadf(a: &[f32], at: usize) -> __m512 {
-        match a[at..at + 16].first_chunk::<16>() {
-            // SAFETY: `c` points to 16 readable floats; the load is unaligned.
-            Some(c) => unsafe { _mm512_loadu_ps(c.as_ptr()) },
-            None => _mm512_set1_ps(0.0),
-        }
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx512f")]
-    fn storef(a: &mut [f32], at: usize, v: __m512) {
-        if let Some(c) = a[at..at + 16].first_chunk_mut::<16>() {
-            // SAFETY: `c` points to 16 writable floats; the store is unaligned.
-            unsafe { _mm512_storeu_ps(c.as_mut_ptr(), v) };
-        }
-    }
-
-    /// Four weights, broadcast to every row of a tile.
-    #[inline]
-    #[target_feature(enable = "avx512f")]
-    #[allow(clippy::cast_possible_wrap)]
-    fn four<const N: usize>(w: &[u8; N], at: usize) -> __m512i {
-        _mm512_set1_epi32(u32::from_le_bytes([w[at], w[at + 1], w[at + 2], w[at + 3]]) as i32)
-    }
-
-    /// See [`super::tile_row`].
-    #[target_feature(enable = "avx2,avx512f,avx512vnni")]
-    #[allow(clippy::cast_possible_wrap)]
-    pub(super) fn tile_row(qt: QType, w: &[u8], tiles: &[u8], nb: usize, acc: &mut [f32]) {
-        let tb = tile_block_bytes(qt);
-        let per = 16 * lanes(qt);
-        let low = _mm256_set1_epi8(0x0f);
-        match qt {
-            QType::Q8_0 => {
-                let flip = _mm256_set1_epi8(-128);
-                let mut wu = [0u8; 32];
-                for (b, wb) in w.chunks_exact(34).enumerate() {
-                    let d = _mm512_set1_ps(f16(wb));
-                    // The weights as unsigned bytes, 128 more than they are.
-                    store32(&mut wu, 0, _mm256_xor_si256(load32(wb, 2), flip));
-                    for (t, a) in acc.chunks_exact_mut(per).enumerate() {
-                        let Some(x) = tiles[(t * nb + b) * tb..].first_chunk::<{ 64 * 13 }>()
-                        else {
-                            return;
-                        };
-                        let dd = _mm512_mul_ps(d, _mm512_castsi512_ps(load64(x, 64 * 12)));
-                        for l in 0..4 {
-                            let s = _mm512_dpbusd_epi32(
-                                _mm512_setzero_si512(),
-                                four(&wu, 4 * l),
-                                load64(x, 64 * l),
-                            );
-                            let s = _mm512_dpbusd_epi32(
-                                s,
-                                four(&wu, 4 * l + 16),
-                                load64(x, 64 * (l + 4)),
-                            );
-                            let s = _mm512_sub_epi32(s, load64(x, 64 * (8 + l)));
-                            let v = _mm512_add_ps(
-                                loadf(a, 16 * l),
-                                _mm512_mul_ps(dd, _mm512_cvtepi32_ps(s)),
-                            );
-                            storef(a, 16 * l, v);
-                        }
+        let width = acc.len() / QUAD;
+        if qt == QType::Q8_0 {
+            for (i, x) in act.chunks_exact(xstride).enumerate() {
+                let mut out = [0.0; TILE];
+                // SAFETY: `has_tiles` found what the kernels need on this
+                // CPU; so below.
+                unsafe { wide::rows8(w, ws, x, &mut out) };
+                for (acc, out) in acc.chunks_exact_mut(width).zip(out.chunks_exact(4)) {
+                    for (a, o) in acc[4 * i..4 * i + 4].iter_mut().zip(out) {
+                        *a += o;
                     }
                 }
             }
-            QType::Q4K => {
-                let mut wq = [0u8; 256];
-                for (b, wb) in w.chunks_exact(144).enumerate() {
-                    let (d, dmin) = (_mm512_set1_ps(f16(wb)), _mm512_set1_ps(f16(&wb[2..])));
-                    for j in 0..4 {
-                        let v = load32(wb, 16 + 32 * j);
-                        store32(&mut wq, 64 * j, _mm256_and_si256(v, low));
-                        store32(
-                            &mut wq,
-                            64 * j + 32,
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(v), low),
-                        );
-                    }
-                    let mut sc = [0i32; 8];
-                    let mut mn = [0i32; 8];
-                    for j in 0..8 {
-                        let (s, m) = scale_min_k4(j, &wb[4..16]);
-                        sc[j] = i32::from(s);
-                        mn[j] = i32::from(m);
-                    }
-                    for (t, a) in acc.chunks_exact_mut(per).enumerate() {
-                        let Some(x) = tiles[(t * nb + b) * tb..].first_chunk::<{ 64 * 73 }>()
-                        else {
-                            return;
-                        };
-                        let mut sumi = _mm512_setzero_si512();
-                        let mut summ = _mm512_setzero_si512();
-                        for j in 0..8 {
-                            // Two chains, so that neither waits on the other.
-                            let mut s = _mm512_setzero_si512();
-                            let mut s2 = _mm512_setzero_si512();
-                            for g in (8 * j..8 * j + 8).step_by(2) {
-                                s = _mm512_dpbusd_epi32(s, four(&wq, 4 * g), load64(x, 64 * g));
-                                s2 = _mm512_dpbusd_epi32(
-                                    s2,
-                                    four(&wq, 4 * g + 4),
-                                    load64(x, 64 * g + 64),
-                                );
-                            }
-                            // Each chain sums 16 products, which fit int16,
-                            // as do the sums of 32 activations: one
-                            // multiply-add scales each.
-                            let scale = _mm512_set1_epi32(sc[j]);
-                            sumi =
-                                _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(sumi, s, scale), s2, scale);
-                            summ = _mm512_dpwssd_epi32(
-                                summ,
-                                load64(x, 64 * (64 + j)),
-                                _mm512_set1_epi32(mn[j]),
-                            );
-                        }
-                        let xd = _mm512_castsi512_ps(load64(x, 64 * 72));
-                        let v = _mm512_mul_ps(_mm512_mul_ps(d, xd), _mm512_cvtepi32_ps(sumi));
-                        storef(a, 0, _mm512_add_ps(loadf(a, 0), v));
-                        let v = _mm512_mul_ps(_mm512_mul_ps(dmin, xd), _mm512_cvtepi32_ps(summ));
-                        storef(a, 16, _mm512_add_ps(loadf(a, 16), v));
-                    }
-                }
-            }
-            QType::Q6K => {
-                let two = _mm256_set1_epi8(0x03);
-                let mut wq = [0u8; 256];
-                for (b, wb) in w.chunks_exact(210).enumerate() {
-                    let d = _mm512_set1_ps(f16(&wb[208..]));
-                    for h in 0..2 {
-                        let (l0, l1, hi) = (
-                            load32(wb, 64 * h),
-                            load32(wb, 64 * h + 32),
-                            load32(wb, 128 + 32 * h),
-                        );
-                        let top = |v: __m256i| _mm256_slli_epi16::<4>(_mm256_and_si256(v, two));
-                        let put = |wq: &mut [u8; 256], at: usize, lo: __m256i, hi: __m256i| {
-                            store32(wq, at, _mm256_or_si256(_mm256_and_si256(lo, low), top(hi)));
-                        };
-                        let at = 128 * h;
-                        put(&mut wq, at, l0, hi);
-                        put(&mut wq, at + 32, l1, _mm256_srli_epi16::<2>(hi));
-                        put(
-                            &mut wq,
-                            at + 64,
-                            _mm256_srli_epi16::<4>(l0),
-                            _mm256_srli_epi16::<4>(hi),
-                        );
-                        put(
-                            &mut wq,
-                            at + 96,
-                            _mm256_srli_epi16::<4>(l1),
-                            _mm256_srli_epi16::<6>(hi),
-                        );
-                    }
-                    for (t, a) in acc.chunks_exact_mut(per).enumerate() {
-                        let Some(x) = tiles[(t * nb + b) * tb..].first_chunk::<{ 64 * 97 }>()
-                        else {
-                            return;
-                        };
-                        let mut sumi = _mm512_setzero_si512();
-                        for e in 0..16 {
-                            let g = 4 * e;
-                            // Eight products less 32 times their activations
-                            // (the quants are 32 more than their values)
-                            // fit int16: one multiply-add scales each half.
-                            let s = _mm512_dpbusd_epi32(
-                                _mm512_setzero_si512(),
-                                four(&wq, 4 * g),
-                                load64(x, 64 * g),
-                            );
-                            let s = _mm512_dpbusd_epi32(
-                                s,
-                                four(&wq, 4 * g + 4),
-                                load64(x, 64 * g + 64),
-                            );
-                            let s = _mm512_sub_epi32(s, load64(x, 64 * (64 + 2 * e)));
-                            let s2 = _mm512_dpbusd_epi32(
-                                _mm512_setzero_si512(),
-                                four(&wq, 4 * g + 8),
-                                load64(x, 64 * g + 128),
-                            );
-                            let s2 = _mm512_dpbusd_epi32(
-                                s2,
-                                four(&wq, 4 * g + 12),
-                                load64(x, 64 * g + 192),
-                            );
-                            let s2 = _mm512_sub_epi32(s2, load64(x, 64 * (65 + 2 * e)));
-                            let scale = _mm512_set1_epi32(i32::from(wb[192 + e] as i8) & 0xffff);
-                            sumi =
-                                _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(sumi, s, scale), s2, scale);
-                        }
-                        let xd = _mm512_castsi512_ps(load64(x, 64 * 96));
-                        let v = _mm512_mul_ps(_mm512_mul_ps(d, xd), _mm512_cvtepi32_ps(sumi));
-                        storef(a, 0, _mm512_add_ps(loadf(a, 0), v));
-                    }
+            return;
+        }
+        for (w, acc) in w.chunks_exact(ws).zip(acc.chunks_exact_mut(width)) {
+            // SAFETY: as above.
+            unsafe {
+                if qt == QType::Q4K {
+                    wide::row4(w, act, xstride, acc);
+                } else {
+                    wide::row6(w, act, xstride, acc);
                 }
             }
         }
+        return;
+    }
+    let width = acc.len() / QUAD;
+    for (w, acc) in w.chunks_exact(ws).zip(acc.chunks_exact_mut(width)) {
+        row(qt, has_simd(), w, act, xstride, acc);
     }
 }
