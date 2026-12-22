@@ -6,6 +6,7 @@ use super::backend::{Backend, Buf, Cpu};
 use super::eval::{simd, EOp, Job};
 use super::extra::Rule;
 use super::half::{self, words, Brain, Half, Ieee};
+use super::layout::Layout;
 use super::plan::{Plans, Pool};
 use super::view::{Dims, MAX_RANK};
 use super::whole::Whole;
@@ -147,12 +148,15 @@ pub(super) enum Op {
     Act(Act),
     /// The first source itself, a function of the ones after it.
     Rule(Rule),
+    /// The source itself, laid out over a mesh as this one of
+    /// `Graph::places` says.
+    Place(u32),
 }
 
 impl Op {
     /// Whether the node is its first source under another name.
     pub(super) fn is_alias(self) -> bool {
-        matches!(self, Op::Detach | Op::Act(_) | Op::Rule(_))
+        matches!(self, Op::Detach | Op::Act(_) | Op::Rule(_) | Op::Place(_))
     }
 }
 
@@ -179,6 +183,7 @@ pub(super) struct Graph {
     pub(super) args: Vec<u32>,
     pub(super) corners: Vec<[usize; MAX_RANK]>,
     pub(super) windows: Vec<Conv>,
+    pub(super) places: Vec<Layout>,
     pub(super) clock: u64,
 }
 
@@ -368,6 +373,7 @@ impl Engine {
                 | Op::Detach
                 | Op::Act(_)
                 | Op::Rule(_)
+                | Op::Place(_)
                 | Op::Elem(EOp::Widen | EOp::RoundB | EOp::RoundH)
         );
         if !any || native {
@@ -448,6 +454,41 @@ impl Engine {
         self.cast(y, dtype)
     }
 
+    /// [`record`](Engine::record) with sources by their numbers.
+    pub(super) fn record_ids(
+        &mut self,
+        op: Op,
+        dtype: DType,
+        shape: Dims,
+        args: &[u32],
+    ) -> Result<()> {
+        let y = self.record(op, dtype, shape, &[])?;
+        self.g.args.extend_from_slice(args);
+        self.g.nodes[y.i as usize].nargs = args.len() as u32;
+        Ok(())
+    }
+
+    /// `t` constrained to a layout over a mesh.
+    pub(super) fn placed(&mut self, t: Lazy, at: Layout) -> Result<Lazy> {
+        let n = *self.at(t)?;
+        self.g.places.push(at);
+        let at = self.g.places.len() as u32 - 1;
+        self.push(Op::Place(at), n.dtype, n.shape, &[t])
+    }
+
+    /// Drops the whole graph.
+    pub(super) fn clear(&mut self) {
+        for n in self.g.nodes.drain(..) {
+            if n.buf != NONE {
+                self.pool.give(n.buf);
+            }
+        }
+        self.g.args.clear();
+        self.g.corners.clear();
+        self.g.windows.clear();
+        self.assigns.clear();
+    }
+
     fn record(&mut self, op: Op, dtype: DType, shape: Dims, args: &[Lazy]) -> Result<Lazy> {
         let i = self.g.nodes.len();
         if i >= NONE as usize || self.g.args.len() + args.len() >= NONE as usize {
@@ -524,6 +565,11 @@ impl Engine {
             _ => None,
         });
         self.g.windows.truncate(windows.unwrap_or(0));
+        let places = self.g.nodes.iter().rev().find_map(|n| match n.op {
+            Op::Place(at) => Some(at as usize + 1),
+            _ => None,
+        });
+        self.g.places.truncate(places.unwrap_or(0));
         self.assigns
             .retain(|&(p, v)| (p as usize) < m.nodes && (v as usize) < m.nodes);
         Ok(())
@@ -689,7 +735,7 @@ impl Engine {
     }
 
     /// Gives a realized tensor that is part of a file memory of its own.
-    fn own(&mut self, t: Lazy) -> Result<()> {
+    pub(super) fn own(&mut self, t: Lazy) -> Result<()> {
         let n = self.g.nodes[t.i as usize];
         let Buf::Map { map, at, n: k } = self.pool.get(n.buf) else {
             return Ok(());
@@ -754,24 +800,11 @@ impl Engine {
     ///
     /// As [`set`](Engine::set).
     pub fn set_floats(&mut self, t: Lazy, v: &[f32]) -> Result<()> {
-        struct Pack<'a, H>(&'a mut [f32], &'a [f32], std::marker::PhantomData<H>);
-        impl<H: Half> Job for Pack<'_, H> {
-            type Out = ();
-            #[inline(always)]
-            fn run(self) {
-                half::pack::<H>(self.0, self.1);
-            }
-        }
         let dtype = self.at(t)?.dtype;
-        let kind = std::marker::PhantomData;
-        match dtype {
-            DType::BF16 => simd(Pack::<Brain>(self.writable(t, dtype, v.len())?, v, kind)),
-            DType::F16 => {
-                let kind = std::marker::PhantomData;
-                simd(Pack::<Ieee>(self.writable(t, dtype, v.len())?, v, kind));
-            }
-            _ => return self.set(t, v),
+        if !dtype.is_half() {
+            return self.set(t, v);
         }
+        pack(dtype, self.writable(t, dtype, v.len())?, v);
         Ok(())
     }
 
@@ -804,14 +837,6 @@ impl Engine {
     /// As [`read`](Engine::read), and [`StatError::DimensionMismatch`] if
     /// the lengths differ.
     pub fn read_floats(&self, t: Lazy, out: &mut [f32]) -> Result<()> {
-        struct Unpack<'a, H>(&'a [f32], &'a mut [f32], std::marker::PhantomData<H>);
-        impl<H: Half> Job for Unpack<'_, H> {
-            type Out = ();
-            #[inline(always)]
-            fn run(self) {
-                half::unpack::<H>(self.0, 0, self.1);
-            }
-        }
         let n = *self.at(t)?;
         if !n.dtype.is_float() {
             return bad("the tensor has another type");
@@ -822,12 +847,7 @@ impl Engine {
                 found: out.len(),
             });
         }
-        let v = self.memory_of(t, n.dtype)?;
-        match n.dtype {
-            DType::BF16 => simd(Unpack::<Brain>(v, out, std::marker::PhantomData)),
-            DType::F16 => simd(Unpack::<Ieee>(v, out, std::marker::PhantomData)),
-            _ => out.copy_from_slice(v),
-        }
+        unpack(n.dtype, self.memory_of(t, n.dtype)?, out);
         Ok(())
     }
 
@@ -1155,6 +1175,13 @@ impl Engine {
         if let Op::Const(_) = n.op {
             return self.push(n.op, n.dtype, shape, &[]);
         }
+        if let (Op::Reshape, NONE) = (n.op, n.buf) {
+            // Back to what it was.
+            let s = self.handle(self.g.src(&n, 0));
+            if self.at(s)?.shape == shape {
+                return Ok(s);
+            }
+        }
         self.push(Op::Reshape, n.dtype, shape, &[t])
     }
 
@@ -1200,7 +1227,7 @@ impl Engine {
         self.permute(t, &p[..r])
     }
 
-    fn corner(&mut self, c: &[usize]) -> Result<u32> {
+    pub(super) fn corner(&mut self, c: &[usize]) -> Result<u32> {
         let at = self.g.corners.len();
         if at >= NONE as usize {
             return bad("the graph is full");
@@ -1232,6 +1259,14 @@ impl Engine {
         let shape = self.block(&n.shape, start, shape)?;
         if shape == n.shape {
             return Ok(t);
+        }
+        if let (Op::Assemble { at, .. }, 1, NONE) = (n.op, n.nargs, n.buf) {
+            // What was padded, without the padding.
+            let s = self.handle(self.g.src(&n, 0));
+            let c = &self.g.corners[at as usize][..start.len()];
+            if c == start && self.at(s)?.shape == shape {
+                return Ok(s);
+            }
         }
         let at = self.corner(start)?;
         self.push(Op::Shrink(at), n.dtype, shape, &[t])
@@ -1515,6 +1550,14 @@ impl Engine {
                     });
                 }
             }
+        }
+        if qa > 0 && qb == 0 && ra > 2 && rb == 2 {
+            // One product of a taller matrix, and so is each gradient.
+            let rows = Dims::new(&full[..q])?.numel() * m;
+            let a = self.reshape(a, &[rows, k])?;
+            let y = self.push(Op::MatMul, dtype, Dims::new(&[rows, n])?, &[a, b])?;
+            (full[q], full[q + 1]) = (m, n);
+            return self.reshape(y, &full[..q + 2]);
         }
         (full[q], full[q + 1]) = (m, k);
         let shape_a = Dims::new(&full[..q + 2])?;
@@ -2370,6 +2413,10 @@ impl Engine {
                 let d = self.mul(g, s)?;
                 to(self, b, d)?;
             }
+            Op::Place(at) => {
+                let d = self.placed(g, self.g.places[at as usize])?;
+                to(self, a, d)?;
+            }
             Op::Leaf | Op::Const(_) | Op::Rand { .. } | Op::Detach | Op::Decode => {}
         }
         Ok(())
@@ -2442,6 +2489,40 @@ impl Engine {
 const GELU_A: f32 = 0.044_715;
 const GELU_C: f32 = 0.797_884_6;
 const GELU_3A: f32 = 0.134_145;
+
+/// The elements of `dtype`, a type of floats, nearest to those of `v`.
+pub(super) fn pack(dtype: DType, out: &mut [f32], v: &[f32]) {
+    struct Pack<'a, H>(&'a mut [f32], &'a [f32], std::marker::PhantomData<H>);
+    impl<H: Half> Job for Pack<'_, H> {
+        type Out = ();
+        #[inline(always)]
+        fn run(self) {
+            half::pack::<H>(self.0, self.1);
+        }
+    }
+    match dtype {
+        DType::BF16 => simd(Pack::<Brain>(out, v, std::marker::PhantomData)),
+        DType::F16 => simd(Pack::<Ieee>(out, v, std::marker::PhantomData)),
+        _ => out.copy_from_slice(v),
+    }
+}
+
+/// The values of elements of `dtype`, a type of floats.
+pub(super) fn unpack(dtype: DType, v: &[f32], out: &mut [f32]) {
+    struct Unpack<'a, H>(&'a [f32], &'a mut [f32], std::marker::PhantomData<H>);
+    impl<H: Half> Job for Unpack<'_, H> {
+        type Out = ();
+        #[inline(always)]
+        fn run(self) {
+            half::unpack::<H>(self.0, 0, self.1);
+        }
+    }
+    match dtype {
+        DType::BF16 => simd(Unpack::<Brain>(v, out, std::marker::PhantomData)),
+        DType::F16 => simd(Unpack::<Ieee>(v, out, std::marker::PhantomData)),
+        _ => out.copy_from_slice(v),
+    }
+}
 
 pub(super) fn mask_of(shape: &Dims, axes: &[usize]) -> Result<u8> {
     let r = shape.rank();

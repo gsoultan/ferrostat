@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased: sharding over a mesh (mimir engine port, step E6)
+
+- `engine::Mesh` computes one graph on several devices, after
+  `jax.sharding`. Tensors are placed with a `Spec` that says which axis of
+  the mesh splits which dimension, by sections if asked; operations and
+  gradients are recorded for whole tensors, and the mesh works out what each
+  device computes and what they exchange. So a model trains data-parallel,
+  tensor-parallel, or fully sharded as FSDP and ZeRO-3 do, by where its
+  weights lie. The devices are parts of the CPU for now.
+- Results and gradients of 55 graphs agree with one engine within 2e-5
+  of their largest element in thousands of random layouts, and so do weights
+  after training. A step moves what the strategies are known for: fully
+  sharded, each weight is gathered once and each gradient scattered once.
+- A recorded step (`Mesh::record`, `Mesh::replay`) allocates nothing.
+- A product of a stack of matrices by one matrix is recorded as one product
+  of a taller matrix. Its gradient no longer computes a matrix for each of
+  the stack to add them up.
+- A training step of a GPT-2 block (256 features, 8 heads, sequences of 64,
+  AdamW, 8 sequences for each device that splits the batch) on 4 cores,
+  against mimir, best of two interleaved runs:
+
+  | | ferrostat | mimir |
+  |---|---|---|
+  | one engine | 13.6 ms | 12.6 ms |
+  | mesh of one device | 13.0 ms | 12.4 ms |
+  | data-parallel, 4 devices | 43 ms | 57 ms |
+  | fully sharded, 4 devices | 39 ms | 54 ms |
+  | tensor-parallel, 4 devices | 15 ms | 21 ms |
+
+  Matrix products near the speed limit of the cores take most of a step, so
+  one engine is level with mimir; a mesh loses less on top of it.
+
 ## Unreleased: encoders, speech and pictures (mimir engine port, step E7)
 
 - `text::Encoder` turns texts into embeddings for search and scores texts

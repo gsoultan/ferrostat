@@ -448,7 +448,7 @@ fn op_key(op: &Op) -> (u64, u32) {
         Op::Gather(a) => (12, u32::from(a)),
         Op::ScatterAdd(a) => (13, u32::from(a)),
         Op::Rand { normal, .. } => (14, u32::from(normal)),
-        Op::Detach | Op::Act(_) | Op::Rule(_) => (15, 0),
+        Op::Detach | Op::Act(_) | Op::Rule(_) | Op::Place(_) => (15, 0),
         Op::Scatter(a) => (17, u32::from(a)),
         Op::Whole { op, .. } => (18, op.key()),
         Op::Slide { kind, .. } => (16, kind as u32),
@@ -1031,7 +1031,7 @@ impl<'a> Compiler<'a> {
                 self.hole(l);
                 self.put(l, v);
             }
-            Op::Leaf | Op::Detach | Op::Act(_) | Op::Rule(_) => {
+            Op::Leaf | Op::Detach | Op::Act(_) | Op::Rule(_) | Op::Place(_) => {
                 return Err(StatError::InvalidParameter("the tensor has no memory"));
             }
         }

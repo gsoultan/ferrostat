@@ -81,3 +81,7 @@ required-features = ["bigfloat"]
 [[bench]]
 name = "ml"
 harness = false
+
+[[bench]]
+name = "mesh"
+harness = false
