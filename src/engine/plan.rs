@@ -16,7 +16,7 @@
 //!    value is computed over the tensor it replaces if nothing after
 //!    reads the old one, and no kernel after can fail.
 
-use super::backend::{Arg, Backend, Kernel, KernelOp};
+use super::backend::{Arg, Backend, Buf, Kernel, KernelOp};
 use super::eval::{EOp, Instr, Src, MAX_INS, MAX_OUTS, REGS};
 use super::graph::{DType, Graph, Lazy, Op, NONE};
 use super::half::words;
@@ -122,11 +122,30 @@ impl<B: Default> Pool<B> {
     }
 }
 
-impl Pool<Vec<f32>> {
-    /// Takes back a buffer for reuse.
+impl Pool<Buf> {
+    /// Takes back a buffer for reuse; a file's is dropped.
     pub(super) fn give(&mut self, b: u32) {
-        let n = self.bufs[b as usize].len();
-        self.give_len(b, n);
+        match &mut self.bufs[b as usize] {
+            Buf::Own(v) => {
+                let n = v.len();
+                self.give_len(b, n);
+            }
+            m => {
+                *m = Buf::default();
+                self.empty.push(b);
+            }
+        }
+    }
+
+    /// A buffer that is part of a file.
+    pub(super) fn map(&mut self, m: Buf) -> u32 {
+        if let Some(b) = self.empty.pop() {
+            self.bufs[b as usize] = m;
+            return b;
+        }
+        self.bufs.push(m);
+        self.sizes_hint();
+        (self.bufs.len() - 1) as u32
     }
 }
 

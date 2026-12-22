@@ -14,6 +14,7 @@ use super::window::Slide;
 use super::{eval::max, gomath};
 use crate::audio::fft::Fft;
 use crate::error::{Result, StatError};
+use crate::map::Map;
 use crate::ml::par;
 use crate::tensor::conv::{self, Conv};
 use crate::tensor::gemm::{gemm, Mat};
@@ -80,7 +81,8 @@ pub(super) trait Backend {
 
     /// A buffer of `n` elements, whose values are unspecified.
     fn alloc(&self, n: usize) -> Result<Self::Buffer>;
-    /// The elements of a buffer.
+    /// The words of a buffer that count as the engine's memory: none if it
+    /// cannot be written.
     fn len(b: &Self::Buffer) -> usize;
     /// Runs `k`, writing the first elements of `outs`.
     fn run(
@@ -92,6 +94,36 @@ pub(super) trait Backend {
     ) -> Result<()>;
 }
 
+/// Memory of the CPU: the engine's own, or words of a file, which are only
+/// read.
+pub(super) enum Buf {
+    Own(Vec<f32>),
+    Map { map: Map, at: usize, n: usize },
+}
+
+impl Default for Buf {
+    fn default() -> Self {
+        Buf::Own(Vec::new())
+    }
+}
+
+impl Buf {
+    pub(super) fn words(&self) -> &[f32] {
+        match self {
+            Buf::Own(v) => v,
+            Buf::Map { map, at, n } => map.floats(*at, *n).unwrap_or(&[]),
+        }
+    }
+
+    /// The first `n` words, to write.
+    pub(super) fn first_mut(&mut self, n: usize) -> Result<&mut [f32]> {
+        match self {
+            Buf::Own(v) => v.get_mut(..n).ok_or(SHORT),
+            Buf::Map { .. } => Err(SHORT),
+        }
+    }
+}
+
 /// The CPU backend: kernels run on looma's pool.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Cpu;
@@ -99,26 +131,29 @@ pub(super) struct Cpu;
 const SHORT: StatError = StatError::InvalidParameter("kernel input missing");
 
 impl Backend for Cpu {
-    type Buffer = Vec<f32>;
+    type Buffer = Buf;
 
-    fn alloc(&self, n: usize) -> Result<Vec<f32>> {
+    fn alloc(&self, n: usize) -> Result<Buf> {
         let mut v = Vec::new();
         v.try_reserve_exact(n)
             .map_err(|_| StatError::InvalidParameter("out of memory"))?;
         v.resize(n, 0.0);
-        Ok(v)
+        Ok(Buf::Own(v))
     }
 
-    fn len(b: &Vec<f32>) -> usize {
-        b.len()
+    fn len(b: &Buf) -> usize {
+        match b {
+            Buf::Own(v) => v.len(),
+            Buf::Map { .. } => 0,
+        }
     }
 
     fn run(
         &self,
         k: &Kernel,
-        outs: &mut [Vec<f32>; MAX_OUTS],
+        outs: &mut [Buf; MAX_OUTS],
         n_outs: usize,
-        ins: &[Arg<'_, Vec<f32>>],
+        ins: &[Arg<'_, Buf>],
     ) -> Result<()> {
         let n = k.shape.numel();
         if n == 0 {
@@ -136,7 +171,7 @@ impl Backend for Cpu {
             }; MAX_INS];
             for ((i, &a), &view) in inputs.iter_mut().zip(ins).zip(&k.views) {
                 *i = Input {
-                    data: a.map(Vec::as_slice),
+                    data: a.map(Buf::words),
                     view,
                 };
             }
@@ -150,14 +185,14 @@ impl Backend for Cpu {
             };
             let mut lanes: [&mut [f32]; MAX_OUTS] = [&mut [], &mut [], &mut [], &mut []];
             for ((l, o), &t) in lanes.iter_mut().zip(outs).zip(types).take(n_outs) {
-                *l = o.get_mut(..words(t, n)).ok_or(SHORT)?;
+                *l = o.first_mut(words(t, n))?;
             }
             return eval::run(&p, lanes);
         }
-        let out = outs[0].get_mut(..n).ok_or(SHORT)?;
+        let out = outs[0].first_mut(n)?;
         let input = |i: usize| -> Result<(&[f32], &View)> {
             match (ins.get(i), k.views.get(i)) {
-                (Some(Ok(d)), Some(v)) => Ok((d.as_slice(), v)),
+                (Some(Ok(d)), Some(v)) => Ok((d.words(), v)),
                 _ => Err(SHORT),
             }
         };

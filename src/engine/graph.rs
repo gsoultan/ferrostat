@@ -1,7 +1,7 @@
 //! The lazy graph: operations record nodes, and [`Engine::realize`]
 //! computes the ones asked for.
 
-use super::backend::{Backend, Cpu};
+use super::backend::{Backend, Buf, Cpu};
 use super::eval::{simd, EOp, Job};
 use super::extra::Rule;
 use super::half::{self, words, Brain, Half, Ieee};
@@ -10,6 +10,7 @@ use super::view::{Dims, MAX_RANK};
 use super::whole::Whole;
 use super::window::Slide;
 use crate::error::{Result, StatError};
+use crate::map::Map;
 use crate::tensor::conv::Conv;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -579,6 +580,54 @@ impl Engine {
         Ok(t)
     }
 
+    /// A tensor whose elements are those of a file from byte `at` on, little
+    /// endian. They are not copied, and take none of the engine's memory,
+    /// unless `at` is not a multiple of 4. The first
+    /// [`set`](Engine::set) or [`assign`](Engine::assign) copies them.
+    ///
+    /// # Errors
+    ///
+    /// [`StatError::InvalidParameter`] if they do not lie in the file, or
+    /// past 8 dimensions or the memory limit.
+    pub fn mapped(&mut self, m: &Map, at: usize, dtype: DType, shape: &[usize]) -> Result<Lazy> {
+        let s = Dims::new(shape)?;
+        let (n, size) = (s.numel(), if dtype.is_half() { 2 } else { 4 });
+        let end = n.checked_mul(size).and_then(|n| n.checked_add(at));
+        let b = end.and_then(|end| m.bytes().get(at..end));
+        let b = b.ok_or(StatError::InvalidParameter(
+            "the range does not lie in the file",
+        ))?;
+        let k = words(dtype, n);
+        if n > 0 && cfg!(target_endian = "little") && m.floats(at, k).is_ok() {
+            let t = self.push(Op::Leaf, dtype, s, &[])?;
+            let map = m.clone();
+            self.g.nodes[t.i as usize].buf = self.pool.map(Buf::Map { map, at, n: k });
+            return Ok(t);
+        }
+        let t = self.leaf(dtype, n, shape)?;
+        for (o, b) in self.writable(t, dtype, n)?.iter_mut().zip(b.chunks(4)) {
+            let mut w = [0; 4];
+            w[..b.len()].copy_from_slice(b);
+            *o = f32::from_le_bytes(w);
+        }
+        Ok(t)
+    }
+
+    /// Gives a realized tensor that is part of a file memory of its own.
+    fn own(&mut self, t: Lazy) -> Result<()> {
+        let n = self.g.nodes[t.i as usize];
+        let Buf::Map { map, at, n: k } = self.pool.get(n.buf) else {
+            return Ok(());
+        };
+        let (map, at, k) = (map.clone(), *at, *k);
+        let b = self.pool.take(&self.backend, k)?;
+        let out = self.pool.get_mut(b).first_mut(k)?;
+        out.copy_from_slice(map.floats(at, k)?);
+        self.pool.give(n.buf);
+        self.g.nodes[t.i as usize].buf = b;
+        Ok(())
+    }
+
     fn writable(&mut self, t: Lazy, dtype: DType, n: usize) -> Result<&mut [f32]> {
         let node = *self.at(t)?;
         if node.dtype != dtype {
@@ -593,12 +642,11 @@ impl Engine {
                 found: n,
             });
         }
+        self.own(t)?;
         self.g.clock += 1;
-        self.g.nodes[t.i as usize].written = self.g.clock;
-        self.pool
-            .get_mut(node.buf)
-            .get_mut(..words(dtype, n))
-            .ok_or(StatError::EmptyInput)
+        let node = &mut self.g.nodes[t.i as usize];
+        node.written = self.g.clock;
+        self.pool.get_mut(node.buf).first_mut(words(dtype, n))
     }
 
     /// Writes `v` over the memory of a realized tensor, such as the next
@@ -710,6 +758,7 @@ impl Engine {
         }
         self.pool
             .get(buf)
+            .words()
             .get(..words(dtype, node.shape.numel()))
             .ok_or(StatError::EmptyInput)
     }
@@ -2141,6 +2190,7 @@ impl Engine {
         if self.assigns.iter().any(|a| a.0 == t.i) {
             return bad("the tensor is already assigned a value");
         }
+        self.own(t)?;
         self.assigns.push((t.i, value.i));
         Ok(())
     }
