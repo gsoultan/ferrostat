@@ -17,9 +17,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-      - name: Only approved crates (ferrostat and looma)
+      - name: Only approved crates (ferrostat, looma and mim)
         run: |
-          deps=$(cargo tree -e all --prefix none --edges normal,build,dev | sort -u | grep -v -E '^(ferrostat|looma) ' || true)
+          deps=$(cargo tree -e all --prefix none --edges normal,build,dev | sort -u | grep -v -E '^(ferrostat|looma|mim) ' || true)
           if [ -n "$deps" ]; then echo "Unapproved crates found:"; echo "$deps"; exit 1; fi
       - run: cargo fmt --check
       - run: cargo clippy --all-targets
