@@ -368,6 +368,11 @@ pub struct Tape<T: Float = f32> {
     batch: Vec<Var>,
     /// The tape checkpointed functions run on.
     sub: Option<Box<Tape<T>>>,
+    /// The most bytes that buffers may take, `usize::MAX` for any.
+    budget: usize,
+    /// The values that all buffers had room for at the last reset, and
+    /// those of the buffers made since, while there is a budget.
+    held: usize,
 }
 
 impl<T: Float> Default for Tape<T> {
@@ -725,6 +730,8 @@ impl<T: Float> Tape<T> {
             wide: Vec::new(),
             batch: Vec::new(),
             sub: None,
+            budget: usize::MAX,
+            held: 0,
         }
     }
 
@@ -740,6 +747,9 @@ impl<T: Float> Tape<T> {
         let mut v = match best {
             Some((i, _)) => self.pool.swap_remove(i),
             None => {
+                if self.budget != usize::MAX {
+                    self.make_room(n)?;
+                }
                 let mut v = Vec::new();
                 v.try_reserve_exact(n)
                     .map_err(|_| bad("allocation too large"))?;
@@ -749,6 +759,54 @@ impl<T: Float> Tape<T> {
         v.clear();
         v.resize(n, T::ZERO);
         Ok(v)
+    }
+
+    /// Frees buffers of the pool, all too small for `n` values, until
+    /// another of that size is within the budget.
+    fn make_room(&mut self, n: usize) -> Result<()> {
+        let limit = self.budget / std::mem::size_of::<T>();
+        while self.held.saturating_add(n) > limit {
+            let Some(b) = self.pool.pop() else {
+                return Err(StatError::MemoryBudget);
+            };
+            self.held = self.held.saturating_sub(b.capacity());
+        }
+        self.held += n;
+        Ok(())
+    }
+
+    /// The number of values there is room for in all buffers.
+    fn count(&self) -> usize {
+        let node = |n: &Node<T>| n.value.capacity() + n.grad.as_ref().map_or(0, Vec::capacity);
+        self.pool.iter().map(Vec::capacity).sum::<usize>()
+            + self.nodes.iter().map(node).sum::<usize>()
+    }
+
+    /// The bytes that the values and gradients on the tape and the buffers
+    /// it keeps for others take.
+    pub fn memory(&self) -> usize {
+        self.count() * std::mem::size_of::<T>()
+    }
+
+    /// Limits [`memory`](Self::memory) to `bytes`, or not. What needs more
+    /// is a [`StatError::MemoryBudget`], after which
+    /// [`reset`](Self::reset) makes the tape usable again. The tapes of
+    /// checkpointed functions do not count, nor do values that are put on
+    /// this one before the next reset.
+    pub fn set_memory_budget(&mut self, bytes: Option<usize>) {
+        self.budget = bytes.unwrap_or(usize::MAX);
+        self.held = self.count();
+    }
+
+    /// The limit that [`set_memory_budget`](Self::set_memory_budget) set.
+    pub fn memory_budget(&self) -> Option<usize> {
+        (self.budget != usize::MAX).then_some(self.budget)
+    }
+
+    /// Frees the buffers that are kept for later values.
+    pub fn trim(&mut self) {
+        self.pool = Vec::new();
+        self.held = self.count();
     }
 
     /// A buffer of `n` values whose contents are left as they were (for
@@ -947,6 +1005,23 @@ impl<T: Float> Tape<T> {
         }
     }
 
+    /// Adds `g` to the gradient of parameter `p`.
+    pub(crate) fn add_grad(&mut self, p: Var, g: &[T]) -> Result<()> {
+        if !self.is_trainable(p) || g.len() != self.data(p.0).len() {
+            return Err(bad("a gradient that is not of this parameter"));
+        }
+        if let Some(cur) = &mut self.nodes[p.0].grad {
+            for (c, v) in cur.iter_mut().zip(g) {
+                *c += *v;
+            }
+            return Ok(());
+        }
+        let mut buf = self.take_dirty(g.len())?;
+        buf.copy_from_slice(g);
+        self.nodes[p.0].grad = Some(buf);
+        Ok(())
+    }
+
     /// Drops every gradient, parameters' too, keeping the buffers (before
     /// another `backward_with` on the same values).
     pub fn clear_grads(&mut self) {
@@ -985,6 +1060,9 @@ impl<T: Float> Tape<T> {
         self.ids.clear();
         self.consts.clear();
         self.store.clear();
+        if self.budget != usize::MAX {
+            self.held = self.count();
+        }
     }
 
     /// The number of values on the tape.

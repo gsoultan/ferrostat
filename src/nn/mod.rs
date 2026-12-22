@@ -68,6 +68,21 @@ pub trait Module<T: Float> {
     }
     /// Training (dropout on, batch statistics) or evaluation mode.
     fn set_training(&mut self, _on: bool) {}
+    /// Calls `f` with everything besides parameters that training changes,
+    /// in a fixed order, so that it can be saved and restored. A layer made
+    /// of others passes `f` on to them.
+    fn states(&mut self, _f: &mut dyn FnMut(LayerState<'_>)) {}
+}
+
+/// Something that a layer keeps besides its parameters and that training
+/// changes; see [`Module::states`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LayerState<'a> {
+    /// A batch normalization, which has running averages.
+    BatchNorm(&'a mut BatchNorm),
+    /// A generator of random numbers, for dropout.
+    Random(&'a mut Rng),
 }
 
 /// `U(−b, b)` values for a new parameter.
@@ -466,6 +481,22 @@ impl BatchNorm {
     pub fn running(&self) -> (&[f64], &[f64]) {
         (&self.running_mean, &self.running_var)
     }
+
+    /// The running mean and variance per channel, to set them.
+    pub fn running_mut(&mut self) -> (&mut [f64], &mut [f64]) {
+        (&mut self.running_mean, &mut self.running_var)
+    }
+
+    /// The share of each batch in the running averages, 0.1 if not set.
+    pub fn momentum(&self) -> f64 {
+        self.momentum
+    }
+
+    /// Sets the share of each batch in the running averages. With `1/k` for
+    /// the `k`-th batch they become plain averages.
+    pub fn set_momentum(&mut self, momentum: f64) {
+        self.momentum = momentum;
+    }
 }
 
 impl<T: Float> Module<T> for BatchNorm {
@@ -509,6 +540,9 @@ impl<T: Float> Module<T> for BatchNorm {
     }
     fn set_training(&mut self, on: bool) {
         self.training = on;
+    }
+    fn states(&mut self, f: &mut dyn FnMut(LayerState<'_>)) {
+        f(LayerState::BatchNorm(self));
     }
 }
 
@@ -555,6 +589,9 @@ impl<T: Float> Module<T> for Dropout {
     }
     fn set_training(&mut self, on: bool) {
         self.training = on;
+    }
+    fn states(&mut self, f: &mut dyn FnMut(LayerState<'_>)) {
+        f(LayerState::Random(&mut self.rng));
     }
 }
 
@@ -641,7 +678,7 @@ impl<T: Float> Module<T> for Activation {
 
 /// Layers applied in order.
 pub struct Sequential<T: Float> {
-    layers: Vec<Box<dyn Module<T>>>,
+    layers: Vec<Box<dyn Module<T> + Send>>,
 }
 
 impl<T: Float> Default for Sequential<T> {
@@ -664,7 +701,7 @@ impl<T: Float> Sequential<T> {
 
     /// Appends a layer.
     #[allow(clippy::should_implement_trait)]
-    pub fn add(mut self, layer: impl Module<T> + 'static) -> Self {
+    pub fn add(mut self, layer: impl Module<T> + Send + 'static) -> Self {
         self.layers.push(Box::new(layer));
         self
     }
@@ -693,6 +730,11 @@ impl<T: Float> Module<T> for Sequential<T> {
     fn set_training(&mut self, on: bool) {
         for l in &mut self.layers {
             l.set_training(on);
+        }
+    }
+    fn states(&mut self, f: &mut dyn FnMut(LayerState<'_>)) {
+        for l in &mut self.layers {
+            l.states(f);
         }
     }
 }

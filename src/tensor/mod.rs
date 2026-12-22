@@ -401,6 +401,11 @@ impl<T: Float> Debug for Tensor<T> {
 }
 
 impl<T: Float> Tensor<T> {
+    /// The values its buffer has room for.
+    pub(crate) fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
     /// A tensor of `dims` filled with `v`.
     pub fn full(dims: &[usize], v: T) -> Result<Self> {
         let shape = Shape::new(dims)?;

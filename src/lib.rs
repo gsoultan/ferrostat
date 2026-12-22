@@ -127,6 +127,7 @@ pub mod special;
 pub mod survival;
 pub mod tensor;
 pub mod text;
+pub mod train;
 pub mod vision;
 
 pub use alternative::Alternative;

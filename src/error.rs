@@ -56,6 +56,10 @@ pub enum StatError {
         /// The number of iterations performed.
         iterations: usize,
     },
+    /// A computation needed more memory than
+    /// [`Tape::set_memory_budget`](crate::tensor::Tape::set_memory_budget)
+    /// allows.
+    MemoryBudget,
     /// Reading or writing a file failed.
     Io(std::io::ErrorKind),
     /// A value in a file of data cannot be used.
@@ -105,6 +109,7 @@ impl fmt::Display for StatError {
                 f,
                 "{algorithm} did not converge after {iterations} iterations"
             ),
+            StatError::MemoryBudget => write!(f, "the memory budget is used up"),
             StatError::Io(kind) => write!(f, "input or output failed: {kind}"),
             StatError::BadData {
                 shard,

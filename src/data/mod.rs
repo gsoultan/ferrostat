@@ -66,6 +66,36 @@ pub enum Targets<'a> {
     Classes(&'a [usize]),
 }
 
+impl<'a> Targets<'a> {
+    /// The classes.
+    ///
+    /// # Errors
+    ///
+    /// [`StatError::InvalidParameter`] if the targets are numbers.
+    pub fn classes(&self) -> Result<&'a [usize]> {
+        match *self {
+            Targets::Classes(c) => Ok(c),
+            Targets::Values(..) => Err(StatError::InvalidParameter(
+                "the targets are numbers, not classes",
+            )),
+        }
+    }
+
+    /// The numbers.
+    ///
+    /// # Errors
+    ///
+    /// [`StatError::InvalidParameter`] if the targets are classes.
+    pub fn values(&self) -> Result<&'a [f32]> {
+        match *self {
+            Targets::Values(_, v) => Ok(v),
+            Targets::Classes(_) => Err(StatError::InvalidParameter(
+                "the targets are classes, not numbers",
+            )),
+        }
+    }
+}
+
 /// A batch of examples.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Batch<'a> {

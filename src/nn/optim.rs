@@ -11,6 +11,7 @@ use crate::error::{Result, StatError};
 use crate::tensor::{Float, Tape, Var};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(u8)]
 enum Kind {
     Sgd,
     Adam,
@@ -41,6 +42,7 @@ pub struct Optimizer<T: Float = f32> {
     lr_decay: f64,
     momentum_decay: f64,
     clip: Option<f64>,
+    grad_scale: f64,
     t: u64,
     mu_product: f64,
     state: Vec<(Vec<T>, Vec<T>)>,
@@ -61,6 +63,7 @@ impl<T: Float> Optimizer<T> {
             lr_decay: 0.0,
             momentum_decay: 4e-3,
             clip: None,
+            grad_scale: 1.0,
             t: 0,
             mu_product: 1.0,
             state: Vec::new(),
@@ -208,6 +211,33 @@ impl<T: Float> Optimizer<T> {
         self.lr = lr;
     }
 
+    /// The factor that the gradients carry, 1 if not set.
+    pub fn grad_scale(&self) -> f64 {
+        self.grad_scale
+    }
+
+    /// Tells the optimizer that the gradients carry `scale` times those of
+    /// the loss, as they do if the loss was multiplied by it to keep small
+    /// ones from underflowing. A step divides by it, before clipping.
+    pub fn set_grad_scale(&mut self, scale: f64) {
+        self.grad_scale = scale;
+    }
+
+    /// What a checkpoint keeps of the state: the method, the number of
+    /// steps, the product of momenta, and two buffers per parameter.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn state(&self) -> (u8, u64, f64, &[(Vec<T>, Vec<T>)]) {
+        (self.kind as u8, self.t, self.mu_product, &self.state)
+    }
+
+    /// Makes room for a state of `n` parameters, and returns the buffers.
+    pub(crate) fn state_mut(&mut self, t: u64, mu: f64, n: usize) -> &mut [(Vec<T>, Vec<T>)] {
+        self.t = t;
+        self.mu_product = mu;
+        self.state.resize_with(n, Default::default);
+        &mut self.state
+    }
+
     /// The number of steps taken.
     pub fn steps(&self) -> u64 {
         self.t
@@ -244,12 +274,21 @@ impl<T: Float> Optimizer<T> {
         if self.clip.is_some_and(|c| !(c > 0.0 && c.is_finite())) {
             return Err(StatError::InvalidParameter("max_norm must be positive"));
         }
+        let inv = (1.0 / self.grad_scale) as f32;
+        if !(self.grad_scale > 0.0 && inv > 0.0 && inv.is_finite()) {
+            return Err(StatError::InvalidParameter(
+                "the scale of the gradients must be positive and finite",
+            ));
+        }
         Ok(())
     }
 
-    /// The factor that clips the global gradient norm (1 if none).
+    /// What to multiply the gradients with, which clips their global norm
+    /// and undoes their scale.
     fn clip_coef(&self, tape: &Tape<T>) -> Result<f64> {
-        let Some(max) = self.clip else { return Ok(1.0) };
+        let Some(max) = self.clip else {
+            return Ok(1.0 / self.grad_scale);
+        };
         let mut sq = 0.0f64;
         for p in tape.params() {
             if !tape.is_trainable(p) {
@@ -265,11 +304,11 @@ impl<T: Float> Optimizer<T> {
                     .sum::<f64>();
             }
         }
-        let norm = sq.sqrt();
+        let norm = sq.sqrt() / self.grad_scale;
         if !norm.is_finite() {
             return Err(StatError::NaNInput);
         }
-        Ok((max / (norm + 1e-6)).min(1.0))
+        Ok((max / (norm + 1e-6)).min(1.0) / self.grad_scale)
     }
 
     /// Updates every trainable parameter that has a gradient. Frozen
