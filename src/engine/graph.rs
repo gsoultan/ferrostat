@@ -2,8 +2,9 @@
 //! computes the ones asked for.
 
 use super::backend::{Backend, Cpu};
-use super::eval::EOp;
+use super::eval::{simd, EOp, Job};
 use super::extra::Rule;
+use super::half::{self, words, Brain, Half, Ieee};
 use super::plan::{Plans, Pool};
 use super::view::{Dims, MAX_RANK};
 use super::whole::Whole;
@@ -20,6 +21,24 @@ pub enum DType {
     F32,
     /// 32-bit integers, which wrap on overflow.
     I32,
+    /// The top half of a 32-bit float: its 8 bits of exponent and 7 of
+    /// fraction. A type to store: see [`Engine`].
+    BF16,
+    /// 16-bit floats of IEEE 754: 5 bits of exponent and 10 of fraction. A
+    /// type to store: see [`Engine`].
+    F16,
+}
+
+impl DType {
+    /// Whether the elements are floats.
+    #[must_use]
+    pub fn is_float(self) -> bool {
+        self != DType::I32
+    }
+
+    pub(super) fn is_half(self) -> bool {
+        matches!(self, DType::BF16 | DType::F16)
+    }
 }
 
 /// A handle to a tensor of an [`Engine`]. It is a number, free to copy;
@@ -157,6 +176,13 @@ impl Graph {
 /// engine then finds the plan it made the first time and runs it without
 /// planning or allocating anything.
 ///
+/// Tensors of [`DType::BF16`] and [`DType::F16`] take half the memory.
+/// Operations compute in 32 bits and round their results to the nearest
+/// element, ties to even: an elementwise operation, a scan or a product
+/// returns the type of its operands, once rounded, and `F32` if they are of
+/// different float types. Reductions, `softmax`, Fourier transforms,
+/// attention and linear algebra return `F32`.
+///
 /// ```
 /// use ferrostat::engine::Engine;
 ///
@@ -279,6 +305,8 @@ impl Engine {
         }
     }
 
+    /// Records an operation. Those that do not know the half types read
+    /// their sources widened, and a result of a half type is rounded.
     pub(super) fn push(
         &mut self,
         op: Op,
@@ -286,6 +314,96 @@ impl Engine {
         shape: Dims,
         args: &[Lazy],
     ) -> Result<Lazy> {
+        let any = args.iter().try_fold(dtype.is_half(), |h, &a| {
+            Ok::<_, StatError>(h || self.at(a)?.dtype.is_half())
+        })?;
+        let native = matches!(
+            op,
+            Op::Leaf
+                | Op::Reshape
+                | Op::Expand
+                | Op::Permute(_)
+                | Op::Shrink(_)
+                | Op::Flip(_)
+                | Op::Detach
+                | Op::Act(_)
+                | Op::Rule(_)
+                | Op::Elem(EOp::Widen | EOp::RoundB | EOp::RoundH)
+        );
+        if !any || native {
+            return self.record(op, dtype, shape, args);
+        }
+        let mut wide = [Lazy {
+            i: 0,
+            engine: 0,
+            born: 0,
+        }; MAX_RANK];
+        let wide = wide
+            .get_mut(..args.len())
+            .ok_or(StatError::InvalidParameter("too many operands"))?;
+        for (k, (w, &a)) in wide.iter_mut().zip(args).enumerate() {
+            // Gathering reads halves itself: tables may be large.
+            *w = if k == 0 && matches!(op, Op::Gather(_)) {
+                a
+            } else {
+                self.widened(a)?
+            };
+        }
+        if !dtype.is_half() {
+            return self.record(op, dtype, shape, wide);
+        }
+        let y = self.record(op, DType::F32, shape, wide)?;
+        self.cast(y, dtype)
+    }
+
+    /// `t`, or its values as 32-bit floats if it is of a half type.
+    pub(super) fn widened(&mut self, t: Lazy) -> Result<Lazy> {
+        if self.at(t)?.dtype.is_half() {
+            self.cast(t, DType::F32)
+        } else {
+            Ok(t)
+        }
+    }
+
+    /// The floats `t` as 32-bit ones.
+    pub(super) fn wide(&mut self, t: Lazy) -> Result<Lazy> {
+        if !self.at(t)?.dtype.is_float() {
+            return bad("the operation takes floats");
+        }
+        self.widened(t)
+    }
+
+    /// The type that floats of the types of `ts` combine to.
+    pub(super) fn promoted(&self, ts: &[Lazy]) -> Result<DType> {
+        let mut to = None;
+        for &t in ts {
+            let d = self.at(t)?.dtype;
+            to = match to {
+                None => Some(d),
+                Some(x) if x == d => to,
+                Some(x) if x.is_float() && d.is_float() => Some(DType::F32),
+                _ => return bad("the operands have different types"),
+            };
+        }
+        to.ok_or(StatError::EmptyInput)
+    }
+
+    /// `f` computed in 32 bits and rounded once.
+    fn through(
+        &mut self,
+        t: Lazy,
+        f: impl FnOnce(&mut Self, Lazy) -> Result<Lazy>,
+    ) -> Result<Lazy> {
+        let dtype = self.at(t)?.dtype;
+        if !dtype.is_half() {
+            return f(self, t);
+        }
+        let x = self.cast(t, DType::F32)?;
+        let y = f(self, x)?;
+        self.cast(y, dtype)
+    }
+
+    fn record(&mut self, op: Op, dtype: DType, shape: Dims, args: &[Lazy]) -> Result<Lazy> {
         let i = self.g.nodes.len();
         if i >= NONE as usize || self.g.args.len() + args.len() >= NONE as usize {
             return bad("the graph is full");
@@ -394,7 +512,7 @@ impl Engine {
                 found: n,
             });
         }
-        let buf = self.pool.take(&self.backend, n)?;
+        let buf = self.pool.take(&self.backend, words(dtype, n))?;
         let t = self.push(Op::Leaf, dtype, shape, &[]);
         match t {
             Ok(t) => self.g.nodes[t.i as usize].buf = buf,
@@ -427,6 +545,40 @@ impl Engine {
         Ok(t)
     }
 
+    /// A tensor of `dtype` whose elements are the nearest to those of `v`.
+    ///
+    /// # Errors
+    ///
+    /// As [`data`](Engine::data), and [`StatError::InvalidParameter`] if
+    /// `dtype` is of integers.
+    pub fn data_as(&mut self, v: &[f32], dtype: DType, shape: &[usize]) -> Result<Lazy> {
+        if !dtype.is_float() {
+            return bad("the tensor has another type");
+        }
+        let t = self.leaf(dtype, v.len(), shape)?;
+        self.set_floats(t, v)?;
+        Ok(t)
+    }
+
+    /// A tensor of a half type from the bits of its elements.
+    ///
+    /// # Errors
+    ///
+    /// As [`data`](Engine::data), and [`StatError::InvalidParameter`] if
+    /// `dtype` is not a half type.
+    pub fn data_bits(&mut self, v: &[u16], dtype: DType, shape: &[usize]) -> Result<Lazy> {
+        if !dtype.is_half() {
+            return bad("the tensor has another type");
+        }
+        let t = self.leaf(dtype, v.len(), shape)?;
+        let out = self.writable(t, dtype, v.len())?;
+        for (o, x) in out.iter_mut().zip(v.chunks(2)) {
+            let hi = x.get(1).map_or(0, |&h| u32::from(h));
+            *o = f32::from_bits(u32::from(x[0]) | hi << 16);
+        }
+        Ok(t)
+    }
+
     fn writable(&mut self, t: Lazy, dtype: DType, n: usize) -> Result<&mut [f32]> {
         let node = *self.at(t)?;
         if node.dtype != dtype {
@@ -445,7 +597,7 @@ impl Engine {
         self.g.nodes[t.i as usize].written = self.g.clock;
         self.pool
             .get_mut(node.buf)
-            .get_mut(..n)
+            .get_mut(..words(dtype, n))
             .ok_or(StatError::EmptyInput)
     }
 
@@ -460,6 +612,34 @@ impl Engine {
     /// differ.
     pub fn set(&mut self, t: Lazy, v: &[f32]) -> Result<()> {
         self.writable(t, DType::F32, v.len())?.copy_from_slice(v);
+        Ok(())
+    }
+
+    /// [`set`](Engine::set) for any type of floats: writes the elements
+    /// nearest to those of `v`.
+    ///
+    /// # Errors
+    ///
+    /// As [`set`](Engine::set).
+    pub fn set_floats(&mut self, t: Lazy, v: &[f32]) -> Result<()> {
+        struct Pack<'a, H>(&'a mut [f32], &'a [f32], std::marker::PhantomData<H>);
+        impl<H: Half> Job for Pack<'_, H> {
+            type Out = ();
+            #[inline(always)]
+            fn run(self) {
+                half::pack::<H>(self.0, self.1);
+            }
+        }
+        let dtype = self.at(t)?.dtype;
+        let kind = std::marker::PhantomData;
+        match dtype {
+            DType::BF16 => simd(Pack::<Brain>(self.writable(t, dtype, v.len())?, v, kind)),
+            DType::F16 => {
+                let kind = std::marker::PhantomData;
+                simd(Pack::<Ieee>(self.writable(t, dtype, v.len())?, v, kind));
+            }
+            _ => return self.set(t, v),
+        }
         Ok(())
     }
 
@@ -485,6 +665,40 @@ impl Engine {
         self.memory_of(t, DType::F32)
     }
 
+    /// Copies the elements of a realized tensor of any float type to `out`.
+    ///
+    /// # Errors
+    ///
+    /// As [`read`](Engine::read), and [`StatError::DimensionMismatch`] if
+    /// the lengths differ.
+    pub fn read_floats(&self, t: Lazy, out: &mut [f32]) -> Result<()> {
+        struct Unpack<'a, H>(&'a [f32], &'a mut [f32], std::marker::PhantomData<H>);
+        impl<H: Half> Job for Unpack<'_, H> {
+            type Out = ();
+            #[inline(always)]
+            fn run(self) {
+                half::unpack::<H>(self.0, 0, self.1);
+            }
+        }
+        let n = *self.at(t)?;
+        if !n.dtype.is_float() {
+            return bad("the tensor has another type");
+        }
+        if n.shape.numel() != out.len() {
+            return Err(StatError::DimensionMismatch {
+                expected: n.shape.numel(),
+                found: out.len(),
+            });
+        }
+        let v = self.memory_of(t, n.dtype)?;
+        match n.dtype {
+            DType::BF16 => simd(Unpack::<Brain>(v, out, std::marker::PhantomData)),
+            DType::F16 => simd(Unpack::<Ieee>(v, out, std::marker::PhantomData)),
+            _ => out.copy_from_slice(v),
+        }
+        Ok(())
+    }
+
     fn memory_of(&self, t: Lazy, dtype: DType) -> Result<&[f32]> {
         let node = self.at(t)?;
         if node.dtype != dtype {
@@ -496,7 +710,7 @@ impl Engine {
         }
         self.pool
             .get(buf)
-            .get(..node.shape.numel())
+            .get(..words(dtype, node.shape.numel()))
             .ok_or(StatError::EmptyInput)
     }
 
@@ -669,12 +883,9 @@ impl Engine {
     }
 
     fn binary(&mut self, op: EOp, a: Lazy, b: Lazy) -> Result<Lazy> {
-        let dtype = self.at(a)?.dtype;
-        if self.at(b)?.dtype != dtype {
-            return bad("the operands have different types");
-        }
+        let dtype = self.promoted(&[a, b])?;
         let op = match (op, dtype) {
-            (_, DType::F32) => op,
+            _ if dtype.is_float() => op,
             (EOp::Add, _) => EOp::AddI,
             (EOp::Mul, _) => EOp::MulI,
             (EOp::Max, _) => EOp::MaxI,
@@ -695,10 +906,7 @@ impl Engine {
     /// [`StatError::DimensionMismatch`] if the shapes do not broadcast,
     /// [`StatError::InvalidParameter`] if `a` and `b` differ in type.
     pub fn select(&mut self, cond: Lazy, a: Lazy, b: Lazy) -> Result<Lazy> {
-        let dtype = self.at(a)?.dtype;
-        if self.at(b)?.dtype != dtype {
-            return bad("the operands have different types");
-        }
+        let dtype = self.promoted(&[a, b])?;
         let op = if self.at(cond)?.dtype == DType::I32 {
             EOp::WhereI
         } else {
@@ -713,7 +921,8 @@ impl Engine {
         self.push(Op::Elem(op), dtype, shape, &[c, a, b])
     }
 
-    /// `t` as `dtype`: floats truncate toward zero and saturate.
+    /// `t` as `dtype`: floats become integers toward zero and saturate, and
+    /// half types get the nearest element, ties to even.
     ///
     /// # Errors
     ///
@@ -723,10 +932,16 @@ impl Engine {
         if n.dtype == dtype {
             return Ok(t);
         }
-        let op = if dtype == DType::I32 {
-            EOp::ToI
-        } else {
-            EOp::ToF
+        let op = match (n.dtype, dtype) {
+            (_, DType::I32) => EOp::ToI,
+            (DType::I32, _) => EOp::ToF,
+            (_, DType::F32) => EOp::Widen,
+            (DType::F32, DType::BF16) => EOp::RoundB,
+            (DType::F32, DType::F16) => EOp::RoundH,
+            _ => {
+                let x = self.cast(t, DType::F32)?;
+                return self.cast(x, dtype);
+            }
         };
         self.push(Op::Elem(op), dtype, n.shape, &[t])
     }
@@ -742,8 +957,15 @@ impl Engine {
     }
 
     fn with(&mut self, t: Lazy, op: EOp, v: f32) -> Result<Lazy> {
-        let c = self.scalar(v)?;
-        self.binary(op, t, c)
+        let v = match self.at(t)?.dtype {
+            DType::BF16 => half::round::<Brain>(v),
+            DType::F16 => half::round::<Ieee>(v),
+            _ => v,
+        };
+        self.through(t, |e, t| {
+            let c = e.scalar(v)?;
+            e.binary(op, t, c)
+        })
     }
 
     /// `t + v`.
@@ -905,6 +1127,14 @@ impl Engine {
         fill: f32,
         parts: &[(Lazy, [usize; MAX_RANK])],
     ) -> Result<Lazy> {
+        if let (true, Some(&first)) = (dtype.is_half(), parts.first()) {
+            let mut wide = [first; 2];
+            for (w, p) in wide.iter_mut().zip(parts) {
+                *w = (self.widened(p.0)?, p.1);
+            }
+            let y = self.assemble(DType::F32, shape, fill, &wide[..parts.len().min(2)])?;
+            return self.cast(y, dtype);
+        }
         let at = self.g.corners.len() as u32;
         for (_, c) in parts {
             self.corner(c)?;
@@ -926,7 +1156,7 @@ impl Engine {
         let n = *self.at(t)?;
         let whole = Dims::new(shape)?;
         self.block(&whole, start, n.shape.as_slice())?;
-        if n.dtype != DType::F32 && fill != 0.0 {
+        if !n.dtype.is_float() && fill != 0.0 {
             return bad("integers are padded with zeros");
         }
         let mut c = [0; MAX_RANK];
@@ -974,7 +1204,19 @@ impl Engine {
             self.corner(&c)?;
             c[axis] += self.at(t)?.shape[axis];
         }
-        self.push(Op::Assemble { at, fill: 0.0 }, n.dtype, shape, ts)
+        let op = Op::Assemble { at, fill: 0.0 };
+        if !n.dtype.is_half() {
+            return self.push(op, n.dtype, shape, ts);
+        }
+        // Each part is widened by the next node.
+        let first = self.g.nodes.len() as u32;
+        for &t in ts {
+            self.cast(t, DType::F32)?;
+        }
+        let y = self.push(op, DType::F32, shape, &[])?;
+        self.g.nodes[y.i as usize].nargs = ts.len() as u32;
+        self.g.args.extend(first..y.i);
+        self.cast(y, n.dtype)
     }
 
     /// `t` with the block at `start` replaced by `src`.
@@ -1008,10 +1250,15 @@ impl Engine {
                 shape.set(i, 1);
             }
         }
-        if mask == 0 {
-            Ok(t)
+        let dtype = if n.dtype.is_half() {
+            DType::F32
         } else {
-            self.push(Op::Reduce { max, mask }, n.dtype, shape, &[t])
+            n.dtype
+        };
+        if mask == 0 {
+            self.cast(t, dtype)
+        } else {
+            self.push(Op::Reduce { max, mask }, dtype, shape, &[t])
         }
     }
 
@@ -1080,7 +1327,8 @@ impl Engine {
     /// [`StatError::InvalidParameter`] for integers or scalars.
     pub fn matmul(&mut self, a: Lazy, b: Lazy) -> Result<Lazy> {
         let (na, nb) = (*self.at(a)?, *self.at(b)?);
-        if na.dtype != DType::F32 || nb.dtype != DType::F32 {
+        let dtype = self.promoted(&[a, b])?;
+        if !dtype.is_float() {
             return bad("the operation takes floats");
         }
         let (ra, rb) = (na.shape.rank(), nb.shape.rank());
@@ -1125,7 +1373,7 @@ impl Engine {
         (full[q], full[q + 1]) = (m, n);
         let shape = Dims::new(&full[..q + 2])?;
         let (a, b) = (self.stretch(a, shape_a)?, self.stretch(b, shape_b)?);
-        let out = self.push(Op::MatMul, DType::F32, shape, &[a, b])?;
+        let out = self.push(Op::MatMul, dtype, shape, &[a, b])?;
         let drop = u8::from(ra == 1) << q | u8::from(rb == 1) << (q + 1);
         if drop == 0 {
             Ok(out)
@@ -1234,8 +1482,11 @@ impl Engine {
     ///
     /// As [`mul`](Engine::mul), and for integers.
     pub fn div(&mut self, a: Lazy, b: Lazy) -> Result<Lazy> {
+        let dtype = self.promoted(&[a, b])?;
+        let (a, b) = (self.widened(a)?, self.widened(b)?);
         let b = self.recip(b)?;
-        self.mul(a, b)
+        let q = self.mul(a, b)?;
+        self.cast(q, dtype)
     }
 
     /// `e^t`.
@@ -1244,8 +1495,10 @@ impl Engine {
     ///
     /// [`StatError::InvalidParameter`] unless `t` holds floats.
     pub fn exp(&mut self, t: Lazy) -> Result<Lazy> {
-        let x = self.mul_scalar(t, LOG2_E)?;
-        self.exp2(x)
+        self.through(t, |e, t| {
+            let x = e.mul_scalar(t, LOG2_E)?;
+            e.exp2(x)
+        })
     }
 
     /// The natural logarithm.
@@ -1254,8 +1507,10 @@ impl Engine {
     ///
     /// [`StatError::InvalidParameter`] unless `t` holds floats.
     pub fn ln(&mut self, t: Lazy) -> Result<Lazy> {
-        let x = self.log2(t)?;
-        self.mul_scalar(x, LN_2)
+        self.through(t, |e, t| {
+            let x = e.log2(t)?;
+            e.mul_scalar(x, LN_2)
+        })
     }
 
     /// The cosine.
@@ -1264,8 +1519,10 @@ impl Engine {
     ///
     /// [`StatError::InvalidParameter`] unless `t` holds floats.
     pub fn cos(&mut self, t: Lazy) -> Result<Lazy> {
-        let x = self.add_scalar(t, std::f32::consts::FRAC_PI_2)?;
-        self.sin(x)
+        self.through(t, |e, t| {
+            let x = e.add_scalar(t, std::f32::consts::FRAC_PI_2)?;
+            e.sin(x)
+        })
     }
 
     /// The absolute value.
@@ -1290,9 +1547,13 @@ impl Engine {
     }
 
     fn act(&mut self, a: Act, x: Lazy) -> Result<Lazy> {
-        if self.at(x)?.dtype != DType::F32 {
+        if !self.at(x)?.dtype.is_float() {
             return bad("the operation takes floats");
         }
+        self.through(x, |e, x| e.act_of(a, x))
+    }
+
+    fn act_of(&mut self, a: Act, x: Lazy) -> Result<Lazy> {
         let y = match a {
             Act::Relu => self.with(x, EOp::Max, 0.0)?,
             Act::Sigmoid => self.sigmoid_of(x)?,
@@ -1435,6 +1696,7 @@ impl Engine {
     /// gradient flows: a softmax does not depend on it.
     fn shifted(&mut self, t: Lazy, axis: usize) -> Result<(Lazy, u8)> {
         let mask = mask_of(&self.at(t)?.shape, &[axis])?;
+        let t = self.wide(t)?;
         let d = self.detach(t)?;
         let m = self.reduce(true, d, mask)?;
         Ok((self.sub(t, m)?, mask))
@@ -1517,11 +1779,11 @@ impl Engine {
     pub fn grad_into(&mut self, loss: Lazy, params: &[Lazy], out: &mut Vec<Lazy>) -> Result<()> {
         out.clear();
         let l = *self.at(loss)?;
-        if l.shape.numel() != 1 || l.dtype != DType::F32 {
+        if l.shape.numel() != 1 || !l.dtype.is_float() {
             return bad("the gradient is of one float");
         }
         for &p in params {
-            if self.at(p)?.dtype != DType::F32 {
+            if !self.at(p)?.dtype.is_float() {
                 return bad("the gradient is with respect to floats");
             }
         }
@@ -1560,7 +1822,7 @@ impl Engine {
 
     fn sweep(&mut self, loss: Lazy, adj: &mut [u32], needs: &mut [bool]) -> Result<()> {
         for (i, n) in self.g.nodes[..needs.len()].iter().enumerate() {
-            if needs[i] || n.op == Op::Detach || n.dtype != DType::F32 {
+            if needs[i] || n.op == Op::Detach || !n.dtype.is_float() {
                 continue;
             }
             // An activation is a function of its input, the second source.
@@ -1698,7 +1960,16 @@ impl Engine {
                         to(self, c, d)?;
                     }
                 }
-                // Comparisons and conversions have no derivative.
+                EOp::Widen => {
+                    let t = self.at(a)?.dtype;
+                    let d = self.cast(g, t)?;
+                    to(self, a, d)?;
+                }
+                EOp::RoundB | EOp::RoundH => {
+                    let d = self.widened(g)?;
+                    to(self, a, d)?;
+                }
+                // Comparisons and integers have no derivative.
                 _ => {}
             },
             Op::Reshape => {
@@ -1727,7 +1998,8 @@ impl Engine {
                 to(self, a, d)?;
             }
             Op::Flip(mask) => {
-                let d = self.push(Op::Flip(mask), n.dtype, n.shape, &[g])?;
+                let t = self.at(g)?.dtype;
+                let d = self.push(Op::Flip(mask), t, n.shape, &[g])?;
                 to(self, a, d)?;
             }
             Op::Reduce { max: false, .. } => {

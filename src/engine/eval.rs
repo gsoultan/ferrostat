@@ -13,9 +13,12 @@
 #![allow(unsafe_code)]
 
 use super::gomath;
+use super::graph::DType;
+use super::half::{self, words, Brain, Ieee};
 use super::view::{Runs, View};
 use crate::error::{Result, StatError};
 use crate::special;
+use std::ops::Range;
 
 /// Elements computed at a time.
 pub(super) const CHUNK: usize = 256;
@@ -32,6 +35,9 @@ pub(super) const MAX_INS: usize = 16;
 pub(super) enum EOp {
     /// Copy an input that is not read in place into a register.
     Load,
+    /// The same from an input of a half type.
+    LoadB,
+    LoadH,
     Neg,
     Exp2,
     Log2,
@@ -63,6 +69,10 @@ pub(super) enum EOp {
     WhereI,
     ToI,
     ToF,
+    /// The value of a half type as it is, and the nearest one of them.
+    Widen,
+    RoundB,
+    RoundH,
 }
 
 /// An operand.
@@ -98,14 +108,18 @@ pub(super) struct Program<'a> {
     pub(super) ins: [Input<'a>; MAX_INS],
     /// The register each output is stored from.
     pub(super) stores: [u8; MAX_OUTS],
+    /// The type each output is stored as.
+    pub(super) types: [DType; MAX_OUTS],
     pub(super) outs: usize,
+    /// The elements of each output.
+    pub(super) n: usize,
 }
 
 type Outs<'a> = [&'a mut [f32]; MAX_OUTS];
 
 /// Runs `p` over the outputs, in parallel when they are large.
 pub(super) fn run(p: &Program<'_>, outs: Outs<'_>) -> Result<()> {
-    let n = outs[0].len();
+    let n = p.n;
     // About 2^15 element operations are worth a thread.
     let cost: usize = p.code.iter().map(|i| i.op.cost()).sum();
     let grain = ((1usize << 15) / cost.max(1))
@@ -113,32 +127,37 @@ pub(super) fn run(p: &Program<'_>, outs: Outs<'_>) -> Result<()> {
         .next_multiple_of(CHUNK);
     let level = level();
     if n <= grain || looma::current_num_threads() <= 1 {
-        return chunk(level, p, 0, outs);
+        return chunk(level, p, 0..n, outs);
     }
     // At most eight parts per thread.
     let grain = grain
         .max(n / (8 * looma::current_num_threads()))
         .next_multiple_of(CHUNK);
-    split(level, p, 0, outs, grain)
+    split(level, p, 0..n, outs, grain)
 }
 
-fn split(level: u8, p: &Program<'_>, lo: usize, outs: Outs<'_>, grain: usize) -> Result<()> {
-    let n = outs[0].len();
+fn split(level: u8, p: &Program<'_>, at: Range<usize>, outs: Outs<'_>, grain: usize) -> Result<()> {
+    let n = at.len();
     if n <= grain {
-        return chunk(level, p, lo, outs);
+        return chunk(level, p, at, outs);
     }
     let mid = (n / 2).next_multiple_of(CHUNK);
     if mid >= n {
-        return chunk(level, p, lo, outs);
+        return chunk(level, p, at, outs);
     }
     let mut left: Outs<'_> = [&mut [], &mut [], &mut [], &mut []];
     let mut right: Outs<'_> = [&mut [], &mut [], &mut [], &mut []];
-    for ((o, l), r) in outs.into_iter().zip(&mut left).zip(&mut right) {
-        (*l, *r) = o.split_at_mut(mid.min(o.len()));
+    for (((o, l), r), &t) in outs
+        .into_iter()
+        .zip(&mut left)
+        .zip(&mut right)
+        .zip(&p.types)
+    {
+        (*l, *r) = o.split_at_mut(words(t, mid).min(o.len()));
     }
     let (a, b) = looma::join(
-        || split(level, p, lo, left, grain),
-        || split(level, p, lo + mid, right, grain),
+        || split(level, p, at.start..at.start + mid, left, grain),
+        || split(level, p, at.start + mid..at.end, right, grain),
     );
     a.and(b)
 }
@@ -188,7 +207,7 @@ pub(super) fn simd<J: Job>(j: J) -> J::Out {
     j.run()
 }
 
-fn chunk(level: u8, p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
+fn chunk(level: u8, p: &Program<'_>, lo: Range<usize>, outs: Outs<'_>) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: `level` found the features each build is compiled with.
@@ -204,13 +223,13 @@ fn chunk(level: u8, p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn chunk_avx2(p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
+fn chunk_avx2(p: &Program<'_>, lo: Range<usize>, outs: Outs<'_>) -> Result<()> {
     eval(p, lo, outs)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f,avx512dq")]
-fn chunk_avx512(p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
+fn chunk_avx512(p: &Program<'_>, lo: Range<usize>, outs: Outs<'_>) -> Result<()> {
     eval(p, lo, outs)
 }
 
@@ -225,7 +244,7 @@ enum Lane<'a> {
 
 /// Elements `lo..` of the program's outputs.
 #[inline(always)]
-fn eval(p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
+fn eval(p: &Program<'_>, lo: Range<usize>, outs: Outs<'_>) -> Result<()> {
     // Most programs need few registers, and a small file costs less to
     // clear.
     match p.code.iter().map(|i| i.dst).max() {
@@ -236,8 +255,8 @@ fn eval(p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
 }
 
 #[inline(always)]
-fn eval_in<const R: usize>(p: &Program<'_>, lo: usize, mut outs: Outs<'_>) -> Result<()> {
-    let total = outs[0].len();
+fn eval_in<const R: usize>(p: &Program<'_>, lo: Range<usize>, mut outs: Outs<'_>) -> Result<()> {
+    let (total, lo) = (lo.len(), lo.start);
     let mut regs: [Reg; R] = [[0.0; CHUNK]; R];
     let mut at = 0;
     while at < total {
@@ -248,12 +267,20 @@ fn eval_in<const R: usize>(p: &Program<'_>, lo: usize, mut outs: Outs<'_>) -> Re
                 return Err(StatError::InvalidParameter("program register out of range"));
             };
             let dst = &mut dst[..n];
-            if i.op == EOp::Load {
+            if matches!(i.op, EOp::Load | EOp::LoadB | EOp::LoadH) {
                 if let Src::In(k) = i.a {
                     let input = &p.ins[usize::from(k)];
-                    match input.data {
-                        Ok(d) => load(d, &input.view, lo + at, dst),
-                        Err(k) => dst.copy_from_slice(&outs[usize::from(k)][at..at + n]),
+                    match (input.data, i.op) {
+                        (Ok(d), EOp::LoadB) => half::load::<Brain>(d, &input.view, lo + at, dst),
+                        (Ok(d), EOp::LoadH) => half::load::<Ieee>(d, &input.view, lo + at, dst),
+                        (Ok(d), _) => load(d, &input.view, lo + at, dst),
+                        (Err(k), EOp::LoadB) => {
+                            half::unpack::<Brain>(outs[usize::from(k)], at, dst);
+                        }
+                        (Err(k), EOp::LoadH) => {
+                            half::unpack::<Ieee>(outs[usize::from(k)], at, dst);
+                        }
+                        (Err(k), _) => dst.copy_from_slice(&outs[usize::from(k)][at..at + n]),
                     }
                 }
                 continue;
@@ -278,8 +305,14 @@ fn eval_in<const R: usize>(p: &Program<'_>, lo: usize, mut outs: Outs<'_>) -> Re
             };
             apply(i.op, dst, lane(i.a), lane(i.b), lane(i.c))?;
         }
-        for (o, &r) in outs.iter_mut().zip(&p.stores).take(p.outs) {
-            o[at..at + n].copy_from_slice(&regs[usize::from(r)][..n]);
+        for ((o, &r), t) in outs.iter_mut().zip(&p.stores).zip(&p.types).take(p.outs) {
+            let r = &regs[usize::from(r)][..n];
+            // A chunk starts at an even element.
+            match t {
+                DType::BF16 => half::pack::<Brain>(&mut o[at / 2..], r),
+                DType::F16 => half::pack::<Ieee>(&mut o[at / 2..], r),
+                _ => o[at..at + n].copy_from_slice(r),
+            }
         }
         at += n;
     }
@@ -427,6 +460,7 @@ impl EOp {
     fn cost(self) -> usize {
         match self {
             EOp::Log1p | EOp::Expm1 | EOp::Erf => 32,
+            EOp::RoundB | EOp::RoundH => 4,
             EOp::ErfInv | EOp::Lgamma | EOp::Digamma | EOp::Trigamma => 64,
             _ => 1,
         }
@@ -445,7 +479,10 @@ fn apply(op: EOp, dst: &mut [f32], a: Lane<'_>, b: Lane<'_>, c: Lane<'_>) -> Res
         f32::from_bits(x.cast_unsigned())
     }
     match op {
-        EOp::Load => {}
+        EOp::Load | EOp::LoadB | EOp::LoadH => {}
+        EOp::Widen => un(dst, a, |x| x),
+        EOp::RoundB => un(dst, a, half::round::<Brain>),
+        EOp::RoundH => un(dst, a, half::round::<Ieee>),
         EOp::Neg => un(dst, a, |x| -x),
         EOp::Exp2 => un(dst, a, gomath::exp2),
         EOp::Log2 => un(dst, a, gomath::log2),

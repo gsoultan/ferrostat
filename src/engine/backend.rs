@@ -6,6 +6,8 @@
 //! sees the graph.
 
 use super::eval::{self, EOp, Input, Instr, Program, Src, CHUNK, MAX_INS, MAX_OUTS};
+use super::graph::DType;
+use super::half::{self, words, Brain, Half, Ieee};
 use super::view::{Dims, Runs, View, MAX_RANK};
 use super::whole::{self, Whole};
 use super::window::Slide;
@@ -30,6 +32,7 @@ pub(super) enum KernelOp {
     Fused {
         code: Vec<Instr>,
         stores: [u8; MAX_OUTS],
+        types: [DType; MAX_OUTS],
     },
     /// The sum or largest element over the dimensions in `mask`.
     Reduce { max: bool, int: bool, mask: u8 },
@@ -40,8 +43,8 @@ pub(super) enum KernelOp {
         fill: f32,
         starts: Vec<[usize; MAX_RANK]>,
     },
-    /// `out[m] = in0[m with m[axis] = in1[m]]`.
-    Gather { axis: usize },
+    /// `out[m] = in0[m with m[axis] = in1[m]]`, from elements of the type.
+    Gather { axis: usize, from: DType },
     /// `out = in0; out[m with m[axis] = in1[m]] += in2[m]`.
     ScatterAdd { axis: usize, int: bool },
     /// The same with `=` for `+=`: the last along the axis stays.
@@ -121,7 +124,12 @@ impl Backend for Cpu {
         if n == 0 {
             return Ok(());
         }
-        if let KernelOp::Fused { code, stores } = &k.op {
+        if let KernelOp::Fused {
+            code,
+            stores,
+            types,
+        } = &k.op
+        {
             let mut inputs = [Input {
                 data: Ok(&[]),
                 view: View::contiguous(Dims::empty()),
@@ -136,11 +144,13 @@ impl Backend for Cpu {
                 code,
                 ins: inputs,
                 stores: *stores,
+                types: *types,
                 outs: n_outs,
+                n,
             };
             let mut lanes: [&mut [f32]; MAX_OUTS] = [&mut [], &mut [], &mut [], &mut []];
-            for (l, o) in lanes.iter_mut().zip(outs).take(n_outs) {
-                *l = o.get_mut(..n).ok_or(SHORT)?;
+            for ((l, o), &t) in lanes.iter_mut().zip(outs).zip(types).take(n_outs) {
+                *l = o.get_mut(..words(t, n)).ok_or(SHORT)?;
             }
             return eval::run(&p, lanes);
         }
@@ -180,9 +190,17 @@ impl Backend for Cpu {
                     input(i).unwrap_or((&[], &k.views[0]))
                 });
             }
-            KernelOp::Gather { axis } => {
+            KernelOp::Gather { axis, from } => {
                 let ((d, v), (idx, vi)) = (input(0)?, input(1)?);
-                gather(d, v, idx, vi, *axis, out)?;
+                match from {
+                    DType::BF16 => {
+                        gather(v, idx, vi, *axis, out, |i| Brain::wide(half::at(d, i)))?;
+                    }
+                    DType::F16 => {
+                        gather(v, idx, vi, *axis, out, |i| Ieee::wide(half::at(d, i)))?;
+                    }
+                    _ => gather(v, idx, vi, *axis, out, |i| d[i])?,
+                }
             }
             KernelOp::Scatter { axis } => {
                 let ((d, v), (idx, vi), (s, vs)) = (input(0)?, input(1)?, input(2)?);
@@ -550,7 +568,14 @@ fn assemble<'a>(
 
 const INDEX: StatError = StatError::InvalidParameter("index out of range");
 
-fn gather(d: &[f32], v: &View, idx: &[f32], vi: &View, axis: usize, out: &mut [f32]) -> Result<()> {
+fn gather(
+    v: &View,
+    idx: &[f32],
+    vi: &View,
+    axis: usize,
+    out: &mut [f32],
+    d: impl Fn(usize) -> f32 + Sync,
+) -> Result<()> {
     let (limit, stride) = (v.shape[axis], v.strides[axis]);
     // Where an output reads, but for its index along the axis.
     let mut base = View {
@@ -573,7 +598,7 @@ fn gather(d: &[f32], v: &View, idx: &[f32], vi: &View, axis: usize, out: &mut [f
                 for (x, i) in dst[at..at + len].iter_mut().zip(&ix[at..at + len]) {
                     let i = i.to_bits() as usize;
                     if i < limit {
-                        *x = d[o.wrapping_add_signed(i.cast_signed() * stride)];
+                        *x = d(o.wrapping_add_signed(i.cast_signed() * stride));
                     } else {
                         bad.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -690,10 +715,14 @@ fn rand(seed: u64, normal: bool, out: &mut [f32]) {
 }
 
 impl Instr {
-    pub(super) fn load(dst: u8, input: u8) -> Self {
+    pub(super) fn load(dst: u8, input: u8, from: DType) -> Self {
         let none = Src::Const(0.0);
         Self {
-            op: EOp::Load,
+            op: match from {
+                DType::BF16 => EOp::LoadB,
+                DType::F16 => EOp::LoadH,
+                _ => EOp::Load,
+            },
             dst,
             a: Src::In(input),
             b: none,

@@ -21,6 +21,7 @@ mod eval;
 mod extra;
 mod gomath;
 mod graph;
+mod half;
 mod plan;
 mod view;
 mod whole;

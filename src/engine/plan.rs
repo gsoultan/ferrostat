@@ -18,7 +18,8 @@
 
 use super::backend::{Arg, Backend, Kernel, KernelOp};
 use super::eval::{EOp, Instr, Src, MAX_INS, MAX_OUTS, REGS};
-use super::graph::{Graph, Lazy, Op, NONE};
+use super::graph::{DType, Graph, Lazy, Op, NONE};
+use super::half::words;
 use super::view::{Dims, View, MAX_RANK};
 use super::whole::Whole;
 use crate::audio::fft::Fft;
@@ -203,7 +204,7 @@ pub(super) struct Plans {
     bufs: Vec<u32>,
 }
 
-fn words(key: &mut Vec<u64>, s: &Dims) {
+fn sizes(key: &mut Vec<u64>, s: &Dims) {
     key.push(s.rank() as u64);
     key.extend(s.as_slice().iter().map(|&d| d as u64));
 }
@@ -346,7 +347,7 @@ impl Plans {
             let n = &g.nodes[i];
             let (tag, x) = if n.buf == NONE { op_key(&n.op) } else { (0, 0) };
             key.push(tag << 40 | u64::from(x) << 8 | n.dtype as u64);
-            words(key, &n.shape);
+            sizes(key, &n.shape);
             if n.buf != NONE {
                 continue;
             }
@@ -685,9 +686,13 @@ impl<'a> Compiler<'a> {
     /// Adds a kernel and returns its first output's value.
     fn step(&mut self, op: KernelOp, shape: Dims, reads: &[(u32, View)], n_outs: usize) -> u32 {
         let k = self.p.steps.len();
+        let types = match &op {
+            KernelOp::Fused { types, .. } => *types,
+            _ => [DType::F32; MAX_OUTS],
+        };
         let mut outs = [0; MAX_OUTS];
-        for o in outs.iter_mut().take(n_outs) {
-            *o = self.val(shape.numel(), Home::Slot(NONE));
+        for (o, t) in outs.iter_mut().zip(types).take(n_outs) {
+            *o = self.val(words(t, shape.numel()), Home::Slot(NONE));
             let v = &mut self.p.vals[*o as usize];
             (v.def, v.last) = (k, k);
         }
@@ -707,6 +712,25 @@ impl<'a> Compiler<'a> {
             own: [0; MAX_INS],
         });
         outs[0]
+    }
+
+    /// Copies the elements of a view into memory of their own.
+    fn copy(&mut self, v: u32, view: View, from: DType) -> u32 {
+        let op = if from.is_half() {
+            KernelOp::Fused {
+                code: vec![Instr::load(0, 0, from)],
+                stores: [0; MAX_OUTS],
+                types: [from; MAX_OUTS],
+            }
+        } else {
+            KernelOp::Copy
+        };
+        let read = if from.is_half() {
+            view.coalesce()
+        } else {
+            view
+        };
+        self.step(op, view.shape, &[(v, read)], 1)
     }
 
     fn hole(&mut self, l: u32) {
@@ -745,7 +769,7 @@ impl<'a> Compiler<'a> {
     fn emit(&mut self, l: u32) -> Result<()> {
         let n = self.node(l);
         if n.buf != NONE {
-            let v = self.val(n.shape.numel(), Home::Leaf(l));
+            let v = self.val(words(n.dtype, n.shape.numel()), Home::Leaf(l));
             self.put(l, v);
             return Ok(());
         }
@@ -775,14 +799,14 @@ impl<'a> Compiler<'a> {
                 match moved {
                     Some(m) => self.loc[l as usize] = Loc::At(v, m),
                     None => {
-                        let c = self.step(KernelOp::Copy, view.shape, &[(v, view)], 1);
+                        let c = self.copy(v, view, n.dtype);
                         self.put(l, c);
                     }
                 }
             }
             Op::Reduce { max, mask } => {
                 let r = self.read(self.src(l, 0));
-                let int = n.dtype == super::graph::DType::I32;
+                let int = n.dtype == DType::I32;
                 let v = self.step(KernelOp::Reduce { max, int, mask }, n.shape, &[r], 1);
                 self.put(l, v);
             }
@@ -806,6 +830,7 @@ impl<'a> Compiler<'a> {
                 let v = self.step(
                     KernelOp::Gather {
                         axis: usize::from(axis),
+                        from: self.node(self.src(l, 0)).dtype,
                     },
                     n.shape,
                     &r,
@@ -842,7 +867,7 @@ impl<'a> Compiler<'a> {
                     self.read(self.src(l, 1)),
                     self.read(self.src(l, 2)),
                 ];
-                let int = n.dtype == super::graph::DType::I32;
+                let int = n.dtype == DType::I32;
                 let axis = usize::from(axis);
                 let op = if matches!(n.op, Op::Scatter(_)) {
                     KernelOp::Scatter { axis }
@@ -916,6 +941,7 @@ impl<'a> Compiler<'a> {
         let shape = self.node(g.nodes[0]).shape;
         // The distinct inputs, and the last position that reads each.
         let mut ins: Vec<(u32, View)> = Vec::new();
+        let mut types: Vec<DType> = Vec::new();
         let mut last_in: Vec<usize> = Vec::new();
         let mut last = vec![0usize; g.nodes.len()];
         let mut args: Vec<[Option<std::result::Result<usize, usize>>; 3]> =
@@ -940,6 +966,7 @@ impl<'a> Compiler<'a> {
                 let r = (v, view.coalesce());
                 let i = ins.iter().position(|x| *x == r).unwrap_or_else(|| {
                     ins.push(r);
+                    types.push(self.node(s).dtype);
                     last_in.push(0);
                     ins.len() - 1
                 });
@@ -975,12 +1002,14 @@ impl<'a> Compiler<'a> {
                 *s = match args[at][k] {
                     None => continue,
                     Some(Ok(m)) => Src::Reg(reg[m]),
-                    Some(Err(i)) if ins[i].1.is_contiguous() => Src::In(i as u8),
+                    Some(Err(i)) if ins[i].1.is_contiguous() && !types[i].is_half() => {
+                        Src::In(i as u8)
+                    }
                     Some(Err(i)) => {
                         if in_reg[i] == u8::MAX {
                             let r = take(&mut spare)?;
                             in_reg[i] = r;
-                            code.push(Instr::load(r, i as u8));
+                            code.push(Instr::load(r, i as u8, types[i]));
                         }
                         Src::Reg(in_reg[i])
                     }
@@ -1021,13 +1050,20 @@ impl<'a> Compiler<'a> {
             });
         }
         let (mut stores, mut n_outs) = ([0; MAX_OUTS], 0);
+        let mut kinds = [DType::F32; MAX_OUTS];
         for (at, &l) in g.nodes.iter().enumerate() {
             if self.stored[l as usize] {
                 stores[n_outs] = reg[at];
+                kinds[n_outs] = self.node(l).dtype;
                 n_outs += 1;
             }
         }
-        self.step(KernelOp::Fused { code, stores }, shape, &ins, n_outs);
+        let op = KernelOp::Fused {
+            code,
+            stores,
+            types: kinds,
+        };
+        self.step(op, shape, &ins, n_outs);
         let outs = self.p.steps[kernel as usize].outs;
         let mut o = 0;
         for &l in &g.nodes {
@@ -1053,18 +1089,18 @@ impl<'a> Compiler<'a> {
 
     /// Makes a value that holds node `l` the memory of node `to`.
     fn keep(&mut self, to: u32, l: u32) {
-        let shape = self.node(l).shape;
+        let (shape, dtype) = (self.node(l).shape, self.node(l).dtype);
         let v = match self.loc[l as usize] {
             Loc::At(v, view)
                 if view.is_contiguous()
                     && view.offset == 0
                     && self.p.vals[v as usize].home == Home::Slot(NONE)
-                    && self.p.vals[v as usize].n == shape.numel()
+                    && self.p.vals[v as usize].n == words(dtype, shape.numel())
                     && !self.p.vals[v as usize].kept =>
             {
                 v
             }
-            Loc::At(v, view) => self.step(KernelOp::Copy, shape, &[(v, view)], 1),
+            Loc::At(v, view) => self.copy(v, view, dtype),
             _ => {
                 let v = self.step(KernelOp::Fill(0.0), shape, &[], 1);
                 self.hole(l);
@@ -1212,6 +1248,16 @@ fn own(steps: &mut [Step], holes: &mut [(u32, Hole)], k: usize, v: u32, x: u32) 
     if !view.is_contiguous() || view.offset != 0 || view.shape.numel() != s.k.shape.numel() {
         return false;
     }
+    // A half type is read into a register already.
+    let loads = |c: &Instr| matches!(c.op, EOp::LoadB | EOp::LoadH) && c.a == Src::In(i as u8);
+    if code.iter().any(loads) {
+        if s.owned >> i & 1 == 1 {
+            return false;
+        }
+        s.own[i] = o as u8;
+        s.owned |= 1 << i;
+        return true;
+    }
     // It is loaded before the output is stored, chunk by chunk, into a
     // register of its own.
     let r = code
@@ -1231,7 +1277,7 @@ fn own(steps: &mut [Step], holes: &mut [(u32, Hole)], k: usize, v: u32, x: u32) 
             }
         }
     }
-    code.insert(0, Instr::load(r as u8, i as u8));
+    code.insert(0, Instr::load(r as u8, i as u8, DType::F32));
     for (_, h) in holes {
         if let Hole::Operand { kernel, instr, .. } = h {
             *instr += u32::from(*kernel as usize == k);

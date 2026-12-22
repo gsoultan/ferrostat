@@ -170,7 +170,7 @@ impl Engine {
 
     fn need_floats(&self, ts: &[Lazy]) -> Result<()> {
         for &t in ts {
-            if self.at(t)?.dtype != DType::F32 {
+            if !self.at(t)?.dtype.is_float() {
                 return bad("the operation takes floats");
             }
         }
@@ -468,7 +468,7 @@ impl Engine {
     /// dimension, and it is not empty.
     pub fn rfft(&mut self, t: Lazy, axis: usize) -> Result<Lazy> {
         let s = self.axis_of(t, axis)?;
-        self.need_floats(&[t])?;
+        let t = self.wide(t)?;
         if s[axis] == 0 {
             return Err(StatError::EmptyInput);
         }
@@ -498,6 +498,7 @@ impl Engine {
         if s[r - 1] != 2 || axis + 1 >= r {
             return bad("a complex tensor is [..., n, 2], and the axis is not its last");
         }
+        let t = self.wide(t)?;
         let half = n / 2 + 1;
         let x = if s[axis] >= half {
             self.span(t, axis, 0, half)?
@@ -535,9 +536,9 @@ impl Engine {
 
     // --- Linear algebra ---
 
-    fn matrices(&self, t: Lazy, square: bool) -> Result<Dims> {
-        self.need_floats(&[t])?;
-        let s = self.at(t)?.shape;
+    fn matrices(&mut self, t: &mut Lazy, square: bool) -> Result<Dims> {
+        *t = self.wide(*t)?;
+        let s = self.at(*t)?.shape;
         if s.rank() < 2 {
             return bad("the operation takes matrices");
         }
@@ -582,13 +583,13 @@ impl Engine {
     /// [`StatError::InvalidParameter`] unless `t` holds square matrices.
     /// One that is not positive definite is an error of
     /// [`realize`](Engine::realize).
-    pub fn cholesky(&mut self, t: Lazy) -> Result<Lazy> {
-        let s = self.matrices(t, true)?;
+    pub fn cholesky(&mut self, mut t: Lazy) -> Result<Lazy> {
+        let s = self.matrices(&mut t, true)?;
         self.whole(Whole::Cholesky, DType::F32, s, &[t])
     }
 
-    fn pair(&mut self, a: Lazy, b: Lazy) -> Result<(Lazy, Lazy, Dims)> {
-        let (sa, sb) = (self.matrices(a, true)?, self.matrices(b, false)?);
+    fn pair(&mut self, mut a: Lazy, mut b: Lazy) -> Result<(Lazy, Lazy, Dims)> {
+        let (sa, sb) = (self.matrices(&mut a, true)?, self.matrices(&mut b, false)?);
         let (n, (m, k)) = (sizes(&sa).0, sizes(&sb));
         if m != n {
             return Err(StatError::DimensionMismatch {
@@ -630,8 +631,8 @@ impl Engine {
     }
 
     /// The factors, permutation and signs of `P·a = L·U`, in one tensor.
-    fn lu(&mut self, a: Lazy) -> Result<Lazy> {
-        let s = self.matrices(a, true)?;
+    fn lu(&mut self, mut a: Lazy) -> Result<Lazy> {
+        let s = self.matrices(&mut a, true)?;
         let n = sizes(&s).0;
         let flat = Self::like(&s, &[])?.1 * (n * n + n + 1);
         self.whole(Whole::Lu, DType::F32, Dims::new(&[flat])?, &[a])
@@ -691,8 +692,8 @@ impl Engine {
     ///
     /// As [`triangular_solve`](Engine::triangular_solve); a singular `a`
     /// is an error of [`realize`](Engine::realize).
-    pub fn solve(&mut self, a: Lazy, b: Lazy) -> Result<Lazy> {
-        let (sa, sb) = (self.matrices(a, true)?, self.at(b)?.shape);
+    pub fn solve(&mut self, mut a: Lazy, b: Lazy) -> Result<Lazy> {
+        let (sa, sb) = (self.matrices(&mut a, true)?, self.at(b)?.shape);
         let vector = sb.rank() == 1 || sb.as_slice() == &sa.as_slice()[..sa.rank() - 1];
         let b = if vector {
             let mut d = sb;
@@ -716,8 +717,8 @@ impl Engine {
     /// # Errors
     ///
     /// As [`solve`](Engine::solve).
-    pub fn inv(&mut self, t: Lazy) -> Result<Lazy> {
-        let s = self.matrices(t, true)?;
+    pub fn inv(&mut self, mut t: Lazy) -> Result<Lazy> {
+        let s = self.matrices(&mut t, true)?;
         let i = self.eye(sizes(&s).0)?;
         self.solve(t, i)
     }
@@ -754,8 +755,8 @@ impl Engine {
     /// # Errors
     ///
     /// As [`cholesky`](Engine::cholesky).
-    pub fn slogdet(&mut self, t: Lazy) -> Result<(Lazy, Lazy)> {
-        let s = self.matrices(t, true)?;
+    pub fn slogdet(&mut self, mut t: Lazy) -> Result<(Lazy, Lazy)> {
+        let s = self.matrices(&mut t, true)?;
         let c = self.detach(t)?;
         let lu = self.lu(c)?;
         let (sign, logs) = self.lu_det(&s, lu)?;
@@ -769,8 +770,8 @@ impl Engine {
     /// # Errors
     ///
     /// As [`slogdet`](Engine::slogdet).
-    pub fn det(&mut self, t: Lazy) -> Result<Lazy> {
-        let s = self.matrices(t, true)?;
+    pub fn det(&mut self, mut t: Lazy) -> Result<Lazy> {
+        let s = self.matrices(&mut t, true)?;
         let c = self.detach(t)?;
         let lu = self.lu(c)?;
         let n = sizes(&s).0;
@@ -810,8 +811,8 @@ impl Engine {
     ///
     /// As [`cholesky`](Engine::cholesky), but the matrices need not be
     /// square.
-    pub fn qr(&mut self, t: Lazy) -> Result<(Lazy, Lazy)> {
-        let s = self.matrices(t, false)?;
+    pub fn qr(&mut self, mut t: Lazy) -> Result<(Lazy, Lazy)> {
+        let s = self.matrices(&mut t, false)?;
         let (p, n) = Self::qr_parts(&s)?;
         let flat = self.whole(Whole::Qr, DType::F32, Dims::new(&[n])?, &[t])?;
         self.two(flat, p)
@@ -859,8 +860,8 @@ impl Engine {
     /// # Errors
     ///
     /// As [`qr`](Engine::qr).
-    pub fn svd(&mut self, t: Lazy) -> Result<(Lazy, Lazy, Lazy)> {
-        let s = self.matrices(t, false)?;
+    pub fn svd(&mut self, mut t: Lazy) -> Result<(Lazy, Lazy, Lazy)> {
+        let s = self.matrices(&mut t, false)?;
         let (p, n) = Self::svd_parts(&s)?;
         let flat = self.whole(Whole::Svd, DType::F32, Dims::new(&[n])?, &[t])?;
         self.three(flat, p)
@@ -874,8 +875,8 @@ impl Engine {
     /// # Errors
     ///
     /// As [`cholesky`](Engine::cholesky).
-    pub fn eigh(&mut self, t: Lazy) -> Result<(Lazy, Lazy)> {
-        let s = self.matrices(t, true)?;
+    pub fn eigh(&mut self, mut t: Lazy) -> Result<(Lazy, Lazy)> {
+        let s = self.matrices(&mut t, true)?;
         let p = [Self::like(&s, &[sizes(&s).0])?.0, s];
         let n = Dims::new(&[p[0].numel() + p[1].numel()])?;
         let flat = self.whole(Whole::Eigh, DType::F32, n, &[t])?;
@@ -908,8 +909,8 @@ impl Engine {
     /// # Errors
     ///
     /// [`StatError::InvalidParameter`] unless `t` holds matrices.
-    pub fn triangle(&mut self, t: Lazy, upper: bool, strict: bool) -> Result<Lazy> {
-        let s = self.matrices(t, false)?;
+    pub fn triangle(&mut self, mut t: Lazy, upper: bool, strict: bool) -> Result<Lazy> {
+        let s = self.matrices(&mut t, false)?;
         let (m, n) = sizes(&s);
         let i = self.positions(m)?;
         let i = self.reshape(i, &[m, 1])?;
@@ -987,7 +988,8 @@ impl Engine {
     fn draw(&mut self, op: Whole, seed: u64, t: Lazy) -> Result<Lazy> {
         self.need_floats(&[t])?;
         let s = self.at(t)?.shape;
-        self.push(Op::Whole { op, seed }, DType::F32, s, &[t])
+        let dtype = self.at(t)?.dtype;
+        self.push(Op::Whole { op, seed }, dtype, s, &[t])
     }
 
     // --- Attention ---
@@ -1024,7 +1026,7 @@ impl Engine {
     /// if the shapes do not fit.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn attention(&mut self, q: Lazy, k: Lazy, v: Lazy, how: Attention) -> Result<Lazy> {
-        self.need_floats(&[q, k, v])?;
+        let (q, k, v) = (self.wide(q)?, self.wide(k)?, self.wide(v)?);
         let shapes = [self.at(q)?.shape, self.at(k)?.shape, self.at(v)?.shape];
         let r = shapes[0].rank();
         if r < 2 || shapes.iter().any(|s| s.rank() != r) {

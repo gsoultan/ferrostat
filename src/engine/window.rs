@@ -131,7 +131,7 @@ impl Engine {
 
     fn floats(&self, ts: &[Lazy]) -> Result<()> {
         for &t in ts {
-            if self.at(t)?.dtype != DType::F32 {
+            if !self.at(t)?.dtype.is_float() {
                 return bad("the operation takes floats");
             }
         }
@@ -171,7 +171,8 @@ impl Engine {
             at,
             fill,
         };
-        self.push(op, DType::F32, out, &[t])
+        let dtype = self.at(t)?.dtype;
+        self.push(op, dtype, out, &[t])
     }
 
     /// The adjoint of [`unfold`](Engine::unfold): adds the windows
@@ -196,7 +197,9 @@ impl Engine {
             });
         }
         let out = shape(&s.as_slice()[..lead], &[(&cv.i, k)])?;
-        self.slide(Slide::Fold, cv, out, &[t])
+        let y = self.slide(Slide::Fold, cv, out, &[t])?;
+        let dtype = self.at(t)?.dtype;
+        self.cast(y, dtype)
     }
 
     fn with_bias(
@@ -244,6 +247,7 @@ impl Engine {
     /// if the shapes do not fit, or unless all hold floats.
     pub fn conv(&mut self, x: Lazy, w: Lazy, bias: Option<Lazy>, opts: Window) -> Result<Lazy> {
         self.floats(&[x, w])?;
+        let dtype = self.promoted(&[x, w])?;
         let (xs, ws, g) = (self.shape(x)?, self.shape(w)?, opts.groups.max(1));
         if xs.rank() < 3 || ws.rank() != xs.rank() {
             return bad("a convolution takes [n, c, d…] and weights of as many dimensions");
@@ -259,6 +263,7 @@ impl Engine {
         (cv.n, cv.g, cv.c, cv.m) = (xs[0], g, ws[1], ws[0] / g);
         let out = shape(&[xs[0], ws[0]], &[(&cv.o, s)])?;
         let y = self.slide(Slide::Conv, cv, out, &[x, w])?;
+        let y = self.cast(y, dtype)?;
         self.with_bias(y, bias, ws[0], s)
     }
 
@@ -280,6 +285,7 @@ impl Engine {
         extra: usize,
     ) -> Result<Lazy> {
         self.floats(&[x, w])?;
+        let dtype = self.promoted(&[x, w])?;
         let (xs, ws, g) = (self.shape(x)?, self.shape(w)?, opts.groups.max(1));
         let stride = opts.stride.max(1);
         if xs.rank() < 3 || xs.rank() > 5 || ws.rank() != xs.rank() {
@@ -314,6 +320,7 @@ impl Engine {
         }
         let out = shape(&[xs[0], channels], &[(&cv.i, s)])?;
         let y = self.slide(Slide::ConvImage, cv, out, &[x, w])?;
+        let y = self.cast(y, dtype)?;
         self.with_bias(y, bias, channels, s)
     }
 
@@ -330,7 +337,9 @@ impl Engine {
         self.floats(&[t])?;
         let (cv, lead) = self.pool(t, kernel, w)?;
         let out = shape(lead.as_slice(), &[(&cv.o, kernel.len())])?;
-        self.slide(Slide::MaxPool, cv, out, &[t])
+        let y = self.slide(Slide::MaxPool, cv, out, &[t])?;
+        let dtype = self.at(t)?.dtype;
+        self.cast(y, dtype)
     }
 
     /// The mean of each window, otherwise as [`max_pool`](Engine::max_pool);
