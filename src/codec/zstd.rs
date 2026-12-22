@@ -1,4 +1,4 @@
-use super::{repeat, room, take, word, LARGE};
+use super::{put, repeat, room, take, word, LARGE};
 use crate::error::{Result, StatError};
 
 const BAD: StatError = StatError::InvalidParameter("malformed Zstandard data");
@@ -34,7 +34,10 @@ pub fn zstd(mut src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> {
 /// are zeros, and `at` counts them as negative.
 struct Back<'a> {
     b: &'a [u8],
+    /// The bits not taken yet.
     at: i64,
+    /// The next of them, from the top: at least 56 after a `fill`.
+    next: u64,
 }
 
 impl<'a> Back<'a> {
@@ -42,26 +45,32 @@ impl<'a> Back<'a> {
         // The highest bit that is set ends the stream.
         let &last = b.last().filter(|&&l| l != 0).ok_or(BAD)?;
         let at = 8 * b.len().cast_signed() as i64 - 1 - i64::from(last.leading_zeros());
-        Ok(Self { b, at })
+        let mut b = Self { b, at, next: 0 };
+        b.fill();
+        Ok(b)
     }
 
-    /// The `n ≤ 56` bits from `at` on.
-    #[inline]
-    fn peek(&self, at: i64, n: u32) -> u64 {
-        let mask = (1 << n) - 1;
-        if at >= 0 {
-            return word(self.b, (at >> 3) as usize) >> (at & 7) & mask;
+    #[inline(always)]
+    fn fill(&mut self) {
+        let at = self.at as usize;
+        if self.at >= 64 {
+            let w = word(self.b, (at >> 3) - 7);
+            self.next = w << (8 - (at & 7));
+        } else {
+            self.next = match self.at {
+                1.. => word(self.b, 0) << (64 - at),
+                _ => 0,
+            };
         }
-        if at <= -56 {
-            return 0;
-        }
-        word(self.b, 0) << -at & mask
     }
 
-    #[inline]
+    /// The next `n < 56` bits, of those that `fill` made ready.
+    #[inline(always)]
     fn bits(&mut self, n: u32) -> u64 {
+        let v = self.next >> 1 >> (63 - n);
+        self.next <<= n;
         self.at -= i64::from(n);
-        self.peek(self.at, n)
+        v
     }
 }
 
@@ -252,12 +261,16 @@ const GIVEN: [(u32, &[i16]); 3] = [
 /// The last symbol of each, and the most states a description may give.
 const MOST: [(usize, u32); 3] = [(35, 9), (31, 8), (52, 9)];
 
+/// Entries of the table of literals.
+const CODES: usize = 1 << 11;
+const SHIFT: u32 = 64 - 11;
+
 /// What a frame keeps from one block to the next.
 struct Decoder {
-    /// Literals by the next bits: a symbol and the bits of its code. Of
-    /// `1 << huffman`, 0 if there is no table.
-    codes: [[u8; 2]; 1 << 11],
-    huffman: u32,
+    /// Literals by the next bits: a symbol times 256 plus the bits of its code, and
+    /// whether there are any.
+    codes: [u16; CODES],
+    huffman: bool,
     /// Of literal lengths, offsets and match lengths, and whether they are
     /// there.
     tables: [Fse; 3],
@@ -269,8 +282,8 @@ struct Decoder {
 impl Decoder {
     fn new() -> Self {
         Self {
-            codes: [[0; 2]; 1 << 11],
-            huffman: 0,
+            codes: [0; CODES],
+            huffman: false,
             tables: [const { Fse::new() }; 3],
             known: [false; 3],
             recent: [1, 4, 8],
@@ -302,7 +315,7 @@ impl Decoder {
         if size.is_some_and(|s| s > (end - start) as u64) {
             return Err(LARGE);
         }
-        self.huffman = 0;
+        self.huffman = false;
         self.known = [false; 3];
         self.recent = [1, 4, 8];
         loop {
@@ -387,27 +400,38 @@ impl Decoder {
         }
         if kind == 2 {
             b = self.weights(b)?;
-        } else if self.huffman == 0 {
+        } else if !self.huffman {
             return Err(BAD);
         }
         room(&mut self.literals, len)?;
         self.literals.resize(len, 0);
         let mut lit = &mut self.literals[..];
-        let part = if form == 0 { len } else { len.div_ceil(4) };
-        let sizes = if form == 0 {
-            [b.len(), 0, 0, 0]
-        } else {
-            let w = take(&mut b, 6).ok_or(BAD)? as usize;
-            let s = [w & 0xffff, w >> 16 & 0xffff, w >> 32 & 0xffff];
-            let last = b.len().checked_sub(s.iter().sum()).ok_or(BAD)?;
-            [s[0], s[1], s[2], last]
-        };
-        for &n in &sizes[..if form == 0 { 1 } else { 4 }] {
+        if form == 0 {
+            one(&self.codes, &mut Back::new(b)?, lit)?;
+            return Ok(rest);
+        }
+        let part = len.div_ceil(4);
+        let w = take(&mut b, 6).ok_or(BAD)? as usize;
+        let mut cut = |n: usize| {
             let (s, more) = b.split_at_checked(n).ok_or(BAD)?;
             b = more;
-            let (dst, more) = lit.split_at_mut(part.min(lit.len()));
+            Back::new(s)
+        };
+        let mut s = [
+            cut(w & 0xffff)?,
+            cut(w >> 16 & 0xffff)?,
+            cut(w >> 32 & 0xffff)?,
+            Back::new(b)?,
+        ];
+        let mut parts = [0; 4].map(|_| {
+            let n = part.min(lit.len());
+            let (dst, more) = std::mem::take(&mut lit).split_at_mut(n);
             lit = more;
-            decode(&self.codes[..1 << self.huffman], self.huffman, s, dst)?;
+            dst
+        });
+        four(&self.codes, &mut s, &mut parts);
+        for (s, dst) in s.iter_mut().zip(parts) {
+            one(&self.codes, s, dst)?;
         }
         Ok(rest)
     }
@@ -443,6 +467,7 @@ impl Decoder {
                 }
                 w[n] = st.symbol;
                 n += 1;
+                b.fill();
                 s[i % 2] = usize::from(st.next) + b.bits(u32::from(st.bits)) as usize;
                 if b.at < 0 {
                     w[n] = t.states[s[1 - i % 2]].symbol;
@@ -469,12 +494,12 @@ impl Decoder {
         let mut at = 0;
         for l in 1..=bits as u8 {
             for (s, _) in w[..n].iter().enumerate().filter(|(_, &w)| w == l) {
-                let len = 1 << (l - 1);
-                self.codes[at..at + len].fill([s as u8, bits as u8 + 1 - l]);
+                let len = CODES >> bits << (l - 1);
+                self.codes[at..at + len].fill((s as u16) << 8 | (bits as u16 + 1 - u16::from(l)));
                 at += len;
             }
         }
-        self.huffman = bits;
+        self.huffman = true;
         Ok(rest)
     }
 
@@ -482,15 +507,19 @@ impl Decoder {
     /// `start`.
     fn block(&mut self, src: &[u8], out: &mut Vec<u8>, start: usize, left: usize) -> Result<()> {
         let mut src = self.literals(src)?;
-        room(out, left)?;
-        let end = out.len() + left;
         let first = take(&mut src, 1).ok_or(BAD)? as usize;
         let count = match first {
             0..=127 => first,
             128..=254 => (first - 128) << 8 | take(&mut src, 1).ok_or(BAD)? as usize,
             _ => take(&mut src, 2).ok_or(BAD)? as usize + 0x7f00,
         };
-        let mut lit = &self.literals[..];
+        let lit = &self.literals[..];
+        // All that a block may hold, cut to what it does.
+        let mut at = out.len();
+        let end = at + left;
+        room(out, left)?;
+        out.resize(end, 0);
+        let mut taken = 0;
         if count > 0 {
             let modes = take(&mut src, 1).ok_or(BAD)?;
             if modes & 3 != 0 {
@@ -518,21 +547,29 @@ impl Decoder {
             let mut so = b.bits(to.log) as usize;
             let mut sm = b.bits(tm.log) as usize;
             for i in 0..count {
-                let (l, o, m) = (tl.states[sl], to.states[so], tm.states[sm]);
-                let code = u32::from(o.symbol);
+                let (l, o, m) = (
+                    tl.states[sl & 511],
+                    to.states[so & 511],
+                    tm.states[sm & 511],
+                );
+                b.fill();
+                let code = u32::from(o.symbol) & 31;
                 let v = (1usize << code) + b.bits(code) as usize;
                 let (base, n) = MATCHES[usize::from(m.symbol)];
                 let (base2, n2) = LITERALS[usize::from(l.symbol)];
-                let both = b.bits(u32::from(n + n2));
-                let ml = base as usize + (both >> n2) as usize;
-                let ll = base2 as usize + (both & ((1 << n2) - 1)) as usize;
+                if code + u32::from(n + n2) > 56 {
+                    b.fill();
+                }
+                let ml = base as usize + b.bits(n.into()) as usize;
+                let ll = base2 as usize + b.bits(n2.into()) as usize;
                 if i + 1 < count {
-                    let n = u32::from(l.bits + m.bits + o.bits);
-                    let v = b.bits(n);
-                    let low = |v: u64, n: u8| (v & ((1 << n) - 1)) as usize;
-                    sl = usize::from(l.next) + low(v >> (m.bits + o.bits), l.bits);
-                    sm = usize::from(m.next) + low(v >> o.bits, m.bits);
-                    so = usize::from(o.next) + low(v, o.bits);
+                    // Up to 26 bits for the states.
+                    if code + u32::from(n + n2) > 30 {
+                        b.fill();
+                    }
+                    sl = usize::from(l.next) + b.bits(l.bits.into()) as usize;
+                    sm = usize::from(m.next) + b.bits(m.bits.into()) as usize;
+                    so = usize::from(o.next) + b.bits(o.bits.into()) as usize;
                 }
                 let r = &mut self.recent;
                 let back = if v > 3 {
@@ -549,16 +586,17 @@ impl Decoder {
                     }
                     back
                 };
-                let (now, rest) = lit.split_at_checked(ll).ok_or(BAD)?;
-                lit = rest;
-                if ll + ml > end - out.len() {
+                if ll > lit.len() - taken || ll + ml > end - at {
                     return Err(BAD);
                 }
-                out.extend_from_slice(now);
-                if back == 0 || back > out.len() - start {
+                put(out, at, lit, taken, ll);
+                taken += ll;
+                at += ll;
+                if back == 0 || back > at - start {
                     return Err(BAD);
                 }
-                repeat(out, back, ml);
+                repeat(out, at, back, ml);
+                at += ml;
             }
             if b.at != 0 {
                 return Err(BAD);
@@ -566,39 +604,89 @@ impl Decoder {
         } else if !src.is_empty() {
             return Err(BAD);
         }
-        if lit.len() > end - out.len() {
+        let lit = &lit[taken..];
+        if lit.len() > end - at {
             return Err(BAD);
         }
-        out.extend_from_slice(lit);
+        out[at..at + lit.len()].copy_from_slice(lit);
+        out.truncate(at + lit.len());
         Ok(())
     }
 }
 
-/// Decodes a stream of literals with codes of up to `bits` bits.
-fn decode(codes: &[[u8; 2]], bits: u32, src: &[u8], dst: &mut [u8]) -> Result<()> {
-    let mut b = Back::new(src)?;
-    let mask = codes.len() - 1;
-    let (fours, rest) = dst.as_chunks_mut::<4>();
-    for d in fours {
-        // The next 44 bits, the first at the top.
-        let w = b.peek(b.at - 44, 44);
-        let mut have = 44;
+/// Decodes a stream of literals.
+fn one(codes: &[u16; CODES], b: &mut Back<'_>, dst: &mut [u8]) -> Result<()> {
+    for d in dst.chunks_mut(5) {
+        b.fill();
         for d in d {
-            let [s, n] = codes[(w >> (have - bits)) as usize & mask];
-            *d = s;
-            have -= u32::from(n);
+            let e = codes[(b.next >> SHIFT) as usize];
+            *d = (e >> 8) as u8;
+            b.bits(u32::from(e & 63));
         }
-        b.at -= i64::from(44 - have);
-    }
-    for d in rest {
-        let [s, n] = codes[b.peek(b.at - i64::from(bits), bits) as usize & mask];
-        *d = s;
-        b.at -= i64::from(n);
     }
     if b.at == 0 {
         Ok(())
     } else {
         Err(BAD)
+    }
+}
+
+/// The literal whose code is at the top of `w`, which it leaves.
+#[inline(always)]
+fn next(codes: &[u16; CODES], w: &mut u64, d: &mut u8) {
+    let e = codes[(*w >> SHIFT) as usize];
+    // The symbol is above the bits that count.
+    *w = w.wrapping_shl(e.into());
+    *d = (e >> 8) as u8;
+}
+
+/// Decodes what it can of four streams side by side, which a processor
+/// does at the same time.
+fn four(codes: &[u16; CODES], s: &mut [Back<'_>; 4], dst: &mut [&mut [u8]; 4]) {
+    let mut n = usize::MAX;
+    for (s, d) in s.iter().zip(&*dst) {
+        // Each step takes up to 55 bits.
+        n = n.min(d.len() / 5).min((s.at.max(64) - 64) as usize / 55);
+    }
+    {
+        let [a, b, c, d] = &mut *dst;
+        let all = a.as_chunks_mut::<5>().0[..n]
+            .iter_mut()
+            .zip(&mut b.as_chunks_mut::<5>().0[..n])
+            .zip(&mut c.as_chunks_mut::<5>().0[..n])
+            .zip(&mut d.as_chunks_mut::<5>().0[..n]);
+        let mut at = s.each_ref().map(|s| s.at as usize);
+        let src = s.each_ref().map(|s| s.b);
+        // The bit under those that are ready tells how many were taken.
+        let load = |src: &[u8], at: usize| {
+            let mut b = [0; 8];
+            b.copy_from_slice(&src[(at >> 3) - 7..][..8]);
+            u64::from_le_bytes(b) << (8 - (at & 7)) | 1
+        };
+        let [mut p, mut q, mut r, mut t] = at;
+        for (((a, b), c), d) in all {
+            let mut w = load(src[0], p);
+            let mut x = load(src[1], q);
+            let mut y = load(src[2], r);
+            let mut z = load(src[3], t);
+            for i in 0..5 {
+                next(codes, &mut w, &mut a[i]);
+                next(codes, &mut x, &mut b[i]);
+                next(codes, &mut y, &mut c[i]);
+                next(codes, &mut z, &mut d[i]);
+            }
+            p -= w.trailing_zeros() as usize;
+            q -= x.trailing_zeros() as usize;
+            r -= y.trailing_zeros() as usize;
+            t -= z.trailing_zeros() as usize;
+        }
+        at = [p, q, r, t];
+        for (s, at) in s.iter_mut().zip(at) {
+            s.at = at.cast_signed() as i64;
+        }
+    }
+    for d in dst {
+        *d = &mut std::mem::take(d)[5 * n..];
     }
 }
 

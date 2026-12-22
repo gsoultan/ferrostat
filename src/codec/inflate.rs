@@ -82,10 +82,11 @@ impl<R: Read> Bits<R> {
         self.take(n)
     }
 
-    /// Appends up to `n` of the next whole bytes to `out`: at least one.
-    fn bytes(&mut self, n: usize, out: &mut Vec<u8>) -> Result<usize> {
+    /// Copies the next whole bytes to `out`, as many as fit or fewer: at
+    /// least one.
+    fn bytes(&mut self, out: &mut [u8]) -> Result<usize> {
         if self.have > 0 {
-            out.push(self.take(8)? as u8);
+            out[0] = self.take(8)? as u8;
             return Ok(1);
         }
         if self.at == self.len && !self.more()? {
@@ -93,8 +94,8 @@ impl<R: Read> Bits<R> {
         }
         // Bits of the bytes that come next may be there already.
         self.word = 0;
-        let n = n.min(self.len - self.at);
-        out.extend_from_slice(&self.buf[self.at..self.at + n]);
+        let n = out.len().min(self.len - self.at);
+        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
         self.at += n;
         Ok(n)
     }
@@ -228,6 +229,7 @@ pub struct Gunzip<R> {
     first: bool,
     /// The last of what was handed out, and what was not yet.
     out: Vec<u8>,
+    len: usize,
     given: usize,
     crc: u32,
     size: u32,
@@ -281,6 +283,7 @@ impl<R: Read> Gunzip<R> {
             last: false,
             first: true,
             out: Vec::new(),
+            len: 0,
             given: 0,
             crc: 0,
             size: 0,
@@ -330,7 +333,7 @@ impl<R: Read> Gunzip<R> {
         }
         (self.crc, self.size) = (0, 0);
         // A member's matches do not reach into the last one.
-        self.out.clear();
+        self.len = 0;
         self.given = 0;
         self.state = State::Block;
         Ok(())
@@ -402,18 +405,29 @@ impl<R: Read> Gunzip<R> {
 
     /// Decodes symbols until the block ends or `end` bytes are there.
     fn coded(&mut self, end: usize) -> Result<()> {
-        let (b, out) = (&mut self.bits, &mut self.out);
+        let (b, out) = (&mut self.bits, &mut self.out[..]);
+        let mut len = self.len;
         let [lit, dist] = &*self.codes;
-        while out.len() < end {
+        while len < end {
             b.fill()?;
             let mut s = lit.next(b)?;
             if s < 256 {
-                out.push(s as u8);
+                out[len] = s as u8;
+                len += 1;
                 // Two more fit in what is ready.
                 s = lit.next(b)?;
                 if s < 256 {
-                    out.push(s as u8);
-                    continue;
+                    out[len] = s as u8;
+                    len += 1;
+                    if b.have < LONGEST as u32 {
+                        continue;
+                    }
+                    s = lit.next(b)?;
+                    if s < 256 {
+                        out[len] = s as u8;
+                        len += 1;
+                        continue;
+                    }
                 }
                 b.fill()?;
             }
@@ -423,32 +437,36 @@ impl<R: Read> Gunzip<R> {
                 } else {
                     State::Block
                 };
-                return Ok(());
+                break;
             }
             let &(v, n) = LENGTHS.get(s - 257).ok_or_else(bad)?;
-            let len = usize::from(v) + b.take(u32::from(n))? as usize;
+            let run = usize::from(v) + b.take(u32::from(n))? as usize;
             let &(v, n) = DISTANCES.get(dist.next(b)?).ok_or_else(bad)?;
             let back = usize::from(v) + b.take(u32::from(n))? as usize;
-            if back > out.len() {
+            if back > len {
                 return Err(bad());
             }
-            repeat(out, back, len);
+            repeat(out, len, back, run);
+            len += run;
         }
+        self.len = len;
         Ok(())
     }
 
     /// Decodes until there is something to hand out, or the end.
     fn decode(&mut self) -> Result<()> {
-        if self.out.len() > WINDOW {
-            let keep = self.out.len() - WINDOW;
-            self.out.copy_within(keep.., 0);
-            self.out.truncate(WINDOW);
+        if self.len > WINDOW {
+            self.out.copy_within(self.len - WINDOW..self.len, 0);
+            self.len = WINDOW;
         }
-        self.given = self.out.len();
-        if self.out.capacity() == 0 {
-            self.out.try_reserve_exact(WINDOW + AHEAD + 512)?;
+        self.given = self.len;
+        if self.out.is_empty() {
+            // The last match may go past what is asked for.
+            let size = WINDOW + AHEAD + 512;
+            self.out.try_reserve_exact(size)?;
+            self.out.resize(size, 0);
         }
-        while self.given == self.out.len() && self.state != State::End {
+        while self.given == self.len && self.state != State::End {
             match self.state {
                 State::Header => self.header()?,
                 State::Block => self.block()?,
@@ -462,7 +480,9 @@ impl<R: Read> Gunzip<R> {
                         };
                         continue;
                     }
-                    let n = self.bits.bytes(left.min(AHEAD), &mut self.out)?;
+                    let to = &mut self.out[self.len..][..left.min(AHEAD)];
+                    let n = self.bits.bytes(to)?;
+                    self.len += n;
                     self.state = State::Stored(left - n);
                 }
                 State::Trailer => {
@@ -476,7 +496,7 @@ impl<R: Read> Gunzip<R> {
                 State::Failed => return Err(bad()),
             }
         }
-        let new = &self.out[self.given..];
+        let new = &self.out[self.given..self.len];
         self.crc = crc32(self.crc, new);
         self.size = self.size.wrapping_add(new.len() as u32);
         Ok(())
@@ -488,15 +508,15 @@ impl<R: Read> Read for Gunzip<R> {
         if dst.is_empty() {
             return Ok(0);
         }
-        if self.given == self.out.len() {
+        if self.given == self.len {
             if let Err(e) = self.decode() {
                 // What it began is not handed out.
-                self.out.truncate(self.given);
+                self.len = self.given;
                 self.state = State::Failed;
                 return Err(e);
             }
         }
-        let n = dst.len().min(self.out.len() - self.given);
+        let n = dst.len().min(self.len - self.given);
         dst[..n].copy_from_slice(&self.out[self.given..self.given + n]);
         self.given += n;
         Ok(n)

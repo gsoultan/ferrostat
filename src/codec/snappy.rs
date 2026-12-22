@@ -1,4 +1,4 @@
-use super::{repeat, room, word, LARGE};
+use super::{put, repeat, room, word, LARGE};
 use crate::error::{Result, StatError};
 
 const BAD: StatError = StatError::InvalidParameter("malformed Snappy data");
@@ -33,7 +33,16 @@ pub fn snappy(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> {
     }
     room(out, size)?;
     let start = out.len();
-    let end = start + size;
+    out.resize(start + size, 0);
+    let r = decode(&src[at..], &mut out[start..]);
+    if r.is_err() {
+        out.truncate(start);
+    }
+    r
+}
+
+fn decode(src: &[u8], out: &mut [u8]) -> Result<()> {
+    let (mut at, mut to) = (0, 0);
     while at < src.len() {
         let tag = src[at];
         at += 1;
@@ -45,13 +54,12 @@ pub fn snappy(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> {
                 len = ((next & (u64::MAX >> (64 - 8 * n))) as usize).saturating_add(1);
                 at += n;
             }
-            let lit = src
-                .get(at..)
-                .and_then(|s| s.get(..len))
-                .filter(|_| len <= end - out.len())
-                .ok_or(BAD)?;
-            out.extend_from_slice(lit);
+            if at > src.len() || len > src.len() - at || len > out.len() - to {
+                return Err(BAD);
+            }
+            put(out, to, src, at, len);
             at += len;
+            to += len;
             continue;
         }
         let (len, back, n) = match tag & 3 {
@@ -64,12 +72,13 @@ pub fn snappy(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> {
             _ => (usize::from(tag >> 2) + 1, (next & 0xffff_ffff) as usize, 4),
         };
         at += n;
-        if at > src.len() || back == 0 || back > out.len() - start || len > end - out.len() {
+        if at > src.len() || back == 0 || back > to || len > out.len() - to {
             return Err(BAD);
         }
-        repeat(out, back, len);
+        repeat(out, to, back, len);
+        to += len;
     }
-    if out.len() == end {
+    if to == out.len() {
         Ok(())
     } else {
         Err(BAD)

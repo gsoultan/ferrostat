@@ -53,20 +53,54 @@ pub(crate) fn room(out: &mut Vec<u8>, n: usize) -> Result<()> {
     out.try_reserve(n).map_err(|_| MEMORY)
 }
 
-/// Appends `len` bytes, each a copy of the one `back` before it.
-#[inline]
-fn repeat(out: &mut Vec<u8>, back: usize, len: usize) {
-    let from = out.len() - back;
-    if back >= len {
-        out.extend_from_within(from..from + len);
+/// Copies `len` bytes of `src` from `at` on to `out[to..]`. There must be
+/// room; a few of the bytes after it may change.
+#[inline(always)]
+fn put(out: &mut [u8], to: usize, src: &[u8], at: usize, len: usize) {
+    if len <= 16 {
+        // Copies of a fixed size are cheap.
+        let s = src.get(at..).and_then(|s| s.first_chunk::<16>());
+        let d = out.get_mut(to..).and_then(|d| d.first_chunk_mut::<16>());
+        if let (Some(s), Some(d)) = (s, d) {
+            *d = *s;
+            return;
+        }
+    }
+    out[to..to + len].copy_from_slice(&src[at..at + len]);
+}
+
+/// Writes `len` bytes to `out[to..]`, each a copy of the one `back` before
+/// it. There must be room; a few of the bytes after it may change.
+#[inline(always)]
+fn repeat(out: &mut [u8], to: usize, back: usize, len: usize) {
+    let from = to - back;
+    if back >= 16 && len <= 64 && to + 64 <= out.len() {
+        let mut i = 0;
+        while i < len {
+            let mut t = [0u8; 16];
+            t.copy_from_slice(&out[from + i..from + i + 16]);
+            out[to + i..to + i + 16].copy_from_slice(&t);
+            i += 16;
+        }
         return;
     }
-    let mut left = len;
-    while left > 0 {
+    repeat_long(out, to, back, len);
+}
+
+#[inline(never)]
+fn repeat_long(out: &mut [u8], to: usize, back: usize, len: usize) {
+    let from = to - back;
+    if back == 1 {
+        let v = out[from];
+        out[to..to + len].fill(v);
+        return;
+    }
+    let mut done = 0;
+    while done < len {
         // What is there repeats itself, so ever longer runs do.
-        let n = left.min(out.len() - from);
-        out.extend_from_within(from..from + n);
-        left -= n;
+        let n = (len - done).min(back + done);
+        out.copy_within(from..from + n, to + done);
+        done += n;
     }
 }
 
