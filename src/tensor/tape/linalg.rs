@@ -82,16 +82,6 @@ fn tr(a: &[f64], m: usize, n: usize, out: &mut [f64]) {
     }
 }
 
-/// Runs `f(bi, block)` on each `per`-long block of `w`, one per matrix,
-/// in parallel when `work` (flops per matrix) is large enough.
-fn each_matrix(w: &mut [f64], per: usize, work: usize, f: impl Fn(usize, &mut [f64]) + Sync) {
-    crate::ml::par::rows(w, per, work, |first, block| {
-        for (j, c) in block.chunks_exact_mut(per).enumerate() {
-            f(first + j, c);
-        }
-    });
-}
-
 /// `d = s` converted to `f64`.
 fn widen<T: Float>(d: &mut [f64], s: &[T]) {
     d.iter_mut().zip(s).for_each(|(d, &s)| *d = s.to_f64());
@@ -194,12 +184,12 @@ impl<T: Float> Tape<T> {
             .map_err(|_| bad("allocation too large"))?;
         self.store.resize(at + total, 0.0);
         let x = self.nodes[a].value.data();
-        each_matrix(&mut self.store[at..], per, n * n * n, |bi, blk| {
+        dense::matrices(&mut self.store[at..], per, n * n * n, |bi, blk, par| {
             let o = off(bi);
             let (lu, rest) = blk.split_at_mut(n * n);
             let (perm, sign) = rest.split_at_mut(n);
             widen(lu, &x[o..o + n * n]);
-            sign[0] = dense::lu(lu, n, perm);
+            sign[0] = dense::lu(lu, n, perm, par);
         });
         Ok(at)
     }
@@ -226,14 +216,16 @@ impl<T: Float> Tape<T> {
         let lper = lu_per(n);
         {
             let (xb, store) = (self.nodes[b.0].value.data(), &self.store[at..]);
-            each_matrix(&mut w[..nb * per], per, 2 * n * n * k, |bi, blk| {
+            dense::matrices(&mut w[..nb * per], per, 2 * n * n * k, |bi, blk, par| {
                 let (x, rest) = blk.split_at_mut(n * k);
                 let (tmp, st) = rest.split_at_mut(n * k);
                 let ob = md.offsets(bi).1;
                 widen(x, &xb[ob..ob + n * k]);
                 let (lu, rest) = store[bi * lper..(bi + 1) * lper].split_at(n * n);
                 let perm = &rest[..n];
-                st[0] = f64::from(u8::from(dense::lu_solve(lu, perm, n, x, k, tmp).is_err()));
+                st[0] = f64::from(u8::from(
+                    dense::lu_solve(lu, perm, n, x, k, tmp, par).is_err(),
+                ));
             });
         }
         let ok = narrow(&w, nb, per, n * k, &mut out);
@@ -265,14 +257,14 @@ impl<T: Float> Tape<T> {
         let mut w = self.blocks_buf(nb, per)?;
         {
             let (xa, xb) = (self.data(a.0), self.data(b.0));
-            each_matrix(&mut w[..nb * per], per, n * n * k, |bi, blk| {
+            dense::matrices(&mut w[..nb * per], per, n * n * k, |bi, blk, par| {
                 let (x, rest) = blk.split_at_mut(n * k);
                 let (am, st) = rest.split_at_mut(n * n);
                 let (oa, ob) = md.offsets(bi);
                 widen(am, &xa[oa..oa + n * n]);
                 widen(x, &xb[ob..ob + n * k]);
                 st[0] = f64::from(u8::from(
-                    dense::tri_solve(am, n, x, k, upper, false).is_err(),
+                    dense::tri_solve(am, n, x, k, upper, false, par).is_err(),
                 ));
             });
         }
@@ -308,11 +300,16 @@ impl<T: Float> Tape<T> {
         let mut w = self.blocks_buf(nb, per)?;
         {
             let x = self.data(a.0);
-            each_matrix(&mut w[..nb * per], per, n * n * n / 3 + 1, |bi, blk| {
-                let (l, st) = blk.split_at_mut(n * n);
-                widen(l, &x[bi * n * n..(bi + 1) * n * n]);
-                st[0] = f64::from(u8::from(dense::cholesky(l, n).is_err()));
-            });
+            dense::matrices(
+                &mut w[..nb * per],
+                per,
+                n * n * n / 3 + 1,
+                |bi, blk, par| {
+                    let (l, st) = blk.split_at_mut(n * n);
+                    widen(l, &x[bi * n * n..(bi + 1) * n * n]);
+                    st[0] = f64::from(u8::from(dense::cholesky(l, n, par).is_err()));
+                },
+            );
         }
         let ok = narrow(&w, nb, per, n * n, &mut out);
         self.wide = w;
@@ -335,15 +332,17 @@ impl<T: Float> Tape<T> {
         let mut w = self.blocks_buf(nb, per)?;
         {
             let x = self.data(a.0);
-            each_matrix(&mut w[..nb * per], per, 3 * n * n * n, |bi, blk| {
+            dense::matrices(&mut w[..nb * per], per, 3 * n * n * n, |bi, blk, par| {
                 let (y, rest) = blk.split_at_mut(n * n);
                 let (lu, rest) = rest.split_at_mut(n * n);
                 let (tmp, rest) = rest.split_at_mut(n * n);
                 let (perm, st) = rest.split_at_mut(n);
                 widen(lu, &x[bi * n * n..(bi + 1) * n * n]);
-                dense::lu(lu, n, perm);
+                dense::lu(lu, n, perm, par);
                 identity(y, n);
-                st[0] = f64::from(u8::from(dense::lu_solve(lu, perm, n, y, n, tmp).is_err()));
+                st[0] = f64::from(u8::from(
+                    dense::lu_solve(lu, perm, n, y, n, tmp, par).is_err(),
+                ));
             });
         }
         let ok = narrow(&w, nb, per, n * n, &mut out);
@@ -454,18 +453,23 @@ impl<T: Float> Tape<T> {
         let mut w = self.blocks_buf(nb, per)?;
         {
             let x = self.data(a.0);
-            each_matrix(&mut w[..nb * per], per.max(1), 4 * m * n * k, |bi, blk| {
-                let (qt, rest) = blk.split_at_mut(k * m);
-                let (r, rest) = rest.split_at_mut(k * n);
-                let (cols, tau) = rest.split_at_mut(n * m);
-                let src = &x[bi * m * n..(bi + 1) * m * n];
-                for i in 0..m {
-                    for j in 0..n {
-                        cols[j * m + i] = src[i * n + j].to_f64();
+            dense::matrices(
+                &mut w[..nb * per],
+                per.max(1),
+                4 * m * n * k,
+                |bi, blk, par| {
+                    let (qt, rest) = blk.split_at_mut(k * m);
+                    let (r, rest) = rest.split_at_mut(k * n);
+                    let (cols, tau) = rest.split_at_mut(n * m);
+                    let src = &x[bi * m * n..(bi + 1) * m * n];
+                    for i in 0..m {
+                        for j in 0..n {
+                            cols[j * m + i] = src[i * n + j].to_f64();
+                        }
                     }
-                }
-                dense::qr(cols, m, n, qt, r, tau);
-            });
+                    dense::qr(cols, m, n, qt, r, tau, par);
+                },
+            );
             for bi in 0..nb {
                 let blk = &w[bi * per..(bi + 1) * per];
                 let q = &mut out[bi * m * k..(bi + 1) * m * k];
@@ -511,13 +515,18 @@ impl<T: Float> Tape<T> {
         let mut w = self.wide_buf(nb.checked_mul(per).ok_or_else(|| bad("matrix too large"))?)?;
         {
             let x = self.data(a.0);
-            each_matrix(&mut w[..nb * per], per.max(1), 10 * n * n * n, |bi, blk| {
-                let (ev, rest) = blk.split_at_mut(n);
-                let (vt, rest) = rest.split_at_mut(n * n);
-                let (am, e) = rest.split_at_mut(n * n);
-                widen(am, &x[bi * n * n..(bi + 1) * n * n]);
-                dense::eigh(am, n, ev, vt, e);
-            });
+            dense::matrices(
+                &mut w[..nb * per],
+                per.max(1),
+                10 * n * n * n,
+                |bi, blk, par| {
+                    let (ev, rest) = blk.split_at_mut(n);
+                    let (vt, rest) = rest.split_at_mut(n * n);
+                    let (am, e) = rest.split_at_mut(n * n);
+                    widen(am, &x[bi * n * n..(bi + 1) * n * n]);
+                    dense::eigh(am, n, ev, vt, e, par);
+                },
+            );
             for bi in 0..nb {
                 let blk = &w[bi * per..(bi + 1) * per];
                 for (o, &e) in out[bi * n..(bi + 1) * n].iter_mut().zip(&blk[..n]) {
@@ -549,8 +558,8 @@ impl<T: Float> Tape<T> {
     /// The reduced singular value decomposition `A = U·diag(S)·Vh` of
     /// each matrix of `a` (`[…, m, n]`, PyTorch's `linalg.svd(…,
     /// full_matrices = False)`): `U` (`[…, m, k]`), `S` (`[…, k]`,
-    /// descending) and `Vh` (`[…, k, n]`), `k = min(m, n)`, by one-sided
-    /// Jacobi rotations. Each left singular vector's first element at
+    /// descending) and `Vh` (`[…, k, n]`), `k = min(m, n)`, by
+    /// bidiagonalization. Each left singular vector's first element at
     /// least half its largest is positive, its right one following.
     pub fn svd(&mut self, a: Var) -> Result<(Var, Var, Var)> {
         no_dual::<T>()?;
@@ -572,16 +581,16 @@ impl<T: Float> Tape<T> {
         let tall = m >= n;
         {
             let x = self.data(a.0);
-            each_matrix(
+            dense::matrices(
                 &mut w[..nb * per],
                 per.max(1),
                 20 * big * k * k,
-                |bi, blk| {
+                |bi, blk, par| {
                     let (s, rest) = blk.split_at_mut(k);
                     let (ut, rest) = rest.split_at_mut(k * big);
                     let (vt, rest) = rest.split_at_mut(k * k);
                     let (cols, rest) = rest.split_at_mut(k * big);
-                    let (e, work) = rest.split_at_mut(k);
+                    let e = &mut rest[..k];
                     let src = &x[bi * m * n..(bi + 1) * m * n];
                     // The tall matrix is A (m ≥ n) or Aᵀ; its columns are the
                     // rows of Aᵀ or of A.
@@ -594,7 +603,7 @@ impl<T: Float> Tape<T> {
                     } else {
                         widen(cols, src);
                     }
-                    dense::svd_tall(cols, big, k, s, ut, vt, e, work);
+                    dense::svd_tall(cols, big, k, s, ut, vt, e, par);
                     // Left vectors of A: rows of ut (tall) or of vt (wide);
                     // each right one follows its left one.
                     for c in 0..k {
@@ -670,20 +679,25 @@ impl<T: Float> Tape<T> {
                 let mut w = self.blocks_buf(nb, per)?;
                 {
                     let y = self.data(i);
-                    each_matrix(&mut w[..nb * per], per.max(1), 4 * n * n * n, |bi, blk| {
-                        let (ga, rest) = blk.split_at_mut(n * n);
-                        let (yy, rest) = rest.split_at_mut(n * n);
-                        let (gy, rest) = rest.split_at_mut(n * n);
-                        let (m, st) = rest.split_at_mut(n * n);
-                        st[0] = 0.0;
-                        let r = bi * n * n..(bi + 1) * n * n;
-                        widen(yy, &y[r.clone()]);
-                        widen(gy, &dy[r]);
-                        // −Yᵀ·(gY·Yᵀ).
-                        mm_nt(gy, yy, m, n, n, n);
-                        mm_tn(yy, m, ga, n, n, n);
-                        ga.iter_mut().for_each(|x| *x = -*x);
-                    });
+                    dense::matrices(
+                        &mut w[..nb * per],
+                        per.max(1),
+                        4 * n * n * n,
+                        |bi, blk, _| {
+                            let (ga, rest) = blk.split_at_mut(n * n);
+                            let (yy, rest) = rest.split_at_mut(n * n);
+                            let (gy, rest) = rest.split_at_mut(n * n);
+                            let (m, st) = rest.split_at_mut(n * n);
+                            st[0] = 0.0;
+                            let r = bi * n * n..(bi + 1) * n * n;
+                            widen(yy, &y[r.clone()]);
+                            widen(gy, &dy[r]);
+                            // −Yᵀ·(gY·Yᵀ).
+                            mm_nt(gy, yy, m, n, n, n);
+                            mm_tn(yy, m, ga, n, n, n);
+                            ga.iter_mut().for_each(|x| *x = -*x);
+                        },
+                    );
                 }
                 narrow(&w, nb, per, n * n, &mut g);
                 self.wide = w;
@@ -728,7 +742,7 @@ impl<T: Float> Tape<T> {
             let lper = lu_per(n);
             let store = &self.store[at..];
             let y = det.map(|d| self.data(d));
-            each_matrix(&mut w[..nb * per], per, 2 * n * n * n, |bi, blk| {
+            dense::matrices(&mut w[..nb * per], per, 2 * n * n * n, |bi, blk, par| {
                 let (z, rest) = blk.split_at_mut(n * n);
                 let (tmp, st) = rest.split_at_mut(n * n);
                 let mut sc = dy[off + bi].to_f64();
@@ -737,7 +751,7 @@ impl<T: Float> Tape<T> {
                 }
                 identity(z, n);
                 let (lu, rest) = store[bi * lper..(bi + 1) * lper].split_at(n * n);
-                let failed = dense::lu_solve_t(lu, &rest[..n], n, z, n, tmp).is_err();
+                let failed = dense::lu_solve_t(lu, &rest[..n], n, z, n, tmp, par).is_err();
                 st[0] = f64::from(u8::from(failed));
                 z.iter_mut().for_each(|v| *v *= sc);
             });
@@ -766,11 +780,11 @@ impl<T: Float> Tape<T> {
         {
             let lper = lu_per(n);
             let (x, store) = (self.nodes[i].value.data(), &self.store[at..]);
-            each_matrix(
+            dense::matrices(
                 &mut w[..nb * per],
                 per,
                 2 * n * n * k + n * n * k,
-                |bi, blk| {
+                |bi, blk, par| {
                     let (gbb, rest) = blk.split_at_mut(n * k);
                     let (gab, rest) = rest.split_at_mut(n * n);
                     let (xx, rest) = rest.split_at_mut(n * k);
@@ -780,7 +794,7 @@ impl<T: Float> Tape<T> {
                     // gB = A⁻ᵀ·gX; gA = −gB·Xᵀ.
                     let (lu, rest) = store[bi * lper..(bi + 1) * lper].split_at(n * n);
                     st[0] = f64::from(u8::from(
-                        dense::lu_solve_t(lu, &rest[..n], n, gbb, k, tmp).is_err(),
+                        dense::lu_solve_t(lu, &rest[..n], n, gbb, k, tmp, par).is_err(),
                     ));
                     mm_nt(gbb, xx, gab, n, n, k);
                 },
@@ -828,7 +842,7 @@ impl<T: Float> Tape<T> {
         let mut w = self.blocks_buf(nb, per)?;
         {
             let (xa, x) = (self.data(a), self.data(i));
-            each_matrix(&mut w[..nb * per], per, 2 * n * n * k, |bi, blk| {
+            dense::matrices(&mut w[..nb * per], per, 2 * n * n * k, |bi, blk, par| {
                 let (gbb, rest) = blk.split_at_mut(n * k);
                 let (gab, rest) = rest.split_at_mut(n * n);
                 let (am, rest) = rest.split_at_mut(n * n);
@@ -838,7 +852,7 @@ impl<T: Float> Tape<T> {
                 widen(gbb, &dy[bi * n * k..(bi + 1) * n * k]);
                 widen(xx, &x[bi * n * k..(bi + 1) * n * k]);
                 st[0] = f64::from(u8::from(
-                    dense::tri_solve(am, n, gbb, k, upper, true).is_err(),
+                    dense::tri_solve(am, n, gbb, k, upper, true, par).is_err(),
                 ));
                 mm_nt(gbb, xx, gab, n, n, k);
                 // Only the triangle that was read.
@@ -884,7 +898,7 @@ impl<T: Float> Tape<T> {
         let mut w = self.blocks_buf(nb, per)?;
         let ok = {
             let lv = self.data(i);
-            each_matrix(&mut w[..nb * per], per, 3 * n * n * n, |bi, blk| {
+            dense::matrices(&mut w[..nb * per], per, 3 * n * n * n, |bi, blk, par| {
                 let (x, rest) = blk.split_at_mut(n * n);
                 let (l, rest) = rest.split_at_mut(n * n);
                 let (gl, rest) = rest.split_at_mut(n * n);
@@ -902,9 +916,9 @@ impl<T: Float> Tape<T> {
                     }
                 }
                 // G = L⁻ᵀ·S·L⁻¹: X = L⁻ᵀ·S, then G = L⁻ᵀ·Xᵀ.
-                let mut failed = dense::tri_solve(l, n, s, n, false, true).is_err();
+                let mut failed = dense::tri_solve(l, n, s, n, false, true, par).is_err();
                 tr(s, n, n, x);
-                failed |= dense::tri_solve(l, n, x, n, false, true).is_err();
+                failed |= dense::tri_solve(l, n, x, n, false, true, par).is_err();
                 st[0] = f64::from(u8::from(failed));
             });
             narrow(&w, nb, per, n * n, &mut g)
@@ -929,7 +943,7 @@ impl<T: Float> Tape<T> {
         let mut w = self.blocks_buf(nb, per)?;
         let ok = {
             let (f, x) = (self.data(i), self.data(a));
-            each_matrix(&mut w[..nb * per], per, 6 * m * n * k, |bi, blk| {
+            dense::matrices(&mut w[..nb * per], per, 6 * m * n * k, |bi, blk, _| {
                 let (ga, rest) = blk.split_at_mut(m * n);
                 let (q, rest) = rest.split_at_mut(m * k);
                 let (gq, rest) = rest.split_at_mut(m * k);
@@ -1013,35 +1027,40 @@ impl<T: Float> Tape<T> {
         let mut w = self.wide_buf(nb.checked_mul(per).ok_or_else(|| bad("matrix too large"))?)?;
         {
             let f = self.data(i);
-            each_matrix(&mut w[..nb * per], per.max(1), 6 * n * n * n, |bi, blk| {
-                let (ga, rest) = blk.split_at_mut(n * n);
-                let (v, rest) = rest.split_at_mut(n * n);
-                let (gv, rest) = rest.split_at_mut(n * n);
-                let (inner, rest) = rest.split_at_mut(n * n);
-                let (tmp, rest) = rest.split_at_mut(n * n);
-                let (ev, gw) = rest.split_at_mut(n);
-                widen(ev, &f[bi * n..(bi + 1) * n]);
-                widen(gw, &dy[bi * n..(bi + 1) * n]);
-                let at = nb * n + bi * n * n;
-                widen(v, &f[at..at + n * n]);
-                widen(gv, &dy[at..at + n * n]);
-                // inner = diag(gw) + (Vᵀ·gV)_pq / (w_q − w_p) off the diagonal.
-                mm_tn(v, gv, inner, n, n, n);
-                for p in 0..n {
-                    for q in 0..n {
-                        let x = &mut inner[p * n + q];
-                        *x = if p == q { gw[p] } else { *x / (ev[q] - ev[p]) };
+            dense::matrices(
+                &mut w[..nb * per],
+                per.max(1),
+                6 * n * n * n,
+                |bi, blk, _| {
+                    let (ga, rest) = blk.split_at_mut(n * n);
+                    let (v, rest) = rest.split_at_mut(n * n);
+                    let (gv, rest) = rest.split_at_mut(n * n);
+                    let (inner, rest) = rest.split_at_mut(n * n);
+                    let (tmp, rest) = rest.split_at_mut(n * n);
+                    let (ev, gw) = rest.split_at_mut(n);
+                    widen(ev, &f[bi * n..(bi + 1) * n]);
+                    widen(gw, &dy[bi * n..(bi + 1) * n]);
+                    let at = nb * n + bi * n * n;
+                    widen(v, &f[at..at + n * n]);
+                    widen(gv, &dy[at..at + n * n]);
+                    // inner = diag(gw) + (Vᵀ·gV)_pq / (w_q − w_p) off the diagonal.
+                    mm_tn(v, gv, inner, n, n, n);
+                    for p in 0..n {
+                        for q in 0..n {
+                            let x = &mut inner[p * n + q];
+                            *x = if p == q { gw[p] } else { *x / (ev[q] - ev[p]) };
+                        }
                     }
-                }
-                // G = V·inner·Vᵀ, symmetrized.
-                mm(v, inner, tmp, n, n, n);
-                mm_nt(tmp, v, inner, n, n, n);
-                for p in 0..n {
-                    for q in 0..n {
-                        ga[p * n + q] = 0.5 * (inner[p * n + q] + inner[q * n + p]);
+                    // G = V·inner·Vᵀ, symmetrized.
+                    mm(v, inner, tmp, n, n, n);
+                    mm_nt(tmp, v, inner, n, n, n);
+                    for p in 0..n {
+                        for q in 0..n {
+                            ga[p * n + q] = 0.5 * (inner[p * n + q] + inner[q * n + p]);
+                        }
                     }
-                }
-            });
+                },
+            );
             for bi in 0..nb {
                 for (o, &e) in g[bi * n * n..(bi + 1) * n * n]
                     .iter_mut()
@@ -1067,11 +1086,11 @@ impl<T: Float> Tape<T> {
         let mut w = self.wide_buf(nb.checked_mul(per).ok_or_else(|| bad("matrix too large"))?)?;
         {
             let f = self.data(i);
-            each_matrix(
+            dense::matrices(
                 &mut w[..nb * per],
                 per.max(1),
                 8 * m.max(n) * m.max(n) * k,
-                |bi, blk| {
+                |bi, blk, _| {
                     let (ga, rest) = blk.split_at_mut(m * n);
                     let (u, rest) = rest.split_at_mut(m * k);
                     let (gu, rest) = rest.split_at_mut(m * k);

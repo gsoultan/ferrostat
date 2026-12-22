@@ -31,6 +31,7 @@ pub(crate) mod conv;
 pub(crate) mod dense;
 mod dual;
 pub(crate) mod gemm;
+mod gemm64;
 pub mod half;
 pub(crate) mod kernels;
 mod qkernel;

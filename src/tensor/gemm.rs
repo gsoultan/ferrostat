@@ -187,8 +187,8 @@ unsafe fn tile_portable(
     }
 }
 
-macro_rules! tile {
-    ($name:ident, $feat:literal, $mr:literal x $regs:literal of $lanes:literal,
+macro_rules! tile_kernel {
+    ($t:ty, $name:ident, $feat:literal, $mr:literal x $regs:literal of $lanes:literal,
      $zero:expr, $load:path, $splat:path, $fma:expr, $add:path, $store:path) => {
         /// # Safety
         ///
@@ -197,9 +197,9 @@ macro_rules! tile {
         #[target_feature(enable = $feat)]
         pub(super) unsafe fn $name(
             kc: usize,
-            a: *const f32,
-            b: *const f32,
-            c: *mut f32,
+            a: *const $t,
+            b: *const $t,
+            c: *mut $t,
             ldc: usize,
             acc: bool,
         ) {
@@ -229,14 +229,15 @@ macro_rules! tile {
         }
     };
 }
+pub(super) use tile_kernel;
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
 
-    tile!(tile_avx512, "avx512f", 14 x 2 of 16, _mm512_setzero_ps(), _mm512_loadu_ps, _mm512_set1_ps,
+    tile_kernel!(f32, tile_avx512, "avx512f", 14 x 2 of 16, _mm512_setzero_ps(), _mm512_loadu_ps, _mm512_set1_ps,
         |r, x, y| _mm512_fmadd_ps(x, y, r), _mm512_add_ps, _mm512_storeu_ps);
-    tile!(tile_avx2, "avx2,fma", 6 x 2 of 8, _mm256_setzero_ps(), _mm256_loadu_ps, _mm256_set1_ps,
+    tile_kernel!(f32, tile_avx2, "avx2,fma", 6 x 2 of 8, _mm256_setzero_ps(), _mm256_loadu_ps, _mm256_set1_ps,
         |r, x, y| _mm256_fmadd_ps(x, y, r), _mm256_add_ps, _mm256_storeu_ps);
 
     /// # Safety
@@ -427,7 +428,7 @@ use x86::{dots_avx2, dots_avx512, tile_avx2, tile_avx512};
 mod arm {
     use std::arch::aarch64::*;
 
-    tile!(tile_neon, "neon", 6 x 4 of 4, vdupq_n_f32(0.0), vld1q_f32, vdupq_n_f32,
+    tile_kernel!(f32, tile_neon, "neon", 6 x 4 of 4, vdupq_n_f32(0.0), vld1q_f32, vdupq_n_f32,
         |r, x, y| vfmaq_f32(r, x, y), vaddq_f32, vst1q_f32);
 }
 #[cfg(target_arch = "aarch64")]

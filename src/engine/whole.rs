@@ -634,6 +634,10 @@ impl Scan for LogSumExp {
 const SIDE: usize = 256;
 /// Lines of a last dimension scanned at once.
 const PACK: usize = 8;
+/// From this length on, lines are scanned one after the other.
+const LONG: usize = 64;
+/// From this cost on, a step is worth more than the wait for the one before.
+const DEAR: usize = 8;
 /// The segments of a scan with too few lines to share.
 const SEGMENTS: usize = 16;
 /// From this many lines on, the rows of a block are shared instead.
@@ -655,6 +659,15 @@ impl<F: Scan> Job for Block<'_, F> {
     type Out = ();
     #[inline(always)]
     fn run(self) {
+        match self.inner {
+            1 => return self.line(),
+            2 => return self.rows::<2>(),
+            3 => return self.rows::<3>(),
+            4 => return self.rows::<4>(),
+            8 => return self.rows::<8>(),
+            16 => return self.rows::<16>(),
+            _ => {}
+        }
         let Self {
             x,
             mut out,
@@ -680,6 +693,149 @@ impl<F: Scan> Job for Block<'_, F> {
     }
 }
 
+impl<F: Scan> Block<'_, F> {
+    /// Rows of `N` elements.
+    #[inline(always)]
+    fn rows<const N: usize>(self) {
+        let Some(states) = self.states.first_chunk_mut::<N>() else {
+            return;
+        };
+        let mut s = *states;
+        let x = self.x.as_chunks::<N>().0;
+        let n = x.len();
+        let mut out = self.out.map(|o| o.as_chunks_mut::<N>().0);
+        for r in 0..n {
+            let r = if self.back { n - 1 - r } else { r };
+            for (s, &x) in s.iter_mut().zip(&x[r]) {
+                *s = F::step(*s, x, self.first + r);
+            }
+            if let Some(o) = &mut out {
+                for (o, s) in o[r].iter_mut().zip(&s) {
+                    *o = F::done(*s);
+                }
+            }
+        }
+        *states = s;
+    }
+
+    /// One line of adjacent elements.
+    #[inline(always)]
+    fn line(self) {
+        let Some(state) = self.states.first_mut() else {
+            return;
+        };
+        *state = match self.out {
+            Some(o) if self.back => line::<F, true>(self.x, o, self.first, *state),
+            Some(o) => line::<F, false>(self.x, o, self.first, *state),
+            None if self.back => fold::<F, true>(self.x, self.first, *state),
+            None => fold::<F, false>(self.x, self.first, *state),
+        };
+    }
+}
+
+/// Elements of a line combined at once.
+const GROUP: usize = 8;
+
+/// The states of the elements of a group on their own, in scan order.
+#[inline(always)]
+fn group<F: Scan, const BACK: bool>(x: &[f32; GROUP], at: usize) -> [F::S; GROUP] {
+    let mut t = [F::START; GROUP];
+    for (i, t) in t.iter_mut().enumerate() {
+        let i = if BACK { GROUP - 1 - i } else { i };
+        *t = F::step(F::START, x[i], at + i);
+    }
+    t
+}
+
+/// Scans a line from the state `s` and returns the state after it. A group
+/// is scanned by itself in three rounds, so that groups only wait for the
+/// one before them, not every element for the last.
+#[inline(always)]
+fn line<F: Scan, const BACK: bool>(x: &[f32], out: &mut [f32], first: usize, s: F::S) -> F::S {
+    let mut s = s;
+    if F::COST >= DEAR {
+        let n = x.len().min(out.len());
+        for i in 0..n {
+            let i = if BACK { n - 1 - i } else { i };
+            s = F::step(s, x[i], first + i);
+            out[i] = F::done(s);
+        }
+        return s;
+    }
+    let (xs, xt) = x.as_chunks::<GROUP>();
+    let (os, ot) = out.as_chunks_mut::<GROUP>();
+    let n = xs.len().min(os.len());
+    let tail = |s: &mut F::S, ot: &mut [f32]| {
+        let m = xt.len().min(ot.len());
+        for i in 0..m {
+            let i = if BACK { m - 1 - i } else { i };
+            *s = F::step(*s, xt[i], first + n * GROUP + i);
+            ot[i] = F::done(*s);
+        }
+    };
+    if BACK {
+        tail(&mut s, ot);
+    }
+    for k in 0..n {
+        let k = if BACK { n - 1 - k } else { k };
+        let mut t = group::<F, BACK>(&xs[k], first + k * GROUP);
+        let u = t;
+        for i in 1..GROUP {
+            t[i] = F::join(u[i - 1], u[i]);
+        }
+        let u = t;
+        for i in 2..GROUP {
+            t[i] = F::join(u[i - 2], u[i]);
+        }
+        let u = t;
+        for i in 4..GROUP {
+            t[i] = F::join(u[i - 4], u[i]);
+        }
+        for t in &mut t {
+            *t = F::join(s, *t);
+        }
+        s = t[GROUP - 1];
+        for (i, t) in t.iter().enumerate() {
+            let i = if BACK { GROUP - 1 - i } else { i };
+            os[k][i] = F::done(*t);
+        }
+    }
+    if !BACK {
+        tail(&mut s, ot);
+    }
+    s
+}
+
+/// The state after a line that starts from `s`.
+#[inline(always)]
+fn fold<F: Scan, const BACK: bool>(x: &[f32], first: usize, s: F::S) -> F::S {
+    let mut s = s;
+    let (xs, xt) = x.as_chunks::<GROUP>();
+    let n = xs.len();
+    let tail = |s: &mut F::S| {
+        for i in 0..xt.len() {
+            let i = if BACK { xt.len() - 1 - i } else { i };
+            *s = F::step(*s, xt[i], first + n * GROUP + i);
+        }
+    };
+    if BACK {
+        tail(&mut s);
+    }
+    for k in 0..n {
+        let k = if BACK { n - 1 - k } else { k };
+        let t = group::<F, BACK>(&xs[k], first + k * GROUP);
+        let mut a = [F::START; 4];
+        for (i, a) in a.iter_mut().enumerate() {
+            *a = F::join(t[2 * i], t[2 * i + 1]);
+        }
+        s = F::join(s, F::join(F::join(a[0], a[1]), F::join(a[2], a[3])));
+    }
+    if !BACK {
+        tail(&mut s);
+    }
+    s
+}
+
 /// Scans whole lines of `n` adjacent elements, some at a time.
 struct Adjacent<'a, F: Scan> {
     x: &'a [f32],
@@ -697,13 +853,12 @@ impl<F: Scan> Job for Adjacent<'_, F> {
             x, out, n, back, ..
         } = self;
         for (x, out) in x.chunks(n * PACK).zip(out.chunks_mut(n * PACK)) {
-            if x.len() < n * PACK {
+            if x.len() < n * PACK || (n >= LONG && F::COST < DEAR) {
                 for (x, out) in x.chunks_exact(n).zip(out.chunks_exact_mut(n)) {
-                    let mut s = F::START;
-                    for i in 0..n {
-                        let i = if back { n - 1 - i } else { i };
-                        s = F::step(s, x[i], i);
-                        out[i] = F::done(s);
+                    if back {
+                        line::<F, true>(x, out, 0, F::START);
+                    } else {
+                        line::<F, false>(x, out, 0, F::START);
                     }
                 }
                 continue;
@@ -847,6 +1002,21 @@ fn scan<F: Scan>(x: &[f32], l: Lines, out: &mut [f32]) -> Result<()> {
 /// The states after each line of a segment.
 fn totals<F: Scan>(x: &[f32], l: Lines, first: usize, c: &mut [[f64; 2]]) {
     let mut states = [F::START; SIDE];
+    if l.inner <= SIDE {
+        let st = &mut states[..l.inner];
+        simd(Block::<F> {
+            x,
+            out: None,
+            inner: l.inner,
+            back: l.back,
+            first,
+            states: st,
+        });
+        for (c, &s) in c.iter_mut().zip(&*st) {
+            *c = F::save(s);
+        }
+        return;
+    }
     let n = x.len() / l.inner;
     for (k, c) in c.chunks_mut(SIDE).enumerate() {
         let lo = k * SIDE;
@@ -1325,7 +1495,7 @@ fn each(
     n: usize,
     per: usize,
     work: usize,
-    f: impl Fn(usize, &mut [f64]) -> bool + Sync,
+    f: impl Fn(usize, &mut [f64], bool) -> bool + Sync,
     mut store: impl FnMut(usize, &[f64]),
 ) -> Result<()> {
     if n == 0 {
@@ -1334,11 +1504,9 @@ fn each(
     let all = n.checked_mul(per).ok_or(MEMORY)?;
     let failed = AtomicBool::new(false);
     scratch(&WIDE, all, |w| {
-        par::rows(w, per, work, |first, blk| {
-            for (i, w) in blk.chunks_exact_mut(per).enumerate() {
-                if !f(first + i, w) {
-                    failed.store(true, Ordering::Relaxed);
-                }
+        dense::matrices(w, per, work, |i, w, par| {
+            if !f(i, w, par) {
+                failed.store(true, Ordering::Relaxed);
             }
         });
         for (i, w) in w.chunks_exact(per).enumerate() {
@@ -1351,17 +1519,45 @@ fn each(
     Ok(())
 }
 
-fn widen(o: &mut [f64], x: &[f32]) {
-    for (o, &x) in o.iter_mut().zip(x) {
-        *o = f64::from(x);
+struct Widen<'a>(&'a mut [f64], &'a [f32]);
+struct Narrow<'a>(&'a mut [f32], &'a [f64]);
+
+impl Job for Widen<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run(self) {
+        for (o, &x) in self.0.iter_mut().zip(self.1) {
+            *o = f64::from(x);
+        }
     }
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn narrow(o: &mut [f32], x: &[f64]) {
-    for (o, &x) in o.iter_mut().zip(x) {
-        *o = x as f32;
+impl Job for Narrow<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run(self) {
+        for (o, &x) in self.0.iter_mut().zip(self.1) {
+            *o = x as f32;
+        }
     }
+}
+
+/// Elements converted at once.
+const SPAN: usize = 1 << 13;
+
+fn widen(o: &mut [f64], x: &[f32]) {
+    let n = o.len().min(x.len());
+    par::rows(&mut o[..n], SPAN, SPAN, |i, o| {
+        simd(Widen(o, &x[i * SPAN..]));
+    });
+}
+
+fn narrow(o: &mut [f32], x: &[f64]) {
+    let n = o.len().min(x.len());
+    par::rows(&mut o[..n], SPAN, SPAN, |i, o| {
+        simd(Narrow(o, &x[i * SPAN..]));
+    });
 }
 
 fn cholesky(x: &[f32], n: usize, out: &mut [f32]) -> Result<()> {
@@ -1370,9 +1566,9 @@ fn cholesky(x: &[f32], n: usize, out: &mut [f32]) -> Result<()> {
         x.len() / q,
         q,
         n * q / 3,
-        |i, w| {
+        |i, w, par| {
             widen(w, &x[i * q..(i + 1) * q]);
-            dense::cholesky(w, n).is_ok()
+            dense::cholesky(w, n, par).is_ok()
         },
         |i, w| narrow(&mut out[i * q..(i + 1) * q], w),
     )
@@ -1396,14 +1592,14 @@ fn tri_solve(
         b.len() / m,
         q + m,
         q * k,
-        |i, w| {
+        |i, w, par| {
             let (t, x) = w.split_at_mut(q);
             widen(t, &a[i * q..(i + 1) * q]);
             widen(x, &b[i * m..(i + 1) * m]);
             if unit {
                 t.iter_mut().step_by(n + 1).for_each(|d| *d = 1.0);
             }
-            dense::tri_solve(t, n, x, k, upper, false).is_ok()
+            dense::tri_solve(t, n, x, k, upper, false, par).is_ok()
         },
         |i, w| narrow(&mut out[i * m..(i + 1) * m], &w[q..]),
     )
@@ -1418,11 +1614,11 @@ fn lu(x: &[f32], n: usize, out: &mut [f32]) -> Result<()> {
         b,
         q + n + 1,
         n * q,
-        |i, w| {
+        |i, w, par| {
             let (l, rest) = w.split_at_mut(q);
             let (p, s) = rest.split_at_mut(n);
             widen(l, &x[i * q..(i + 1) * q]);
-            s[0] = dense::lu(l, n, p);
+            s[0] = dense::lu(l, n, p, par);
             true
         },
         |i, w| {
@@ -1433,23 +1629,45 @@ fn lu(x: &[f32], n: usize, out: &mut [f32]) -> Result<()> {
     )
 }
 
+/// The side of the tiles in which a matrix is transposed.
+const TILE: usize = 16;
+
 /// Writes the transpose of the `m × n` matrix `x`.
 fn flipped(o: &mut [f64], x: &[f32], m: usize, n: usize) {
-    for (i, r) in x.chunks_exact(n).enumerate() {
-        for (j, &x) in r.iter().enumerate() {
-            o[j * m + i] = f64::from(x);
-        }
-    }
+    turn(o, x, m, n, f64::from);
 }
 
 /// Writes the transpose of the `k × m` matrix `x`.
 #[allow(clippy::cast_possible_truncation)]
 fn unflipped(o: &mut [f32], x: &[f64], m: usize, k: usize) {
-    for (i, r) in o.chunks_exact_mut(k).enumerate() {
-        for (j, o) in r.iter_mut().enumerate() {
-            *o = x[j * m + i] as f32;
-        }
+    turn(o, x, k, m, |x| x as f32);
+}
+
+/// Writes the transpose of the `m × n` matrix `x`, tile by tile.
+fn turn<A: Copy + Sync, B: Send>(
+    o: &mut [B],
+    x: &[A],
+    m: usize,
+    n: usize,
+    f: impl Fn(A) -> B + Sync,
+) {
+    if m == 0 || n == 0 {
+        return;
     }
+    par::rows(&mut o[..n * m], m, 2 * m, |first, o| {
+        for (t, o) in o.chunks_mut(TILE * m).enumerate() {
+            let j0 = first + t * TILE;
+            for i0 in (0..m).step_by(TILE) {
+                for (j, o) in o.chunks_exact_mut(m).enumerate() {
+                    let o = &mut o[i0..(i0 + TILE).min(m)];
+                    let x = x[i0 * n + j0 + j..].iter().step_by(n);
+                    for (o, &x) in o.iter_mut().zip(x) {
+                        *o = f(x);
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn qr(x: &[f32], m: usize, n: usize, out: &mut [f32]) -> Result<()> {
@@ -1460,12 +1678,12 @@ fn qr(x: &[f32], m: usize, n: usize, out: &mut [f32]) -> Result<()> {
         b,
         k * m + k * n + q + k,
         4 * q * k,
-        |i, w| {
+        |i, w, par| {
             let (qt, rest) = w.split_at_mut(k * m);
             let (r, rest) = rest.split_at_mut(k * n);
             let (at, tau) = rest.split_at_mut(q);
             flipped(at, &x[i * q..(i + 1) * q], m, n);
-            dense::qr(at, m, n, qt, r, tau);
+            dense::qr(at, m, n, qt, r, tau, par);
             true
         },
         |i, w| {
@@ -1483,21 +1701,21 @@ fn svd(x: &[f32], m: usize, n: usize, out: &mut [f32]) -> Result<()> {
     each(
         b,
         // The singular values, both kinds of vectors as rows, the matrix.
-        k + k * l + k * k + q + k + l,
+        k + k * l + k * k + q + k,
         20 * q * k,
-        |i, w| {
+        |i, w, par| {
             let (s, rest) = w.split_at_mut(k);
             let (long, rest) = rest.split_at_mut(k * l);
             let (short, rest) = rest.split_at_mut(k * k);
             let (at, rest) = rest.split_at_mut(q);
-            let (e, work) = rest.split_at_mut(k);
+            let e = rest;
             let x = &x[i * q..(i + 1) * q];
             if m >= n {
                 flipped(at, x, m, n);
             } else {
                 widen(at, x);
             }
-            dense::svd_tall(at, l, k, s, long, short, e, work);
+            dense::svd_tall(at, l, k, s, long, short, e, par);
             // The left vectors have a positive leading element.
             for (a, b) in long.chunks_exact_mut(l).zip(short.chunks_exact_mut(k)) {
                 let (left, right) = if m >= n { (a, b) } else { (b, a) };
@@ -1525,12 +1743,12 @@ fn eigh(x: &[f32], n: usize, out: &mut [f32]) -> Result<()> {
         b,
         2 * q + 2 * n,
         10 * n * q,
-        |i, w| {
+        |i, w, par| {
             let (l, rest) = w.split_at_mut(n);
             let (vt, rest) = rest.split_at_mut(q);
             let (a, e) = rest.split_at_mut(q);
             widen(a, &x[i * q..(i + 1) * q]);
-            dense::eigh(a, n, l, vt, e);
+            dense::eigh(a, n, l, vt, e, par);
             true
         },
         |i, w| {
