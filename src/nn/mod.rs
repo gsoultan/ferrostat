@@ -72,6 +72,17 @@ pub trait Module<T: Float> {
     /// in a fixed order, so that it can be saved and restored. A layer made
     /// of others passes `f` on to them.
     fn states(&mut self, _f: &mut dyn FnMut(LayerState<'_>)) {}
+    /// Whether [`forward`](Self::forward) keeps no hold of its result, so
+    /// that the next layer may take over its memory.
+    #[doc(hidden)]
+    fn lets_go(&self) -> bool {
+        false
+    }
+    /// As [`forward`](Self::forward), for an `x` that nobody else uses.
+    #[doc(hidden)]
+    fn forward_own(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+        self.forward(tape, x)
+    }
 }
 
 /// Something that a layer keeps besides its parameters and that training
@@ -168,6 +179,9 @@ impl Linear {
 }
 
 impl<T: Float> Module<T> for Linear {
+    fn lets_go(&self) -> bool {
+        true
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let shape = last_dim(tape, x, self.inp)?;
         let nd = shape.ndim();
@@ -180,11 +194,11 @@ impl<T: Float> Module<T> for Linear {
         };
         let mut y = tape.matmul(flat, self.weight)?;
         if let Some(b) = self.bias {
-            y = tape.add(y, b)?;
+            y = tape.add_own(y, b)?;
         }
         if nd != 2 {
             let so = shape.with_axis(nd - 1, Some(self.out))?;
-            y = tape.reshape(y, so.dims())?;
+            y = tape.reshape_own(y, so.dims())?;
         }
         Ok(y)
     }
@@ -254,10 +268,13 @@ impl Conv2dLayer {
 }
 
 impl<T: Float> Module<T> for Conv2dLayer {
+    fn lets_go(&self) -> bool {
+        true
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let y = tape.conv2d(x, self.weight, self.spec)?;
         match self.bias {
-            Some(b) => tape.add(y, b),
+            Some(b) => tape.add_own(y, b),
             None => Ok(y),
         }
     }
@@ -307,10 +324,13 @@ impl ConvTranspose2dLayer {
 }
 
 impl<T: Float> Module<T> for ConvTranspose2dLayer {
+    fn lets_go(&self) -> bool {
+        true
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let y = tape.conv_transpose2d(x, self.weight, self.spec, self.extra)?;
         match self.bias {
-            Some(b) => tape.add(y, b),
+            Some(b) => tape.add_own(y, b),
             None => Ok(y),
         }
     }
@@ -629,6 +649,21 @@ pub enum Activation {
 }
 
 impl<T: Float> Module<T> for Activation {
+    fn lets_go(&self) -> bool {
+        true
+    }
+    fn forward_own(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+        match *self {
+            Activation::Relu => tape.relu_own(x),
+            Activation::Tanh => tape.tanh_own(x),
+            Activation::Sigmoid => tape.sigmoid_own(x),
+            Activation::Flatten => {
+                let [n, rest] = flat(tape.value(x)?.shape())?;
+                tape.reshape_own(x, &[n, rest])
+            }
+            _ => self.forward(tape, x),
+        }
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let last = || -> Result<usize> {
             let n = tape.value(x)?.dims().len();
@@ -658,12 +693,7 @@ impl<T: Float> Module<T> for Activation {
                 tape.log_softmax(x, a)
             }
             Activation::Flatten => {
-                let s = tape.value(x)?.shape();
-                let n = *s
-                    .dims()
-                    .first()
-                    .ok_or(StatError::InvalidParameter("nothing to flatten"))?;
-                let rest = s.numel().checked_div(n).unwrap_or(0);
+                let [n, rest] = flat(tape.value(x)?.shape())?;
                 tape.reshape(x, &[n, rest])
             }
             Activation::MaxPool(p) => tape.max_pool2d(x, p),
@@ -674,6 +704,15 @@ impl<T: Float> Module<T> for Activation {
             }
         }
     }
+}
+
+/// The sizes of `[n, …]` as `[n, rest]`.
+fn flat(s: Shape) -> Result<[usize; 2]> {
+    let n = *s
+        .dims()
+        .first()
+        .ok_or(StatError::InvalidParameter("nothing to flatten"))?;
+    Ok([n, s.numel().checked_div(n).unwrap_or(0)])
 }
 
 /// Layers applied in order.
@@ -706,6 +745,18 @@ impl<T: Float> Sequential<T> {
         self
     }
 
+    fn run(&mut self, tape: &mut Tape<T>, mut x: Var, mut own: bool) -> Result<Var> {
+        for l in &mut self.layers {
+            x = if own {
+                l.forward_own(tape, x)?
+            } else {
+                l.forward(tape, x)?
+            };
+            own = l.lets_go();
+        }
+        Ok(x)
+    }
+
     /// The number of layers.
     pub fn len(&self) -> usize {
         self.layers.len()
@@ -718,11 +769,14 @@ impl<T: Float> Sequential<T> {
 }
 
 impl<T: Float> Module<T> for Sequential<T> {
-    fn forward(&mut self, tape: &mut Tape<T>, mut x: Var) -> Result<Var> {
-        for l in &mut self.layers {
-            x = l.forward(tape, x)?;
-        }
-        Ok(x)
+    fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+        self.run(tape, x, false)
+    }
+    fn lets_go(&self) -> bool {
+        self.layers.last().is_some_and(|l| l.lets_go())
+    }
+    fn forward_own(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+        self.run(tape, x, true)
     }
     fn params(&self) -> Vec<Var> {
         self.layers.iter().flat_map(|l| l.params()).collect()

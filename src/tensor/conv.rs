@@ -66,7 +66,7 @@ mod winograd;
 /// channels into `m` channels per group. Fewer than three spatial
 /// dimensions are leading ones of size 1.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Conv {
+pub struct Conv {
     pub(crate) n: usize,
     pub(crate) g: usize,
     pub(crate) c: usize,
@@ -80,6 +80,37 @@ pub(crate) struct Conv {
     /// The image and the window positions.
     pub(crate) i: [usize; 3],
     pub(crate) o: [usize; 3],
+}
+
+/// What a [`Conv`] computes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pass {
+    /// The output, of the image and the weights.
+    Forward,
+    /// The image's gradient, of the output's and the weights.
+    Image,
+    /// The weights' gradient, of the image and the output's gradient.
+    Weights,
+    /// The largest element of every window of the image.
+    Largest,
+    /// The gradient of [`Pass::Largest`], of the image and the output's.
+    LargestImage,
+}
+
+/// Runs `pass` on `a` and `b` into `out`.
+///
+/// # Errors
+///
+/// [`StatError::InvalidParameter`] if the lengths do not fit or there is
+/// no memory for scratch.
+pub(crate) fn run(pass: Pass, cv: &Conv, a: &[f32], b: &[f32], out: &mut [f32]) -> Result<()> {
+    match pass {
+        Pass::Forward => forward(cv, a, b, out),
+        Pass::Image => image_grad(cv, a, b, out),
+        Pass::Weights => weight_grad(cv, a, b, out),
+        Pass::Largest => max_pool(cv, a, out),
+        Pass::LargestImage => max_pool_grad(cv, a, b, out),
+    }
 }
 
 const MISFIT: StatError = StatError::InvalidParameter("the sizes of a convolution do not fit");

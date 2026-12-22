@@ -638,6 +638,9 @@ fn checkpoint_vmap_and_scan_steps_never_allocate() {
         tape.zero_grad();
         tape.backward(loss).unwrap();
     };
+    // The buffers take a few steps to settle on their sizes.
+    step(&mut tape);
+    step(&mut tape);
     step(&mut tape);
     step(&mut tape);
     assert_eq!(allocations(|| step(&mut tape)), 0);

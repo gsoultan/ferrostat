@@ -180,13 +180,13 @@ fn level() -> u8 {
 
 /// A loop to compile for each kind of CPU. `run` must be
 /// `#[inline(always)]`, or it is only compiled for the baseline.
-pub(super) trait Job {
+pub(crate) trait Job {
     type Out;
     fn run(self) -> Self::Out;
 }
 
 /// Runs `j` with the vector units the CPU has.
-pub(super) fn simd<J: Job>(j: J) -> J::Out {
+pub(crate) fn simd<J: Job>(j: J) -> J::Out {
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx2")]
@@ -205,6 +205,20 @@ pub(super) fn simd<J: Job>(j: J) -> J::Out {
         }
     }
     j.run()
+}
+
+/// Runs a loop with the vector units the CPU has, if the compiler inlines
+/// `f`, as it does short closures. Longer ones have to be a [`Job`].
+pub(crate) fn wide(f: impl FnOnce()) {
+    struct Call<F>(F);
+    impl<F: FnOnce()> Job for Call<F> {
+        type Out = ();
+        #[inline(always)]
+        fn run(self) {
+            (self.0)();
+        }
+    }
+    simd(Call(f));
 }
 
 fn chunk(level: u8, p: &Program<'_>, lo: Range<usize>, outs: Outs<'_>) -> Result<()> {
