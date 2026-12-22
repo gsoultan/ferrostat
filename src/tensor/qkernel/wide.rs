@@ -12,6 +12,19 @@ use std::arch::x86_64::*;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+/// How many products of four rows ahead of their use weights are asked
+/// for. They are read once per product, in short rows, which the CPU does
+/// not foresee well across pages.
+const AHEAD: usize = 4;
+
+/// Asks for the cache line `ahead` bytes after the start of `w`.
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn soon(w: &[u8], ahead: usize) {
+    // It does not fault, whatever the address.
+    _mm_prefetch::<_MM_HINT_T0>(w.as_ptr().wrapping_add(ahead).cast());
+}
+
 /// Four rows' blocks of 32 weights, plus 128, and their scales.
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(16))]
@@ -170,6 +183,9 @@ pub(super) fn row4(w: &[u8], act: &[u8], xstride: usize, acc: &mut [f32]) {
         i
     };
     for (b, wb) in w.as_chunks::<144>().0.iter().enumerate() {
+        for at in [0, 64, 128] {
+            soon(wb, 2 * AHEAD * w.len() + at);
+        }
         let (d, dmin) = (f16(wb), f16(&wb[2..]));
         let [scales, mins] = scales4(wb);
         let scales =
@@ -271,6 +287,9 @@ pub(super) fn rows8(w: &[u8], ws: usize, x: &[u8], out: &mut [f32; TILE]) {
     let mut acc = _mm512_setzero_ps();
     for ((((a, b), c), d), x) in a.iter().zip(b).zip(c).zip(d).zip(x.as_chunks::<36>().0) {
         let xq = _mm512_broadcast_i64x4(at32(x, 4));
+        for w in [a, b, c, d] {
+            soon(w, AHEAD * ws);
+        }
         let (w0, w1) = (both(at32(a, 2), at32(b, 2)), both(at32(c, 2), at32(d, 2)));
         // |w| times x with w's sign.
         let none = _mm512_setzero_si512();

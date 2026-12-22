@@ -1,6 +1,7 @@
 //! The lazy graph: operations record nodes, and [`Engine::realize`]
 //! computes the ones asked for.
 
+use super::attn::Attn;
 use super::backend::{Backend, Buf, Cpu};
 use super::eval::{simd, EOp, Job};
 use super::extra::Rule;
@@ -385,6 +386,10 @@ impl Engine {
             let native = match op {
                 Op::Gather(_) | Op::Take(_) => k == 0,
                 Op::QMatMul(_) => k == 1,
+                Op::Whole {
+                    op: Whole::Attention(Attn { half: Some(_), .. }),
+                    ..
+                } => k == 1 || k == 2,
                 _ => false,
             };
             *w = if native { a } else { self.widened(a)? };
@@ -1539,7 +1544,15 @@ impl Engine {
     /// [`matmul_t`](Engine::matmul_t), with quantized weights by the exact
     /// values that they stand for, and without a gradient for `w`. A matrix
     /// of halves in memory is not widened as a whole.
-    pub(crate) fn matmul_exact(&mut self, t: Lazy, w: Lazy) -> Result<Lazy> {
+    pub(crate) fn matmul_exact(&mut self, t: Lazy, mut w: Lazy) -> Result<Lazy> {
+        let n = *self.at(w)?;
+        if matches!(n.op, Op::Elem(EOp::Widen)) {
+            let i = self.g.real(self.g.src(&n, 0));
+            let from = &self.g.nodes[i as usize];
+            if from.dtype.is_half() && from.buf != NONE && from.shape == n.shape {
+                w = self.handle(i);
+            }
+        }
         self.by_weights(t, w, true)
     }
 

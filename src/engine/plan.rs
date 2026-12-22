@@ -407,6 +407,7 @@ impl Plans {
                 } => {
                     key.push(u64::from(a.scale.to_bits()) << 1 | u64::from(a.causal.is_some()));
                     key.push(a.causal.unwrap_or(0).cast_unsigned());
+                    key.push(a.half.map_or(0, |b| 1 + u64::from(b)));
                 }
                 _ => {}
             }
@@ -949,11 +950,12 @@ impl<'a> Compiler<'a> {
             Op::Whole { op, .. } => {
                 let mut reads = Vec::with_capacity(n.nargs as usize);
                 for i in 0..op.inputs(n.nargs as usize) {
-                    let r = self.read(self.src(l, i));
+                    let s = self.src(l, i);
+                    let (r, of) = (self.read(s), self.node(s).dtype);
                     reads.push(if r.1.is_contiguous() || op.mask() == Some(i) {
                         r
                     } else {
-                        let c = self.step(KernelOp::Copy, r.1.shape, &[r], 1);
+                        let c = self.copy(r.0, r.1, of);
                         (c, View::contiguous(r.1.shape))
                     });
                 }

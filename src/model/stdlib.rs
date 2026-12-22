@@ -83,17 +83,14 @@ impl Build<'_> {
             }
             Kind::DequantMatMul(block) => {
                 let x = self.f32(a, 0)?;
-                let mut w = a.at[1];
+                let w = a.at[1];
                 // The engine rounds activations in blocks of the weights'.
                 let need = match self.g.dtype(w)? {
                     DType::Quant(QType::Q8_0) => 32,
                     DType::Quant(_) => 256,
                     _ => 0,
                 };
-                let y = if need == 0 {
-                    w = self.f32(a, 1)?;
-                    self.g.matmul_t(x, w)?
-                } else if block.is_some_and(|b| b >= need) {
+                let y = if need > 0 && block.is_some_and(|b| b >= need) {
                     self.g.matmul_t(x, w)?
                 } else {
                     self.g.matmul_exact(x, w)?
@@ -468,7 +465,7 @@ impl Build<'_> {
             causal: causal.then_some(offset),
             scale: Some(scale as f32),
         };
-        self.g.attention(q, a.at[1], a.at[2], how)
+        self.g.attention_kept(q, a.at[1], a.at[2], how)
     }
 
     /// Attention as the composite spells it out, for the soft cap and the

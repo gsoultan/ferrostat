@@ -11,6 +11,7 @@
 //! the work is split depends on the shapes alone.
 
 use super::eval::{max, simd, Job};
+use super::half::unpack_wide;
 use super::view::{Runs, View};
 use super::whole::{scratch, NARROW, SUMS};
 use crate::error::{Result, StatError};
@@ -24,6 +25,34 @@ pub(super) struct Attn {
     pub(super) scale: f32,
     /// Query `i` sees the keys up to `i` plus this.
     pub(super) causal: Option<i64>,
+    /// Keys and values are 16-bit floats, `bfloat16` if true.
+    pub(super) half: Option<bool>,
+}
+
+/// Keys or values, which start `off` elements into `data`: 32-bit floats,
+/// or packed halves that are widened a tile at a time.
+#[derive(Clone, Copy)]
+pub(super) struct Kept<'a> {
+    pub(super) data: &'a [f32],
+    pub(super) off: usize,
+    pub(super) half: Option<bool>,
+}
+
+impl<'a> Kept<'a> {
+    /// `n` rows of `width` elements from `row` on, in place or in `w`.
+    fn rows(&self, width: usize, row: usize, n: usize, w: &'a mut [f32]) -> Mat<'a> {
+        let from = self.off + row * width;
+        match self.half {
+            None => Mat {
+                off: from,
+                ..Mat::rows(self.data, width)
+            },
+            Some(brain) => {
+                unpack_wide(brain, self.data, from, &mut w[..n * width]);
+                Mat::rows(w, width)
+            }
+        }
+    }
 }
 
 /// Queries of a tile, and keys.
@@ -268,7 +297,8 @@ fn at(data: &[f32], width: usize, row: usize) -> Mat<'_> {
 pub(super) fn forward(
     a: &Attn,
     s: &Sizes,
-    qkv: [&[f32]; 3],
+    q: &[f32],
+    kv: [Kept<'_>; 2],
     mask: Option<Mask<'_>>,
     out: &mut [f32],
 ) -> Result<()> {
@@ -281,7 +311,7 @@ pub(super) fn forward(
         .saturating_mul(s.k)
         .saturating_mul(s.d + s.dv)
         .saturating_mul(s.heads);
-    let f = |u: usize, o: &mut [f32], l: &mut [f32]| unit(a, s, qkv, mask, first(u), o, l);
+    let f = |u: usize, o: &mut [f32], l: &mut [f32]| unit(a, s, q, kv, mask, first(u), o, l);
     let split = work >= 1 << 16 && looma::current_num_threads() > 1;
     share(0..s.heads * units, o, lse, [s.dv, 1], &first, split, &f)
 }
@@ -316,11 +346,12 @@ fn share(
 }
 
 /// The rows from `row0` on, counted over all problems, that `o` holds.
-#[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
 fn unit(
     a: &Attn,
     s: &Sizes,
-    [q, k, v]: [&[f32]; 3],
+    q: &[f32],
+    [k, v]: [Kept<'_>; 2],
     mask: Option<Mask<'_>>,
     row0: usize,
     o: &mut [f32],
@@ -335,25 +366,24 @@ fn unit(
         n = (0..rows).map(|r| m.extent(row0 + r, n)).max().unwrap_or(0);
     }
     let wide = if rows <= FEW { n.max(1) } else { KEYS };
-    let (q, k, v) = (
-        at(q, s.d, row0),
-        at(k, s.d, head * s.k),
-        at(v, s.dv, head * s.k),
-    );
+    let q = at(q, s.d, row0);
+    let room = if a.half.is_some() {
+        wide.min(n) * s.d.max(s.dv)
+    } else {
+        0
+    };
     o.fill(0.0);
     let mut top = [f32::NEG_INFINITY; ROWS];
     let mut sum = [0.0f64; ROWS];
-    scratch(&NARROW, rows * wide, |w| -> Result<()> {
+    scratch(&NARROW, rows * wide + room, |w| -> Result<()> {
+        let (w, room) = w.split_at_mut(rows * wide);
         for lo in (0..n).step_by(wide) {
             let keys = wide.min(n - lo);
             if (0..rows).all(|r| s.sees(a, local + r) <= lo) {
                 continue;
             }
-            let kt = Mat {
-                off: k.off + lo * s.d,
-                ..k
-            };
-            gemm(q, kt.t(), w, keys, [rows, s.d, keys], false, true)?;
+            let k = k.rows(s.d, head * s.k + lo, keys, room);
+            gemm(q, k.t(), w, keys, [rows, s.d, keys], false, true)?;
             for (r, x) in w.chunks_exact_mut(keys).enumerate().take(rows) {
                 scores(a, s, mask, row0 + r, lo, x);
                 let m = max(top[r], simd(Largest(x)));
@@ -372,10 +402,7 @@ fn unit(
                 }
                 sum[r] += part;
             }
-            let v = Mat {
-                off: v.off + lo * s.dv,
-                ..v
-            };
+            let v = v.rows(s.dv, head * s.k + lo, keys, room);
             gemm(
                 Mat::rows(w, keys),
                 v,
