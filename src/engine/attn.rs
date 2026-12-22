@@ -70,8 +70,8 @@ const PARTS: usize = 16;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Sizes {
     pub(super) heads: usize,
-    group: usize,
-    q: usize,
+    pub(super) group: usize,
+    pub(super) q: usize,
     pub(super) k: usize,
     pub(super) d: usize,
     pub(super) dv: usize,

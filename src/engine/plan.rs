@@ -16,7 +16,7 @@
 //!    value is computed over the tensor it replaces if nothing after
 //!    reads the old one, and no kernel after can fail.
 
-use super::backend::{Arg, Backend, Buf, Kernel, KernelOp};
+use super::backend::{Arg, Back, Backend, Buf, Kernel, KernelOp};
 use super::eval::{EOp, Instr, Src, MAX_INS, MAX_OUTS, REGS};
 use super::graph::{DType, Graph, Lazy, Op, NONE};
 use super::half::words;
@@ -24,12 +24,16 @@ use super::view::{Dims, View, MAX_RANK};
 use super::whole::Whole;
 use crate::audio::fft::Fft;
 use crate::error::{Result, StatError};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// The most nodes a program fuses.
 const MAX_PROGRAM: usize = 224;
 /// The most plans kept; the one unused the longest goes first.
 const MAX_PLANS: usize = 128;
+
+/// The number of the next kernel.
+static KERNELS: AtomicU64 = AtomicU64::new(0);
 
 const OVER: StatError = StatError::InvalidParameter("the memory limit of the engine is reached");
 
@@ -125,15 +129,13 @@ impl<B: Default> Pool<B> {
 impl Pool<Buf> {
     /// Takes back a buffer for reuse; a file's is dropped.
     pub(super) fn give(&mut self, b: u32) {
-        match &mut self.bufs[b as usize] {
-            Buf::Own(v) => {
-                let n = v.len();
-                self.give_len(b, n);
-            }
-            m => {
-                *m = Buf::default();
-                self.empty.push(b);
-            }
+        let m = &mut self.bufs[b as usize];
+        if let Buf::Map { .. } = m {
+            *m = Buf::default();
+            self.empty.push(b);
+        } else {
+            let n = Back::len(m);
+            self.give_len(b, n);
         }
     }
 
@@ -511,6 +513,10 @@ impl Plan {
             }
         }
         let done = self.run(g, nodes, pool, backend, bufs);
+        if done.is_err() {
+            // What else the kernels found is not the next run's.
+            let _ = backend.settle();
+        }
         if done.is_ok() {
             g.clock += 1;
             let clock = g.clock;
@@ -548,6 +554,12 @@ impl Plan {
             Home::Slot(s) => bufs[s as usize],
         };
         for s in &self.steps {
+            // Kernels before may have failed on a device that goes on, and
+            // none after can.
+            let over = |&v: &u32| matches!(self.vals[v as usize].home, Home::Leaf(_));
+            if s.outs[..s.n_outs].iter().any(over) {
+                backend.settle()?;
+            }
             let mut outs: [K::Buffer; MAX_OUTS] = Default::default();
             for (o, &v) in outs.iter_mut().zip(&s.outs).take(s.n_outs) {
                 *o = std::mem::take(pool.get_mut(buf(v)));
@@ -578,7 +590,7 @@ impl Plan {
             }
             done?;
         }
-        Ok(())
+        backend.settle()
     }
 }
 
@@ -788,6 +800,7 @@ impl<'a> Compiler<'a> {
         }
         self.p.steps.push(Step {
             k: Kernel {
+                id: KERNELS.fetch_add(1, Ordering::Relaxed),
                 op,
                 shape,
                 views: reads.iter().map(|r| r.1).collect(),

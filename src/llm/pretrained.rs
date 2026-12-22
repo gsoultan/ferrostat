@@ -179,7 +179,7 @@ impl Pretrained {
         let mut m = Self::with(
             self.file.clone(),
             net,
-            Engine::new(),
+            self.g.beside(),
             self.pairs.duplicate()?,
         );
         (m.half, m.recompute) = (self.half, self.recompute);
@@ -190,7 +190,7 @@ impl Pretrained {
     /// Puts the weights and the pairs, which have changed, on an engine
     /// anew. The caches are gone.
     pub(super) fn rebuild(&mut self) -> Result<()> {
-        let mut g = Engine::new();
+        let mut g = self.g.beside();
         self.cache = None;
         self.net.each(|w| {
             w.t = w.s.leaf(&mut g)?;

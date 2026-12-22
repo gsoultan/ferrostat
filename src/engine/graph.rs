@@ -2,9 +2,10 @@
 //! computes the ones asked for.
 
 use super::attn::Attn;
-use super::backend::{Backend, Buf, Cpu};
+use super::backend::{Back, Buf, Cpu};
 use super::eval::{simd, EOp, Job};
 use super::extra::Rule;
+use super::gpu::{self, Device};
 use super::half::{self, words, Brain, Half, Ieee};
 use super::layout::Layout;
 use super::plan::{Plans, Pool};
@@ -245,8 +246,8 @@ impl Graph {
 pub struct Engine {
     pub(super) g: Graph,
     pub(super) id: u32,
-    pub(super) backend: Cpu,
-    pub(super) pool: Pool<<Cpu as Backend>::Buffer>,
+    pub(super) backend: Back,
+    pub(super) pool: Pool<Buf>,
     pub(super) plans: Plans,
     /// Writes to make at the next realize: the tensor and its new value.
     pub(super) assigns: Vec<(u32, u32)>,
@@ -283,19 +284,54 @@ const LOG2_E: f32 = std::f32::consts::LOG2_E;
 const LN_2: f32 = std::f32::consts::LN_2;
 
 impl Engine {
-    /// An empty engine.
+    /// An empty engine, on the CPU unless
+    /// [`set_default_device`](super::set_default_device) chose another.
     #[must_use]
     pub fn new() -> Self {
+        Self::over(gpu::default())
+    }
+
+    pub(super) fn over(backend: Back) -> Self {
         Self {
             g: Graph::default(),
             id: ENGINES.fetch_add(1, Ordering::Relaxed),
-            backend: Cpu,
+            backend,
             pool: Pool::default(),
             plans: Plans::default(),
             assigns: Vec::new(),
             adj: Vec::new(),
             needs: Vec::new(),
         }
+    }
+
+    /// An empty engine on the same device.
+    pub(crate) fn beside(&self) -> Self {
+        Self::over(match &self.backend {
+            Back::Cpu(_) => Back::Cpu(Cpu),
+            Back::Gpu(g) => g.beside(),
+        })
+    }
+
+    /// An empty engine whose tensors live and whose kernels run on `device`.
+    ///
+    /// A GPU runs behind the CPU: [`realize`](Engine::realize) returns once
+    /// its kernels are queued, unless one of them can fail, and reading a
+    /// tensor waits for them. Matrix decompositions and gamma and Poisson
+    /// samples are computed by the CPU, from copies. Sums and special
+    /// functions agree with the CPU's to about the precision of an `f32`.
+    ///
+    /// # Errors
+    ///
+    /// [`StatError::Unsupported`] if there is no such device, or its
+    /// driver's libraries are missing.
+    pub fn on(device: Device) -> Result<Self> {
+        Ok(Self::over(gpu::open(device)?))
+    }
+
+    /// The device of the engine.
+    #[must_use]
+    pub fn device(&self) -> Device {
+        self.backend.device()
     }
 
     /// Limits the memory of all tensors, free and in use, to `bytes`. A
@@ -697,6 +733,14 @@ impl Engine {
         let size = size.ok_or(RANGE)?;
         let end = size.checked_add(at).ok_or(RANGE)?;
         let b = m.bytes().get(at..end).ok_or(RANGE)?;
+        if let (Back::Gpu(_), true) = (&self.backend, cfg!(target_endian = "little")) {
+            let t = self.leaf(dtype, n, shape)?;
+            let buf = self.g.nodes[t.i as usize].buf;
+            if let Buf::Gpu(m) = self.pool.get_mut(buf) {
+                m.write(b)?;
+            }
+            return Ok(t);
+        }
         let ready = matches!(dtype, DType::Quant(_)) || m.floats(at, words(dtype, n)).is_ok();
         if n > 0 && cfg!(target_endian = "little") && ready {
             let t = self.push(Op::Leaf, dtype, s, &[])?;
@@ -737,12 +781,12 @@ impl Engine {
     /// Gives a realized tensor that is part of a file memory of its own.
     pub(super) fn own(&mut self, t: Lazy) -> Result<()> {
         let n = self.g.nodes[t.i as usize];
-        let Buf::Map { map, at, n: k } = self.pool.get(n.buf) else {
-            return Ok(());
-        };
         if let DType::Quant(_) = n.dtype {
             return bad("quantized weights are not written");
         }
+        let Buf::Map { map, at, n: k } = self.pool.get(n.buf) else {
+            return Ok(());
+        };
         let (map, at, k) = (map.clone(), *at, k.div_ceil(4));
         let b = self.pool.take(&self.backend, k)?;
         let out = self.pool.get_mut(b).first_mut(k)?;
@@ -759,6 +803,11 @@ impl Engine {
     }
 
     fn writable(&mut self, t: Lazy, dtype: DType, n: usize) -> Result<&mut [f32]> {
+        self.memory_to_write(t, dtype, n)?
+            .first_mut(words(dtype, n))
+    }
+
+    fn memory_to_write(&mut self, t: Lazy, dtype: DType, n: usize) -> Result<&mut Buf> {
         let node = *self.at(t)?;
         if node.dtype != dtype {
             return bad("the tensor has another type");
@@ -776,7 +825,7 @@ impl Engine {
         self.g.clock += 1;
         let node = &mut self.g.nodes[t.i as usize];
         node.written = self.g.clock;
-        self.pool.get_mut(node.buf).first_mut(words(dtype, n))
+        Ok(self.pool.get_mut(node.buf))
     }
 
     /// Writes `v` over the memory of a realized tensor, such as the next
@@ -789,8 +838,7 @@ impl Engine {
     /// not of floats, [`StatError::DimensionMismatch`] if the lengths
     /// differ.
     pub fn set(&mut self, t: Lazy, v: &[f32]) -> Result<()> {
-        self.writable(t, DType::F32, v.len())?.copy_from_slice(v);
-        Ok(())
+        self.memory_to_write(t, DType::F32, v.len())?.write(v)
     }
 
     /// [`set`](Engine::set) for any type of floats: writes the elements

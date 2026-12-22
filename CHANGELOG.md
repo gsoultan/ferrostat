@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased: GPUs (mimir engine port, step E6)
+
+- `engine::Engine::on` computes on a GPU: `Device::Cuda` and `Device::Rocm`
+  on Linux, `Device::Metal` on a Mac. `engine::set_default_device` chooses
+  one for every engine and model made after it, and `Mesh::on` takes a list
+  of them. Nothing is linked and no crate is added: the drivers are loaded
+  when a device is asked for, and without one that is an error.
+- Kernels are generated from the graph for the device, compiled once and
+  kept: fused elementwise programs, products, convolutions, reductions,
+  attention, scans, sorts, FFTs, lookups, 16-bit and quantized weights.
+  Products use cuBLAS, hipBLAS, Metal Performance Shaders or the tensor
+  operations of Metal 4 where they are. Decompositions, gamma and Poisson
+  samples, and a few very long lines are computed by the CPU, on copies.
+- Results are within about 1e-6 of a tensor's largest element of the CPU's,
+  and uniform random numbers are the same to the bit. A product by quantized
+  weights is nearer to the definition than the CPU's, which rounds the other
+  operand to 8 bits. An index out of range or an integer division by zero is
+  an error, and leaves every tensor as it was.
+- **Not measured on a CUDA or ROCm device**: none was at hand. The tests
+  build a stand-in for those drivers (`tests/fake_gpu`), which compiles each
+  kernel with a C++ compiler and stops at a read or write out of bounds, at
+  memory read before it is written, and at threads that wait at different
+  barriers. All kernels run on it as CUDA, as ROCm with waves of 32 and 64
+  threads, and as Metal, against the CPU.
+- Not ported from mimir: recorded CUDA graphs, NCCL and direct copies from
+  one GPU to another (parts of a mesh move through the CPU's memory).
+
 ## Unreleased: sharding over a mesh (mimir engine port, step E6)
 
 - `engine::Mesh` computes one graph on several devices, after

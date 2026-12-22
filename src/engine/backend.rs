@@ -6,6 +6,7 @@
 //! sees the graph.
 
 use super::eval::{self, EOp, Input, Instr, Program, Src, CHUNK, MAX_INS, MAX_OUTS};
+use super::gpu::{Device, Gpu, Mem};
 use super::graph::DType;
 use super::half::{self, words, Brain, Half, Ieee};
 use super::view::{Dims, Runs, View, MAX_RANK};
@@ -81,6 +82,8 @@ pub(super) enum KernelOp {
 /// each input.
 #[derive(Clone, Debug)]
 pub(super) struct Kernel {
+    /// A number of its own: kernels of one number differ in constants only.
+    pub(super) id: u64,
     pub(super) op: KernelOp,
     pub(super) shape: Dims,
     pub(super) views: Vec<View>,
@@ -107,13 +110,20 @@ pub(super) trait Backend {
         n_outs: usize,
         ins: &[Arg<'_, Self::Buffer>],
     ) -> Result<()>;
+    /// Reports what the kernels found since the last call, if they run on
+    /// after [`run`](Backend::run) returns.
+    fn settle(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
-/// Memory of the CPU: the engine's own, or words of a file, which are only
-/// read: `n` bytes from byte `at` on.
+/// Memory of an engine: of the CPU, words of a file, which are only read:
+/// `n` bytes from byte `at` on, or of a GPU, whose elements are copied to
+/// the CPU when they are looked at.
 pub(super) enum Buf {
     Own(Vec<f32>),
     Map { map: Map, at: usize, n: usize },
+    Gpu(Box<Mem>),
 }
 
 impl Default for Buf {
@@ -127,6 +137,7 @@ impl Buf {
         match self {
             Buf::Own(v) => v,
             Buf::Map { map, at, n } => map.floats(*at, n.div_ceil(4)).unwrap_or(&[]),
+            Buf::Gpu(m) => m.host().unwrap_or(&[]),
         }
     }
 
@@ -134,14 +145,77 @@ impl Buf {
         match self {
             Buf::Own(v) => bytes_of(v),
             Buf::Map { map, at, n } => map.bytes().get(*at..*at + *n).unwrap_or(&[]),
+            Buf::Gpu(m) => bytes_of(m.host().unwrap_or(&[])),
         }
     }
 
-    /// The first `n` words, to write.
+    /// The first `n` words, all of which are to be written.
     pub(super) fn first_mut(&mut self, n: usize) -> Result<&mut [f32]> {
         match self {
             Buf::Own(v) => v.get_mut(..n).ok_or(SHORT),
             Buf::Map { .. } => Err(SHORT),
+            Buf::Gpu(m) => m.host_mut(n),
+        }
+    }
+
+    /// Writes `v` to the first words.
+    pub(super) fn write(&mut self, v: &[f32]) -> Result<()> {
+        match self {
+            Buf::Gpu(m) => m.write(bytes_of(v)),
+            _ => {
+                self.first_mut(v.len())?.copy_from_slice(v);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The device of an engine.
+pub(super) enum Back {
+    Cpu(Cpu),
+    Gpu(Box<Gpu>),
+}
+
+impl Back {
+    pub(super) fn device(&self) -> Device {
+        match self {
+            Back::Cpu(_) => Device::Cpu,
+            Back::Gpu(g) => g.device(),
+        }
+    }
+}
+
+impl Backend for Back {
+    type Buffer = Buf;
+
+    fn alloc(&self, n: usize) -> Result<Buf> {
+        match self {
+            Back::Cpu(c) => c.alloc(n),
+            Back::Gpu(g) => g.alloc(n),
+        }
+    }
+
+    fn len(b: &Buf) -> usize {
+        Cpu::len(b)
+    }
+
+    fn run(
+        &self,
+        k: &Kernel,
+        outs: &mut [Buf; MAX_OUTS],
+        n_outs: usize,
+        ins: &[Arg<'_, Buf>],
+    ) -> Result<()> {
+        match self {
+            Back::Cpu(c) => c.run(k, outs, n_outs, ins),
+            Back::Gpu(g) => g.run(k, outs, n_outs, ins),
+        }
+    }
+
+    fn settle(&self) -> Result<()> {
+        match self {
+            Back::Cpu(_) => Ok(()),
+            Back::Gpu(g) => g.settle(),
         }
     }
 }
@@ -171,6 +245,7 @@ impl Backend for Cpu {
         match b {
             Buf::Own(v) => v.len(),
             Buf::Map { .. } => 0,
+            Buf::Gpu(m) => m.words(),
         }
     }
 
@@ -830,7 +905,8 @@ fn assemble<'a>(
     });
 }
 
-const INDEX: StatError = StatError::InvalidParameter("index out of range");
+pub(super) const DIVIDE: StatError = StatError::InvalidParameter("integer division by zero");
+pub(super) const INDEX: StatError = StatError::InvalidParameter("index out of range");
 
 fn gather(
     v: &View,

@@ -14,12 +14,16 @@
 //! Elementwise operations have the bits mimir's portable CPU kernels give
 //! them. Matrix products and convolutions use the CPU's vector units and
 //! may differ in the last bits.
+//!
+//! An engine computes on the CPU, or on a GPU by CUDA, ROCm or Metal: see
+//! [`Device`], [`Engine::on`] and [`set_default_device`].
 
 mod attn;
 mod backend;
 mod eval;
 mod extra;
 mod gomath;
+mod gpu;
 mod graph;
 mod half;
 mod layout;
@@ -34,6 +38,7 @@ mod window;
 
 pub(crate) use eval::{simd, wide, EOp, Job};
 pub use extra::{Attention, Pattern};
+pub use gpu::{default_device, set_default_device, Device};
 pub use graph::{DType, Engine, Lazy, Mark};
 pub use mesh::{Mesh, MeshStep, Spec, Traffic};
 pub(crate) use slices::Tape;

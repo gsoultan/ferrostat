@@ -1,6 +1,7 @@
 //! Tensors over a mesh of devices.
 
-use super::backend::Buf;
+use super::backend::{Back, Buf, Cpu};
+use super::gpu::Device;
 use super::graph::{bad, pack, unpack, DType, Engine, Graph, Lazy, Op, NONE};
 use super::half::words;
 use super::layout::{Cut, Layout, Lists};
@@ -209,7 +210,7 @@ fn realize(e: &mut Engine, nodes: &[u32], assigns: &[(u32, u32)]) -> Result<()> 
 
 impl Mesh {
     /// Devices arranged in a grid of this shape, whose axes have these
-    /// names. All of them are the CPU: each keeps memory of its own and
+    /// names. All of them are the CPU ([`on`](Mesh::on) takes GPUs): each keeps memory of its own and
     /// computes its parts, on as many cores as there are.
     ///
     /// # Errors
@@ -217,6 +218,18 @@ impl Mesh {
     /// [`StatError::InvalidParameter`] unless there are one to four axes,
     /// none empty, with as many distinct names, and at most 1024 devices.
     pub fn new(shape: &[usize], axes: &[&str]) -> Result<Self> {
+        Self::on(&[Device::Cpu], shape, axes)
+    }
+
+    /// [`new`](Mesh::new) with these devices, in row-major order; the list
+    /// repeats if the grid has more. Parts move between GPUs through the
+    /// memory of the CPU.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Mesh::new), and [`StatError::Unsupported`] if a device is
+    /// missing.
+    pub fn on(devices: &[Device], shape: &[usize], axes: &[&str]) -> Result<Self> {
         if shape.is_empty() || shape.len() > MAX_AXES || shape.len() != axes.len() {
             return bad("a mesh has one to four axes, each with a name");
         }
@@ -225,7 +238,7 @@ impl Mesh {
         }
         let n = (shape.iter()).try_fold(1usize, |n, &s| n.checked_mul(s));
         let n = match n {
-            Some(n) if n > 0 && n <= MAX_DEVICES => n,
+            Some(n) if n > 0 && n <= MAX_DEVICES && !devices.is_empty() => n,
             _ => return bad("a mesh has 1 to 1024 devices"),
         };
         let mut grid = Grid {
@@ -242,8 +255,10 @@ impl Mesh {
         Ok(Self {
             names: axes.iter().map(|a| String::from(*a)).collect(),
             grid,
-            g: Engine::new(),
-            shards: (0..n).map(|_| Engine::new()).collect(),
+            g: Engine::over(Back::Cpu(Cpu)),
+            shards: (devices.iter().cycle().take(n))
+                .map(|&d| Engine::on(d))
+                .collect::<Result<_>>()?,
             lists: Lists::default(),
             homes: Vec::new(),
             of: Vec::new(),
@@ -1050,7 +1065,7 @@ impl Mesh {
             let v = v.get(..k).ok_or(StatError::EmptyInput)?;
             for e in &mut self.shards {
                 let b = e.g.nodes[at as usize].buf;
-                e.pool.get_mut(b).first_mut(k)?.copy_from_slice(v);
+                e.pool.get_mut(b).write(v)?;
             }
         }
         for (k, plans) in plans.iter().enumerate() {
@@ -1088,14 +1103,15 @@ impl Mesh {
 /// shared.
 fn copy_in(g: &Engine, b: u32, e: &mut Engine) -> Result<u32> {
     match g.pool.get(b) {
-        Buf::Map { map, at, n } => Ok(e.pool.map(Buf::Map {
+        Buf::Map { map, at, n } if e.device() == Device::Cpu => Ok(e.pool.map(Buf::Map {
             map: map.clone(),
             at: *at,
             n: *n,
         })),
-        Buf::Own(v) => {
+        m => {
+            let v = m.words();
             let to = e.pool.take(&e.backend, v.len())?;
-            e.pool.get_mut(to).first_mut(v.len())?.copy_from_slice(v);
+            e.pool.get_mut(to).write(v)?;
             Ok(to)
         }
     }
