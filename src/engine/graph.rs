@@ -12,6 +12,7 @@ use super::window::Slide;
 use crate::error::{Result, StatError};
 use crate::map::Map;
 use crate::tensor::conv::Conv;
+use crate::tensor::quant::{QMatrix, QType};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The type of a tensor's elements.
@@ -28,13 +29,30 @@ pub enum DType {
     /// 16-bit floats of IEEE 754: 5 bits of exponent and 10 of fraction. A
     /// type to store: see [`Engine`].
     F16,
+    /// Weights quantized in blocks, as ggml stores them. They are only
+    /// read: by [`Engine::matmul_t`], [`Engine::gather`] and
+    /// [`Engine::cast`].
+    Quant(QType),
 }
 
 impl DType {
     /// Whether the elements are floats.
     #[must_use]
     pub fn is_float(self) -> bool {
-        self != DType::I32
+        matches!(self, DType::F32 | DType::BF16 | DType::F16)
+    }
+
+    /// A number for each type.
+    pub(super) fn code(self) -> u64 {
+        match self {
+            DType::F32 => 0,
+            DType::I32 => 1,
+            DType::BF16 => 2,
+            DType::F16 => 3,
+            DType::Quant(QType::Q8_0) => 4,
+            DType::Quant(QType::Q4K) => 5,
+            DType::Quant(QType::Q6K) => 6,
+        }
     }
 
     pub(super) fn is_half(self) -> bool {
@@ -90,6 +108,10 @@ pub(super) enum Op {
         mask: u8,
     },
     MatMul,
+    /// The first source times the transpose of the second, quantized.
+    QMatMul,
+    /// The values of a quantized source.
+    Decode,
     /// Source `i`'s elements lie from corner `at + i` on, over `fill`.
     Assemble {
         at: u32,
@@ -245,6 +267,7 @@ pub(super) fn bad<T>(why: &'static str) -> Result<T> {
     Err(StatError::InvalidParameter(why))
 }
 
+const QUANT: &str = "quantized weights are only multiplied by, gathered from and cast";
 const LOG2_E: f32 = std::f32::consts::LOG2_E;
 const LN_2: f32 = std::f32::consts::LN_2;
 
@@ -315,6 +338,15 @@ impl Engine {
         shape: Dims,
         args: &[Lazy],
     ) -> Result<Lazy> {
+        for (k, &a) in args.iter().enumerate() {
+            let reads = matches!(
+                (op, k),
+                (Op::QMatMul, 1) | (Op::Decode | Op::Gather(_) | Op::Detach, 0)
+            );
+            if matches!(self.at(a)?.dtype, DType::Quant(_)) && !reads {
+                return bad(QUANT);
+            }
+        }
         let any = args.iter().try_fold(dtype.is_half(), |h, &a| {
             Ok::<_, StatError>(h || self.at(a)?.dtype.is_half())
         })?;
@@ -590,27 +622,58 @@ impl Engine {
     /// [`StatError::InvalidParameter`] if they do not lie in the file, or
     /// past 8 dimensions or the memory limit.
     pub fn mapped(&mut self, m: &Map, at: usize, dtype: DType, shape: &[usize]) -> Result<Lazy> {
+        const RANGE: StatError = StatError::InvalidParameter("the range does not lie in the file");
         let s = Dims::new(shape)?;
-        let (n, size) = (s.numel(), if dtype.is_half() { 2 } else { 4 });
-        let end = n.checked_mul(size).and_then(|n| n.checked_add(at));
-        let b = end.and_then(|end| m.bytes().get(at..end));
-        let b = b.ok_or(StatError::InvalidParameter(
-            "the range does not lie in the file",
-        ))?;
-        let k = words(dtype, n);
-        if n > 0 && cfg!(target_endian = "little") && m.floats(at, k).is_ok() {
+        let n = s.numel();
+        let size = match dtype {
+            DType::Quant(q) => {
+                let cols = shape.last().copied().unwrap_or(1);
+                if !cols.is_multiple_of(q.block_size()) {
+                    return bad("quantized rows must be a whole number of blocks");
+                }
+                q.bytes(n)
+            }
+            d if d.is_half() => n.checked_mul(2),
+            _ => n.checked_mul(4),
+        };
+        let size = size.ok_or(RANGE)?;
+        let end = size.checked_add(at).ok_or(RANGE)?;
+        let b = m.bytes().get(at..end).ok_or(RANGE)?;
+        let ready = matches!(dtype, DType::Quant(_)) || m.floats(at, words(dtype, n)).is_ok();
+        if n > 0 && cfg!(target_endian = "little") && ready {
             let t = self.push(Op::Leaf, dtype, s, &[])?;
             let map = m.clone();
-            self.g.nodes[t.i as usize].buf = self.pool.map(Buf::Map { map, at, n: k });
+            self.g.nodes[t.i as usize].buf = self.pool.map(Buf::Map { map, at, n: size });
             return Ok(t);
         }
         let t = self.leaf(dtype, n, shape)?;
-        for (o, b) in self.writable(t, dtype, n)?.iter_mut().zip(b.chunks(4)) {
+        let out = self.writable(t, dtype, n)?;
+        if let DType::Quant(_) = dtype {
+            // Bytes in memory order.
+            for (o, b) in out.iter_mut().zip(b.chunks(4)) {
+                let mut w = [0; 4];
+                w[..b.len()].copy_from_slice(b);
+                *o = f32::from_ne_bytes(w);
+            }
+            return Ok(t);
+        }
+        for (o, b) in out.iter_mut().zip(b.chunks(4)) {
             let mut w = [0; 4];
             w[..b.len()].copy_from_slice(b);
             *o = f32::from_le_bytes(w);
         }
         Ok(t)
+    }
+
+    /// A copy of block-quantized weights, `[rows, cols]`.
+    ///
+    /// # Errors
+    ///
+    /// As [`mapped`](Engine::mapped).
+    pub fn quantized(&mut self, w: &QMatrix) -> Result<Lazy> {
+        let m = Map::from_bytes(w.as_bytes())?;
+        let shape = [w.rows(), w.cols()];
+        self.mapped(&m, 0, DType::Quant(w.qtype()), &shape)
     }
 
     /// Gives a realized tensor that is part of a file memory of its own.
@@ -619,7 +682,10 @@ impl Engine {
         let Buf::Map { map, at, n: k } = self.pool.get(n.buf) else {
             return Ok(());
         };
-        let (map, at, k) = (map.clone(), *at, *k);
+        if let DType::Quant(_) = n.dtype {
+            return bad("quantized weights are not written");
+        }
+        let (map, at, k) = (map.clone(), *at, k.div_ceil(4));
         let b = self.pool.take(&self.backend, k)?;
         let out = self.pool.get_mut(b).first_mut(k)?;
         out.copy_from_slice(map.floats(at, k)?);
@@ -981,6 +1047,13 @@ impl Engine {
         if n.dtype == dtype {
             return Ok(t);
         }
+        if let DType::Quant(_) = dtype {
+            return bad("weights are quantized with `QMatrix::quantize`");
+        }
+        if let DType::Quant(_) = n.dtype {
+            let x = self.push(Op::Decode, DType::F32, n.shape, &[t])?;
+            return self.cast(x, dtype);
+        }
         let op = match (n.dtype, dtype) {
             (_, DType::I32) => EOp::ToI,
             (DType::I32, _) => EOp::ToF,
@@ -1176,6 +1249,9 @@ impl Engine {
         fill: f32,
         parts: &[(Lazy, [usize; MAX_RANK])],
     ) -> Result<Lazy> {
+        if let DType::Quant(_) = dtype {
+            return bad(QUANT);
+        }
         if let (true, Some(&first)) = (dtype.is_half(), parts.first()) {
             let mut wide = [first; 2];
             for (w, p) in wide.iter_mut().zip(parts) {
@@ -1431,6 +1507,41 @@ impl Engine {
         }
     }
 
+    /// `t · wᵀ`, as a linear layer multiplies by its weights `w`,
+    /// `[out, in]`. Weights of [`DType::Quant`] are not decoded: each block
+    /// of a row of `t` is rounded to 8-bit integers, as llama.cpp and mimir
+    /// do, and results equal mimir's to the bit. They have no gradient.
+    ///
+    /// # Errors
+    ///
+    /// [`StatError::DimensionMismatch`] if the shapes do not fit,
+    /// [`StatError::InvalidParameter`] unless both hold floats or `w` is
+    /// quantized.
+    pub fn matmul_t(&mut self, t: Lazy, w: Lazy) -> Result<Lazy> {
+        let (n, m) = (*self.at(t)?, *self.at(w)?);
+        let DType::Quant(_) = m.dtype else {
+            let w = self.transpose(w)?;
+            return self.matmul(t, w);
+        };
+        if !n.dtype.is_float() {
+            return bad("the operation takes floats");
+        }
+        let r = n.shape.rank();
+        if r == 0 || m.shape.rank() != 2 {
+            return bad("quantized weights are a matrix");
+        }
+        if n.shape[r - 1] != m.shape[1] {
+            return Err(StatError::DimensionMismatch {
+                expected: m.shape[1],
+                found: n.shape[r - 1],
+            });
+        }
+        let mut s = n.shape;
+        s.set(r - 1, m.shape[0]);
+        let s = Dims::new(s.as_slice())?;
+        self.push(Op::QMatMul, n.dtype, s, &[t, w])
+    }
+
     fn check_index(&self, whole: &Dims, idx: Lazy, axis: usize) -> Result<Dims> {
         let i = self.at(idx)?;
         if i.dtype != DType::I32 {
@@ -1467,7 +1578,11 @@ impl Engine {
     pub fn gather(&mut self, t: Lazy, axis: usize, idx: Lazy) -> Result<Lazy> {
         let n = *self.at(t)?;
         let shape = self.check_index(&n.shape, idx, axis)?;
-        self.push(Op::Gather(axis as u8), n.dtype, shape, &[t, idx])
+        let dtype = match n.dtype {
+            DType::Quant(_) => DType::F32,
+            d => d,
+        };
+        self.push(Op::Gather(axis as u8), dtype, shape, &[t, idx])
     }
 
     /// `t` with each element of `src` added where `idx` says, like
@@ -2075,6 +2190,11 @@ impl Engine {
                     to(self, b, d)?;
                 }
             }
+            Op::QMatMul => {
+                let w = self.cast(b, DType::F32)?;
+                let d = self.matmul(g, w)?;
+                to(self, a, d)?;
+            }
             Op::Assemble { at, .. } => {
                 let r = n.shape.rank();
                 for k in 0..n.nargs as usize {
@@ -2156,7 +2276,7 @@ impl Engine {
                 let d = self.mul(g, s)?;
                 to(self, b, d)?;
             }
-            Op::Leaf | Op::Const(_) | Op::Rand { .. } | Op::Detach => {}
+            Op::Leaf | Op::Const(_) | Op::Rand { .. } | Op::Detach | Op::Decode => {}
         }
         Ok(())
     }

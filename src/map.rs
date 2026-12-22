@@ -149,12 +149,8 @@ impl Map {
     pub fn bytes(&self) -> &[u8] {
         match &*self.0 {
             Kind::Own(v, n) => {
-                debug_assert!(*n <= v.len() * 4);
-                let n = (*n).min(v.len() * 4);
-                // SAFETY: the vector's `v.len() * 4` bytes are initialized,
-                // `n` is not above that, any bytes are `u8`s, and the
-                // borrow of `self` keeps them alive and unwritten.
-                unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), n) }
+                let b = bytes_of(v);
+                &b[..(*n).min(b.len())]
             }
             #[cfg(any(unix, windows))]
             Kind::Pages(p) => p.bytes(),
@@ -184,6 +180,13 @@ impl Map {
             ))
         }
     }
+}
+
+/// The bytes of floats, as they lie in memory.
+pub(crate) fn bytes_of(v: &[f32]) -> &[u8] {
+    // SAFETY: a float is four initialized bytes, any of which are `u8`s,
+    // and the result borrows `v`.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
 #[cfg(unix)]

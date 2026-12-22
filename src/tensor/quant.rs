@@ -647,6 +647,21 @@ impl QMatrix {
     }
 }
 
+/// A [`QMatrix`] whose bytes lie elsewhere.
+#[derive(Clone, Copy)]
+pub(crate) struct QRef<'a> {
+    pub(crate) qt: QType,
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) data: &'a [u8],
+}
+
+impl QRef<'_> {
+    fn row_bytes(&self) -> usize {
+        self.cols / self.qt.block_size() * self.qt.block_bytes()
+    }
+}
+
 /// Scratch for [`qmatmul`]: the quantized rows of `x` and the partial sums
 /// of every product. Reuse one across calls so that
 /// they allocate nothing.
@@ -736,6 +751,41 @@ pub fn qmatmul(
     out: &mut [f32],
     scratch: &mut QScratch,
 ) -> Result<()> {
+    let w = QRef {
+        qt: w.qt,
+        rows: w.rows,
+        cols: w.cols,
+        data: &w.data,
+    };
+    multiply(x, m, &w, out, scratch)
+}
+
+/// `v` with at least `n` elements.
+fn grown<T: Copy + Default>(v: &mut Vec<T>, n: usize) -> Result<()> {
+    if v.len() < n {
+        v.try_reserve_exact(n - v.len())
+            .map_err(|_| StatError::InvalidParameter("out of memory"))?;
+        v.resize(n, T::default());
+    }
+    Ok(())
+}
+
+/// [`qmatmul`] by borrowed weights.
+pub(crate) fn multiply(
+    x: &[f32],
+    m: usize,
+    w: &QRef<'_>,
+    out: &mut [f32],
+    scratch: &mut QScratch,
+) -> Result<()> {
+    if !w.cols.is_multiple_of(w.qt.block_size()) {
+        return Err(StatError::InvalidParameter(
+            "quantized rows must be a whole number of blocks",
+        ));
+    }
+    if w.rows.checked_mul(w.row_bytes()) != Some(w.data.len()) {
+        return Err(StatError::InvalidParameter("matrix size overflows"));
+    }
     let (n, k) = (w.rows, w.cols);
     let xn = m
         .checked_mul(k)
@@ -770,9 +820,7 @@ pub fn qmatmul(
         sums: scratch_sums,
         tiles: scratch_tiles,
     } = scratch;
-    if act.len() < m * xstride {
-        act.resize(m * xstride, 0);
-    }
+    grown(act, m * xstride)?;
     let act = &mut act[..m * xstride];
     par::rows(act, xstride, k * 2, |first, rows| {
         for (i, dst) in rows.chunks_exact_mut(xstride).enumerate() {
@@ -783,8 +831,7 @@ pub fn qmatmul(
     let act = &act[..m * xstride];
     let wstride = w.row_bytes();
     if m >= TILE_MIN_ROWS && qkernel::has_tiles() {
-        tiled(w, act, m, xstride, out, scratch_tiles, scratch_sums);
-        return Ok(());
+        return tiled(w, act, m, xstride, out, scratch_tiles, scratch_sums);
     }
     let simd = qkernel::has_simd();
     let lanes = qkernel::lanes(qt);
@@ -792,9 +839,7 @@ pub fn qmatmul(
     // in tiles of x that stay in cache, into `lanes` sums per product.
     let tile = ((256 << 10) / xstride).max(4);
     let width = m * lanes;
-    if scratch_sums.len() < n * width {
-        scratch_sums.resize(n * width, 0.0);
-    }
+    grown(scratch_sums, n * width)?;
     let sums = &mut scratch_sums[..n * width];
     par::rows(sums, width, m * k / 8, |first, block| {
         for (t, acc) in block.chunks_exact_mut(width).enumerate() {
@@ -830,14 +875,14 @@ const TILE_GROUP: usize = 32;
 /// `x · Wᵀ` in tiles of sixteen rows of activations (see
 /// [`qkernel::tile_row`]); the same sums as the row kernels, bit for bit.
 fn tiled(
-    w: &QMatrix,
+    w: &QRef<'_>,
     act: &[u8],
     m: usize,
     xstride: usize,
     out: &mut [f32],
     tiles: &mut Vec<u8>,
     sums: &mut Vec<f32>,
-) {
+) -> Result<()> {
     let (qt, n) = (w.qt, w.rows);
     let nb = w.cols / qt.block_size();
     let wstride = w.row_bytes();
@@ -845,9 +890,7 @@ fn tiled(
     let nt = m.div_ceil(qkernel::TILE);
     // The kernels read the tiles 64 bytes at a time: start them on a
     // cache line so that no load straddles two.
-    if tiles.len() < nt * tile_bytes + 64 {
-        tiles.resize(nt * tile_bytes + 64, 0);
-    }
+    grown(tiles, nt * tile_bytes + 64)?;
     let skew = (64 - tiles.as_ptr() as usize % 64) % 64;
     let tiles = &mut tiles[skew..skew + nt * tile_bytes];
     par::rows(tiles, tile_bytes, tile_bytes, |first, block| {
@@ -859,9 +902,7 @@ fn tiled(
     let tiles = &tiles[..];
     let per = qkernel::TILE * qkernel::lanes(qt);
     let width = nt * per;
-    if sums.len() < n * width {
-        sums.resize(n * width, 0.0);
-    }
+    grown(sums, n * width)?;
     let sums = &mut sums[..n * width];
     par::rows(sums, width, m * w.cols / 32, |first, block| {
         for (t, acc) in block.chunks_exact_mut(width).enumerate() {
@@ -892,6 +933,7 @@ fn tiled(
             }
         }
     });
+    Ok(())
 }
 
 #[cfg(test)]

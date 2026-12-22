@@ -365,7 +365,7 @@ impl Plans {
             self.nodes.push(i as u32);
             let n = &g.nodes[i];
             let (tag, x) = if n.buf == NONE { op_key(&n.op) } else { (0, 0) };
-            key.push(tag << 40 | u64::from(x) << 8 | n.dtype as u64);
+            key.push(tag << 40 | u64::from(x) << 8 | n.dtype.code());
             sizes(key, &n.shape);
             if n.buf != NONE {
                 continue;
@@ -429,6 +429,8 @@ fn op_key(op: &Op) -> (u64, u32) {
         Op::Flip(m) => (8, u32::from(m)),
         Op::Reduce { max, mask } => (9, u32::from(max) << 8 | u32::from(mask)),
         Op::MatMul => (10, 0),
+        Op::QMatMul => (19, 0),
+        Op::Decode => (20, 0),
         Op::Assemble { .. } => (11, 0),
         Op::Gather(a) => (12, u32::from(a)),
         Op::ScatterAdd(a) => (13, u32::from(a)),
@@ -834,6 +836,24 @@ impl<'a> Compiler<'a> {
                 let v = self.product(a, b, n.shape);
                 self.put(l, v);
             }
+            Op::QMatMul | Op::Decode => {
+                let last = self.src(l, n.nargs as usize - 1);
+                let DType::Quant(q) = self.node(last).dtype else {
+                    return Err(StatError::InvalidParameter("the tensor has another type"));
+                };
+                let w = self.read(last);
+                let v = if n.op == Op::Decode {
+                    self.step(KernelOp::Decode(q), n.shape, &[w], 1)
+                } else {
+                    let mut x = self.read(self.src(l, 0));
+                    if !x.1.is_contiguous() {
+                        let s = x.1.shape;
+                        x = (self.copy(x.0, x.1, DType::F32), View::contiguous(s));
+                    }
+                    self.step(KernelOp::QMatMul(q), n.shape, &[x, w], 1)
+                };
+                self.put(l, v);
+            }
             Op::Assemble { at, .. } => {
                 let mut reads = Vec::with_capacity(n.nargs as usize);
                 for k in 0..n.nargs as usize {
@@ -1138,6 +1158,8 @@ impl<'a> Compiler<'a> {
             | KernelOp::Scatter { .. }
             | KernelOp::Whole { .. }
             | KernelOp::MatMul
+            | KernelOp::QMatMul(_)
+            | KernelOp::Decode(_)
             | KernelOp::Slide { .. } => true,
             KernelOp::Fused { code, .. } => code.iter().any(|i| i.op == EOp::ModI),
             _ => false,

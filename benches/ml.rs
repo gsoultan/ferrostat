@@ -801,6 +801,96 @@ fn main() {
         }
     }
 
+    {
+        // The same benchmark's CNN: two convolutions with pooling and two
+        // layers, 128 images of 28 × 28.
+        use ferrostat::engine::{Engine, Lazy, Window};
+        let small = cfg!(debug_assertions);
+        let n = if small { 4 } else { 128usize };
+        let mut g = Engine::new();
+        let same = Window {
+            padding: 1,
+            ..Window::default()
+        };
+        let halved = Window {
+            stride: 2,
+            ..Window::default()
+        };
+        let setup = |g: &mut Engine| -> ferrostat::Result<_> {
+            let mut state: Vec<[Lazy; 3]> = Vec::new();
+            for (i, s) in [
+                &[32, 1, 3, 3][..],
+                &[32],
+                &[64, 32, 3, 3],
+                &[64],
+                &[64 * 49, 128],
+                &[128],
+                &[128, 10],
+                &[10],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = g.randn(i as u64, s)?;
+                let r = g.mul_scalar(r, 0.02)?;
+                g.realize(&[r])?;
+                let z = vec![0.0; s.iter().product()];
+                state.push([r, g.data(&z, s)?, g.data(&z, s)?]);
+            }
+            let x = g.rand(9, &[n, 1, 28, 28])?;
+            g.realize(&[x])?;
+            let y: Vec<i32> = (0..10).cycle().take(n).collect();
+            let y = g.data_i32(&y, &[n])?;
+            Ok((state, x, y))
+        };
+        if let Ok((state, x, y)) = setup(&mut g) {
+            let p: Vec<_> = state.iter().map(|s| s[0]).collect();
+            let mut grads = Vec::new();
+            b.run(
+                "cnn_step_batch_128",
+                n as u64,
+                || -> ferrostat::Result<()> {
+                    let at = g.mark();
+                    let mut z = x;
+                    for l in 0..2 {
+                        z = g.conv(z, p[2 * l], Some(p[2 * l + 1]), same)?;
+                        z = g.relu(z)?;
+                        z = g.max_pool(z, &[2, 2], halved)?;
+                    }
+                    let z = g.reshape(z, &[n, 64 * 49])?;
+                    let z = g.matmul(z, p[4])?;
+                    let z = g.add(z, p[5])?;
+                    let z = g.relu(z)?;
+                    let z = g.matmul(z, p[6])?;
+                    let z = g.add(z, p[7])?;
+                    let l = g.cross_entropy(z, y)?;
+                    g.grad_into(l, &p, &mut grads)?;
+                    for (&[p, m, v], &d) in state.iter().zip(&grads) {
+                        let q = g.mul_scalar(p, 0.999_99)?;
+                        let m1 = g.mul_scalar(m, 0.9)?;
+                        let d1 = g.mul_scalar(d, 0.1)?;
+                        let m1 = g.add(m1, d1)?;
+                        let v1 = g.mul_scalar(v, 0.999)?;
+                        let d2 = g.mul(d, d)?;
+                        let d2 = g.mul_scalar(d2, 0.001)?;
+                        let v1 = g.add(v1, d2)?;
+                        let r = g.sqrt(v1)?;
+                        let r = g.mul_scalar(r, 1.5)?;
+                        let r = g.add_scalar(r, 1e-8)?;
+                        let u = g.div(m1, r)?;
+                        let u = g.mul_scalar(u, 1e-3)?;
+                        let q = g.sub(q, u)?;
+                        g.assign(p, q)?;
+                        g.assign(m, m1)?;
+                        g.assign(v, v1)?;
+                    }
+                    g.realize(&[l])?;
+                    g.release(at)
+                },
+            );
+        }
+    }
+
     b.group("nn");
     {
         // GCN and GAT over 100 000 nodes and 1 000 000 edges, 32 features.

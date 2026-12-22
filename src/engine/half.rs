@@ -10,10 +10,10 @@ use super::view::{Runs, View};
 
 /// The 32-bit words that `n` elements take.
 pub(super) fn words(t: DType, n: usize) -> usize {
-    if t.is_half() {
-        n.div_ceil(2)
-    } else {
-        n
+    match t {
+        DType::BF16 | DType::F16 => n.div_ceil(2),
+        DType::Quant(q) => q.bytes(n).unwrap_or(0).div_ceil(4),
+        _ => n,
     }
 }
 
