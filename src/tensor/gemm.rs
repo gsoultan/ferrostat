@@ -662,7 +662,7 @@ pub(crate) fn gemm(
                 let a = a.from(0, k0);
                 // Blocks of rows, and of columns where rows are too few.
                 let rows = m
-                    .div_ceil(threads * if threads > 1 { 3 } else { 1 })
+                    .div_ceil(threads * if threads > 1 { 8 } else { 1 })
                     .next_multiple_of(g.mr)
                     .min(g.mc);
                 let down = m.div_ceil(rows);
