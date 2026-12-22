@@ -58,6 +58,8 @@ macro_rules! simd {
     (@go $go:ident [$g:ident] $s:path, $($arg:ident),*) => { $go::<$s>($($arg),*) };
 }
 
+#[cfg(target_arch = "x86_64")]
+mod pool;
 mod winograd;
 
 /// The geometry of a convolution of `n` images of `g` groups of `c`
@@ -473,7 +475,12 @@ pub(crate) fn max_pool(cv: &Conv, x: &[f32], out: &mut [f32]) -> Result<()> {
     }
     if squares(cv) {
         share(out, oo, whole, |(u, o)| {
-            square_max(&x[u * plane..][..plane], cv.i[2], cv.o[2], o);
+            let x = &x[u * plane..][..plane];
+            #[cfg(target_arch = "x86_64")]
+            if pool::max(x, [cv.o[1], cv.i[2], cv.o[2]], o) {
+                return;
+            }
+            square_max(x, cv.i[2], cv.o[2], o);
         });
         return Ok(());
     }
@@ -553,9 +560,13 @@ pub(crate) fn max_pool_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -
     if squares(cv) {
         share(out, plane, whole, |(u, o)| {
             let (w, ow) = (cv.i[2], cv.o[2]);
-            let end = cv.o[1] * 2 * w;
-            square_grad(&x[u * plane..][..plane], w, ow, &dy[u * oo..][..oo], o);
-            o[end..].fill(0.0);
+            let (x, d) = (&x[u * plane..][..plane], &dy[u * oo..][..oo]);
+            o[cv.o[1] * 2 * w..].fill(0.0);
+            #[cfg(target_arch = "x86_64")]
+            if pool::grad(x, [cv.o[1], w, ow], d, o) {
+                return;
+            }
+            square_grad(x, w, ow, d, o);
         });
         return Ok(());
     }
@@ -1282,6 +1293,19 @@ mod tests {
             assert!(same(&m0, &m1), "{cv:?}");
             assert!(p0.iter().zip(&p1).all(|(&a, b)| a == b.to_bits() as usize));
             assert_eq!(g0, g1, "{cv:?}");
+            if square && cv.c * cv.n > 0 {
+                // The portable kernels, plane by plane.
+                let (w, ow, used) = (cv.i[2], cv.o[2], 2 * cv.o[1] * cv.i[2]);
+                for u in 0..units.n {
+                    let (x, d) = (&x[u * plane..][..plane], &dy[u * oo..][..oo]);
+                    let (mut m, mut g) = (vec![1.0; oo], vec![1.0; plane]);
+                    square_max(x, w, ow, &mut m);
+                    square_grad(x, w, ow, d, &mut g);
+                    let bits = |a: &[f32]| a.iter().map(|a| a.to_bits() << 1).collect::<Vec<_>>();
+                    assert!(same(&m, &m1[u * oo..][..oo]), "{cv:?}");
+                    assert_eq!(bits(&g[..used]), bits(&g1[u * plane..][..used]), "{cv:?}");
+                }
+            }
             assert!(unfold(&cv, &x[1..], 0.0, &mut u1).is_err());
             assert!(max_pool(&cv, &x, &mut m1[1..]).is_err());
         }
