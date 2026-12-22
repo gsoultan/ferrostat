@@ -1,6 +1,6 @@
 # ferrostat
 
-Statistics and machine learning for Rust, written from scratch, with one dependency (looma, for multi-core loops).
+Statistics and machine learning for Rust, written from scratch, with two small dependencies (looma, for multi-core loops, and mim, for model files).
 
 ferrostat aims to cover what a standard statistics library offers, in the spirit of SciPy's `stats` module and R's base `stats` package, plus core machine learning, as a native Rust crate for Rust applications. The full scope and milestones are in [SPEC.md](SPEC.md).
 
@@ -67,6 +67,7 @@ let accuracy = metrics::accuracy(&y_test, &labels)?;
 | `tensor` | N-dimensional `f32`/`f64` tensors and reverse-mode autograd on a tape: broadcasting element-wise ops (GELU, SiLU, softplus …), batched matmul, reductions, softmax, reshape/permute/narrow/cat/stack/pad/flip/unfold, gather/scatter, sort/top-k, cumulative sums and maxima, `where`, embedding lookup, fused cross-entropy, layer norm, conv1d/2d/3d, max/avg pooling, Gamma and Poisson draws, batched linear algebra (solve, triangular solve, Cholesky, inverse, det, slogdet, QR, eigh, SVD) and Fourier transforms (fft, ifft, rfft, irfft, any length); forward mode with dual numbers, VJP/JVP, Jacobians, Hessians, checkpointing, vmap and scan; half-precision (`Bf16`, `F16`) and ggml block-quantized weights (`Q8_0`, `Q4_K`, `Q6_K`) with SIMD integer products, bit-identical to mimir; every gradient checked against finite differences; training steps allocate nothing after the first few |
 | `engine` | a lazy tensor engine, ported from mimir: operations record a graph (convolutions, attention, scans, sorts, FFTs, linear algebra, half precision, quantized weights and memory-mapped files included), elementwise runs fuse into one loop, shape operations are views, memory is planned and updates happen in place; gradients of any order; a repeated training step replays its plan and allocates nothing; same bits as mimir's portable kernels |
 | `map` | files mapped into memory, whose parts the engine reads without copying |
+| `model` | runs `.mim` model files: every operation and composite of the format, sessions with variables, no allocation in repeated runs; saves and loads the weights of a network by name |
 | `train` | a training loop, ported from mimir's `nn.Fit`: metrics, schedules, early stopping, micro-batches, memory budgets, loss scaling, precise batch-norm statistics, replicas on several threads, and checkpoints from which a run continues bit for bit |
 | `data` | batches for training from memory, CSV, Parquet and IDX (MNIST) files, plain or compressed, shuffled in mimir's order and read ahead on other threads in constant memory |
 | `parquet`, `codec` | Parquet files read a column chunk at a time; gzip, Snappy and Zstandard decoders; no `unsafe`, no panic on damaged input |
@@ -75,7 +76,7 @@ let accuracy = metrics::accuracy(&y_test, &labels)?;
 | `text` | BERT's WordPiece tokenizer (same tokens as Hugging Face's `BertTokenizer`; allocation-free, parallel batches), vocabulary building, and a BERT encoder with a classifier head (base, mini and tiny shapes) |
 | `audio` | FFT of any length, WAV files (fuzz-safe), band-limited resampling, spectrograms, mel filterbanks, log mels and MFCCs matching torchaudio, and a CNN sound classifier |
 | `rl` | PPO, DQN, CartPole and Chain environments, and offline learning from logs (fitted Q-iteration on boosted trees, doubly robust off-policy estimates) |
-| `llm` | Llama-family decoders (Llama 1–3, Qwen 2/3 and Gemma 2/3 options: GQA, RoPE, sliding windows, soft caps), training with learn masks, KV-cache generation, top-k/top-p sampling, LoRA fine-tuning with adapter save, load and merge |
+| `llm` | Llama-family decoders (Llama 1–3, Qwen 2/3 and Gemma 2/3 options: GQA, RoPE, sliding windows, soft caps), training with learn masks, KV-cache generation, top-k/top-p sampling, LoRA fine-tuning with adapter save, load and merge; `Pretrained` does the same with Llama, Qwen 2/3, Gemma 2/3 and Phi 3 models of `.mim` files, quantized or not |
 | `automl` | automatic model search over boosted trees, random forests, linear models, SVMs, k-NN and naive Bayes: cross-validated log loss or RMSE, random settings, greedy ensemble blends |
 | `preprocessing` | standard and min-max scalers, train/test split, k-fold and stratified k-fold |
 
@@ -107,7 +108,7 @@ The feature is pure Rust with no dependencies and is off by default, so it costs
 - **Plain inputs.** Functions take `&[f64]`, so they work with whatever data the application already has.
 - **Reproducible randomness.** Anything random takes an explicit `Rng`, so the same seed gives the same result.
 - **Fast and allocation-free on hot paths.** Reductions never allocate; order statistics use `O(n)` selection with stack scratch for small inputs, and `*_in_place` / `*_sorted` forms avoid copies entirely. A counting-allocator test enforces this.
-- **One approved dependency.** The only crate ferrostat uses is [looma](https://crates.io/crates/looma), a zero-allocation data-parallel runtime with no dependencies of its own, for multi-core loops. All the math is written from scratch, and model save/load will use a format of our own.
+- **Only approved dependencies.** ferrostat uses [looma](https://crates.io/crates/looma), a zero-allocation data-parallel runtime, for multi-core loops, and `mim`, the reader and writer of [`.mim` model files](https://github.com/gsoultan/mimir-model). Neither has dependencies of its own. All the math is written from scratch.
 - **Checked against exact references.** Every expected value in the test suite is computed at 512 bits with ferrostat's own arbitrary-precision arithmetic and rounded once to `f64`, so the tests hold the correctly rounded answers. The generator is pure Rust; no Python or third-party tool is involved.
 
 ## Development

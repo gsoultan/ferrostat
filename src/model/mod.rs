@@ -31,10 +31,13 @@
 mod load;
 mod run;
 mod stdlib;
+mod weights;
 
 pub use run::{Feed, Session};
+pub use weights::Weights;
 
 pub(crate) use load::{stored, Stored};
+pub(crate) use weights::written;
 
 use crate::error::{Result, StatError};
 use crate::map::Map;

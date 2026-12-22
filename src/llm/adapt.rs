@@ -6,7 +6,7 @@ use super::{LoraConfig, Pretrained};
 use crate::engine::{DType, Engine, Lazy};
 use crate::error::{Result, StatError};
 use crate::map::Map;
-use crate::model::{file_error, stored, Stored};
+use crate::model::{file_error, stored, written, Stored};
 use crate::random::Rng;
 use crate::tensor::{quant, QType, Tape, Tensor, Var};
 use mim::{Metadata, SectionKind, Value, ValueRef};
@@ -492,14 +492,5 @@ impl Pretrained {
                 .map_err(file_error)?;
         }
         out.write_file(path).map_err(written)
-    }
-}
-
-/// The error of writing a file.
-#[allow(clippy::needless_pass_by_value)]
-fn written(e: mim::Error) -> StatError {
-    match e.code() {
-        mim::Code::Io => StatError::Io(std::io::ErrorKind::Other),
-        _ => file_error(e),
     }
 }

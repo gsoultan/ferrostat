@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased: model files (mimir engine port, step E5)
+
+- `model` runs `.mim` files, the format of mimir-model: all 33 operations
+  and 31 composites, on every type but `f64`. A session keeps its variables,
+  such as a cache of keys and values, and writes them in place; a run with
+  shapes seen before allocates nothing. The format's conformance corpus
+  passes, and exported networks agree with PyTorch, ONNX Runtime and the
+  format's own executor.
+- `llm::Pretrained` reads language models from those files: Llama, Qwen 2
+  and 3, Gemma 2 and 3, and Phi 3. It generates, scores texts, gives
+  embeddings, trains LoRA pairs through frozen quantized weights, keeping
+  the inputs of blocks alone if memory is short, merges them, quantizes,
+  and saves models and adapters. With the weights decoded, the logits of all
+  six families are within 2.1e-5 of `f64` references, which is rounding, and
+  every token picked is the same; quantized, they are as near as
+  llama.cpp's. Generating allocates nothing once warm.
+- An adapter of another family is refused; mimir loads it if the shapes fit.
+- `model::Weights` and `Model::load` save and load the parameters of a tape
+  by name, all or none, and convert between widths and from quantized
+  types. `turned` and `load_turned` are for the `[out, in]` matrices of
+  linear layers in files of mimir and PyTorch.
+- Attention reads keys and values of 16 bits, and products read weights of
+  16 bits, where they lie, without widening them first.
+- A new dependency, approved by the maintainer: `mim`, the reader and writer
+  of the format, which has none of its own. It comes from git, so ferrostat
+  cannot be published on crates.io before `mim` is.
+- Not yet: importing GGUF files.
+- On 4 cores (Xeon, 2.1 GHz, AVX-512) against mimir, a Llama of 90 million
+  weights, best of 15 and the median of two to five such runs taken in
+  turns on a machine that other programs share:
+
+  | | ferrostat | mimir |
+  |---|---|---|
+  | prompt of 64 tokens, Q4_K | 31 ms | 51 ms |
+  | the same, Q8_0 | 40 ms | 111 ms |
+  | the same, 16-bit | 82 ms | 154 ms |
+  | one token, Q4_K | 3.6 ms | 3.2 ms |
+  | the same, Q8_0 | 3.8 ms | 4.1 ms |
+  | the same, 16-bit | 13 ms | 90 ms |
+  | LoRA step, 2 texts of 64 tokens, Q4_K | 211 ms | 297 ms |
+  | the same, Q8_0 | 235 ms | 427 ms |
+
+  One token reads every weight once, so with quantized weights the speed of
+  the memory sets its time, and the two are level.
+
 ## Unreleased: training and data (mimir engine port, step E4)
 
 - `train::Trainer`, the port of mimir's `nn.Fit`: epochs, evaluation and
