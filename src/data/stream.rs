@@ -17,7 +17,7 @@ const CLASS: StatError = StatError::InvalidParameter("a target is not a class");
 /// The examples of a chunk, which a thread reads at once: up to 4 MiB of
 /// them, and up to 8192.
 pub(super) fn chunk_rows(features: usize) -> usize {
-    ((4 << 20) / (4 * (features + 1))).clamp(1, 8192)
+    ((1 << 20) / features.saturating_add(1)).clamp(1, 8192)
 }
 
 /// Calls `f`, whose panic becomes an error.
@@ -57,11 +57,14 @@ const MESSAGES: usize = 4;
 const CHUNKS: usize = 3;
 
 impl Pipe {
-    fn new() -> Self {
+    /// With all the chunks, of which the system gives out the memory only
+    /// when they are first filled.
+    fn new(features: usize) -> Self {
+        let n = chunk_rows(features);
         let mut free = Vec::with_capacity(CHUNKS);
         free.resize_with(CHUNKS, || Chunk {
-            x: Vec::new(),
-            y: Vec::new(),
+            x: vec![0.0; n * features],
+            y: vec![0.0; n],
             n: 0,
         });
         Self {
@@ -279,10 +282,6 @@ impl<S: Source> Reader<S> {
                 *spare = Some(c);
                 return Ok(());
             }
-            if c.y.is_empty() {
-                let n = chunk_rows(f);
-                (c.x, c.y) = (vec![0.0; n * f], vec![0.0; n]);
-            }
             let n = match rows.read(&mut c.x, &mut c.y) {
                 Ok(n) if n <= c.y.len() => n,
                 r => {
@@ -484,7 +483,7 @@ impl<S: Source> Stream<S> {
         self.run = 0;
         self.shared.set(0, |_| {});
         for first in 0..step {
-            let pipe = Arc::new(Pipe::new());
+            let pipe = Arc::new(Pipe::new(self.f));
             let reader = Reader {
                 source: self.source.clone(),
                 shared: self.shared.clone(),
