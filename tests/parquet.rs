@@ -146,7 +146,10 @@ fn schemas_are_described_and_misuse_is_an_error() {
         File::open("tests/fixtures/none.parquet"),
         Err(StatError::Io(std::io::ErrorKind::NotFound))
     ));
-    assert_eq!(File::open("tests/fixtures/split.parquet").unwrap().rows(), 400);
+    assert_eq!(
+        File::open("tests/fixtures/split.parquet").unwrap().rows(),
+        400
+    );
 }
 
 #[test]

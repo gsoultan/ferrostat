@@ -100,6 +100,7 @@ pub mod automl;
 #[cfg(feature = "bigfloat")]
 pub mod bigfloat;
 pub mod codec;
+pub mod data;
 pub mod density;
 pub mod descriptive;
 pub mod distributions;

@@ -1,5 +1,6 @@
 use super::{put, repeat, room, take, word, LARGE};
 use crate::error::{Result, StatError};
+use std::cell::Cell;
 
 const BAD: StatError = StatError::InvalidParameter("malformed Zstandard data");
 const DICTIONARY: StatError = StatError::InvalidParameter("Zstandard data that needs a dictionary");
@@ -14,20 +15,20 @@ const BLOCK: usize = 1 << 17;
 ///
 /// [`StatError::InvalidParameter`] if a frame is malformed or needs a
 /// dictionary, or there are more than `limit` bytes.
-pub fn zstd(mut src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> {
-    let end = out.len().saturating_add(limit);
-    let mut d = Box::new(Decoder::new());
-    while !src.is_empty() {
-        match take(&mut src, 4).ok_or(BAD)? {
-            0xfd2f_b528 => d.frame(&mut src, out, end)?,
-            m if m & 0xffff_fff0 == 0x184d_2a50 => {
-                let n = take(&mut src, 4).ok_or(BAD)? as usize;
-                src = src.get(n..).ok_or(BAD)?;
-            }
-            _ => return Err(BAD),
-        }
-    }
-    Ok(())
+pub fn zstd(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<()> {
+    // Its tables are kept for the thread's next call.
+    let mut d = SPARE
+        .try_with(Cell::take)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| Box::new(Decoder::new()));
+    let r = d.frames(src, out, out.len().saturating_add(limit));
+    let _ = SPARE.try_with(|s| s.set(Some(d)));
+    r
+}
+
+thread_local! {
+    static SPARE: Cell<Option<Box<Decoder>>> = const { Cell::new(None) };
 }
 
 /// Bits read from the end of a stream to its start. Those before the start
@@ -289,6 +290,20 @@ impl Decoder {
             recent: [1, 4, 8],
             literals: Vec::new(),
         }
+    }
+
+    fn frames(&mut self, mut src: &[u8], out: &mut Vec<u8>, end: usize) -> Result<()> {
+        while !src.is_empty() {
+            match take(&mut src, 4).ok_or(BAD)? {
+                0xfd2f_b528 => self.frame(&mut src, out, end)?,
+                m if m & 0xffff_fff0 == 0x184d_2a50 => {
+                    let n = take(&mut src, 4).ok_or(BAD)? as usize;
+                    src = src.get(n..).ok_or(BAD)?;
+                }
+                _ => return Err(BAD),
+            }
+        }
+        Ok(())
     }
 
     fn frame(&mut self, src: &mut &[u8], out: &mut Vec<u8>, end: usize) -> Result<()> {

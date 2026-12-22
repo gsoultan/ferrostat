@@ -291,6 +291,17 @@ impl<R: Read> Gunzip<R> {
         }
     }
 
+    /// Reads `src` instead, from its start, with the same buffers.
+    pub fn reset(&mut self, src: R) {
+        let b = &mut self.bits;
+        b.src = src;
+        (b.at, b.len, b.word, b.have) = (0, 0, 0, 0);
+        self.state = State::Header;
+        (self.last, self.first) = (false, true);
+        (self.len, self.given) = (0, 0);
+        (self.crc, self.size) = (0, 0);
+    }
+
     /// Reads a member's header, or the end of the stream.
     fn header(&mut self) -> Result<()> {
         let b = &mut self.bits;
