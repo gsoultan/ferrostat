@@ -766,7 +766,34 @@ fn assemble<'a>(
 ) {
     let r = shape.rank();
     let width = if r == 0 { 1 } else { shape[r - 1] };
+    // Short rows of pieces that lie side by side: a piece at a time.
+    let beside = r > 0
+        && width <= 16
+        && starts.iter().enumerate().all(|(p, start)| {
+            let v = input(p).1;
+            v.is_contiguous()
+                && v.shape.as_slice()[..r - 1] == shape.as_slice()[..r - 1]
+                && start[..r - 1].iter().all(|&s| s == 0)
+        });
     par::rows(out, width, width, |first, blk| {
+        if beside {
+            blk.fill(fill);
+            for (p, start) in starts.iter().enumerate() {
+                let (d, v) = input(p);
+                let len = v.shape[r - 1];
+                let d = &d[v.offset + first * len..];
+                let rows = blk.chunks_exact_mut(width);
+                if len == 1 {
+                    let at = start[r - 1];
+                    rows.zip(d).for_each(|(o, &x)| o[at] = x);
+                } else if len > 0 {
+                    for (o, x) in rows.zip(d.chunks_exact(len)) {
+                        o[start[r - 1]..][..len].copy_from_slice(x);
+                    }
+                }
+            }
+            return;
+        }
         for (i, row) in blk.chunks_exact_mut(width).enumerate() {
             row.fill(fill);
             for (p, start) in starts.iter().enumerate() {
