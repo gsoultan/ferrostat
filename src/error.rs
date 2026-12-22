@@ -56,6 +56,27 @@ pub enum StatError {
         /// The number of iterations performed.
         iterations: usize,
     },
+    /// Reading or writing a file failed.
+    Io(std::io::ErrorKind),
+    /// A value in a file of data cannot be used.
+    BadData {
+        /// Which of the shards (files, or row groups of Parquet files) it
+        /// is in, from 0.
+        shard: usize,
+        /// Its line, from 1, in a text file, or its row in the file, from
+        /// 0, in others.
+        row: u64,
+        /// Its column, from 0.
+        column: usize,
+        /// What is wrong with it.
+        what: &'static str,
+    },
+}
+
+impl From<std::io::Error> for StatError {
+    fn from(e: std::io::Error) -> Self {
+        StatError::Io(e.kind())
+    }
 }
 
 impl fmt::Display for StatError {
@@ -84,6 +105,13 @@ impl fmt::Display for StatError {
                 f,
                 "{algorithm} did not converge after {iterations} iterations"
             ),
+            StatError::Io(kind) => write!(f, "input or output failed: {kind}"),
+            StatError::BadData {
+                shard,
+                row,
+                column,
+                what,
+            } => write!(f, "shard {shard}, row {row}, column {column}: {what}"),
         }
     }
 }
