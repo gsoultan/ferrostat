@@ -359,29 +359,34 @@ impl CsvRows {
     }
 
     /// The numbers of a line that holds nothing else, the usual case.
-    /// Returns whether it is one.
+    /// Returns the target's text, or `None` for another line.
     #[inline]
-    fn quick(mut b: &[u8], target: usize, x: &mut [f32], y: &mut f32) -> bool {
+    fn quick<'a>(mut b: &'a [u8], target: usize, x: &mut [f32], y: &mut f32) -> Option<&'a [u8]> {
         let n = x.len() + 1;
+        let mut text = None;
         let (head, tail) = x.split_at_mut(target);
         let all = head.iter_mut().chain(std::iter::once(y)).chain(tail);
         for (i, v) in all.enumerate() {
-            let Some((got, at)) = quick(b) else {
-                return false;
-            };
+            let (got, at) = quick(b)?;
             *v = got;
+            if i == target {
+                text = b.get(..at);
+            }
             match b.get(at) {
                 Some(b',') if i + 1 < n => b = &b[at + 1..],
                 None if i + 1 == n => {}
-                _ => return false,
+                _ => return None,
             }
         }
-        true
+        text
     }
 
     fn parse(&mut self, s: &Schema, line: Range<usize>, x: &mut [f32], y: &mut f32) -> Result<()> {
-        if s.classes.is_none() && Self::quick(&self.lines.buf[line.clone()], s.target, x, y) {
-            return Ok(());
+        if s.classes.is_none() {
+            let line = &self.lines.buf[line.clone()];
+            if Self::quick(line, s.target, x, y).is_some() {
+                return Ok(());
+            }
         }
         self.split(&line)?;
         if self.fields.len() != s.names.len() {
@@ -576,6 +581,18 @@ pub fn read_csv(
     let (mut x, mut labels, mut ends) = (Vec::new(), Vec::new(), Vec::new());
     let mut numbers = lines_of(*classes == Classes::Numbers);
     while let Some(line) = rows.line()? {
+        if let Some(v) = &mut numbers {
+            let (at, mut y) = (x.len(), 0.0);
+            x.resize(at + f, 0.0);
+            let line = &rows.lines.buf[line.clone()];
+            if let Some(text) = CsvRows::quick(line, s.target, &mut x[at..], &mut y) {
+                v.push(y);
+                labels.extend_from_slice(text);
+                ends.push((labels.len(), rows.lines.number));
+                continue;
+            }
+            x.truncate(at);
+        }
         rows.split(&line)?;
         if rows.fields.len() != f + 1 {
             return Err(rows.bad(rows.fields.len().min(f + 1), COLUMNS));
