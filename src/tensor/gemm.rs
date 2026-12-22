@@ -359,8 +359,40 @@ mod x86 {
         blocks * 8
     }
 
+    /// The sums of the lanes of each, the high half onto the low one until
+    /// one is left.
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    fn sums8(v: [__m256; 4]) -> [f32; 4] {
+        let mut q = [_mm_setzero_ps(); 4];
+        for (q, v) in q.iter_mut().zip(v) {
+            *q = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+        }
+        let [a, b, c, d] = q;
+        let (ab, ba) = (_mm_unpacklo_ps(a, b), _mm_unpackhi_ps(a, b));
+        let (cd, dc) = (_mm_unpacklo_ps(c, d), _mm_unpackhi_ps(c, d));
+        let (ab, cd) = (_mm_add_ps(ab, ba), _mm_add_ps(cd, dc));
+        let s = _mm_add_ps(_mm_movelh_ps(ab, cd), _mm_movehl_ps(cd, ab));
+        let mut o = [0.0; 4];
+        // SAFETY: `o` holds one vector.
+        unsafe { _mm_storeu_ps(o.as_mut_ptr(), s) };
+        o
+    }
+
+    /// As [`sums8`].
+    #[inline]
+    #[target_feature(enable = "avx512f,avx2,fma")]
+    fn sums16(v: [__m512; 4]) -> [f32; 4] {
+        let mut h = [_mm256_setzero_ps(); 4];
+        for (h, v) in h.iter_mut().zip(v) {
+            let high = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v)));
+            *h = _mm256_add_ps(_mm512_castps512_ps256(v), high);
+        }
+        sums8(h)
+    }
+
     macro_rules! dots {
-        ($name:ident, $feat:literal, $lanes:literal, $zero:expr, $load:path, $fma:path, $add:path, $store:path) => {
+        ($name:ident, $feat:literal, $lanes:literal, $zero:expr, $load:path, $fma:path, $add:path, $sum:path) => {
             /// `x` times each `y`, over `x`'s length, which every `y` has.
             #[target_feature(enable = $feat)]
             pub(super) fn $name(x: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
@@ -380,23 +412,39 @@ mod x86 {
                         }
                     }
                 }
-                std::array::from_fn(|j| {
-                    let mut l = [0.0f32; $lanes];
-                    // SAFETY: `l` holds one vector.
-                    unsafe { $store(l.as_mut_ptr(), $add(r[j][0], r[j][1])) };
-                    let tail = steps * 2 * $lanes;
-                    for (q, (&x, &y)) in x[tail..].iter().zip(&y[j][tail..]).enumerate() {
-                        l[q % $lanes] = x.mul_add(y, l[q % $lanes]);
-                    }
-                    let mut h = $lanes / 2;
-                    while h > 0 {
-                        for i in 0..h {
-                            l[i] += l[i + h];
+                // The rest, a vector at a time, the last one with zeros past
+                // the end; then halves onto halves.
+                let tail = steps * 2 * $lanes;
+                let mut v = [$zero; 4];
+                for (v, r) in v.iter_mut().zip(&r) {
+                    *v = $add(r[0], r[1]);
+                }
+                for at in (tail..x.len()).step_by($lanes) {
+                    let left = x.len() - at;
+                    if left >= $lanes {
+                        // SAFETY: as above.
+                        unsafe {
+                            let x = $load(x.as_ptr().add(at));
+                            for (v, y) in v.iter_mut().zip(&y) {
+                                *v = $fma(x, $load(y.as_ptr().add(at)), *v);
+                            }
                         }
-                        h /= 2;
+                    } else {
+                        let mut l = [[0.0f32; $lanes]; 5];
+                        l[0][..left].copy_from_slice(&x[at..]);
+                        for (l, y) in l[1..].iter_mut().zip(&y) {
+                            l[..left].copy_from_slice(&y[at..]);
+                        }
+                        // SAFETY: each holds one vector.
+                        unsafe {
+                            let x = $load(l[0].as_ptr());
+                            for (v, y) in v.iter_mut().zip(&l[1..]) {
+                                *v = $fma(x, $load(y.as_ptr()), *v);
+                            }
+                        }
                     }
-                    l[0]
-                })
+                }
+                $sum(v)
             }
         };
     }
@@ -408,7 +456,7 @@ mod x86 {
         _mm512_loadu_ps,
         _mm512_fmadd_ps,
         _mm512_add_ps,
-        _mm512_storeu_ps
+        sums16
     );
     dots!(
         dots_avx2,
@@ -418,7 +466,7 @@ mod x86 {
         _mm256_loadu_ps,
         _mm256_fmadd_ps,
         _mm256_add_ps,
-        _mm256_storeu_ps
+        sums8
     );
 }
 #[cfg(target_arch = "x86_64")]
