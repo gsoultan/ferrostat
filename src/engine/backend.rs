@@ -7,12 +7,15 @@
 
 use super::eval::{self, EOp, Input, Instr, Program, Src, CHUNK, MAX_INS, MAX_OUTS};
 use super::view::{Dims, Runs, View, MAX_RANK};
+use super::whole::{self, Whole};
 use super::window::Slide;
 use super::{eval::max, gomath};
+use crate::audio::fft::Fft;
 use crate::error::{Result, StatError};
 use crate::ml::par;
 use crate::tensor::conv::{self, Conv};
 use crate::tensor::gemm::{gemm, Mat};
+use std::sync::Arc;
 
 /// What a [`Kernel`] computes. `Int32` elements lie in the `f32` buffers
 /// as their bits.
@@ -41,8 +44,16 @@ pub(super) enum KernelOp {
     Gather { axis: usize },
     /// `out = in0; out[m with m[axis] = in1[m]] += in2[m]`.
     ScatterAdd { axis: usize, int: bool },
+    /// The same with `=` for `+=`: the last along the axis stays.
+    Scatter { axis: usize },
     /// A convolution, pooling or windows; every input is contiguous.
     Slide { kind: Slide, cv: Conv, fill: f32 },
+    /// A kernel over whole inputs, which are contiguous but for a mask.
+    Whole {
+        op: Whole,
+        seed: u64,
+        fft: Option<Arc<Fft>>,
+    },
     /// Philox4x32-10 uniforms in `[0, 1)` or Box-Muller normals.
     Rand { seed: u64, normal: bool },
 }
@@ -173,11 +184,29 @@ impl Backend for Cpu {
                 let ((d, v), (idx, vi)) = (input(0)?, input(1)?);
                 gather(d, v, idx, vi, *axis, out)?;
             }
+            KernelOp::Scatter { axis } => {
+                let ((d, v), (idx, vi), (s, vs)) = (input(0)?, input(1)?, input(2)?);
+                let vc = v.coalesce();
+                par::rows(out, 1, 2, |first, blk| eval::load(d, &vc, first, blk));
+                scatter(idx, vi, s, vs, &k.shape, *axis, out, |_, x| x)?;
+            }
+            KernelOp::Whole { op, seed, fft } => {
+                let ins = whole::Inputs {
+                    at: input,
+                    n: ins.len(),
+                };
+                whole::run(op, *seed, fft.as_deref(), &k.shape, &ins, out)?;
+            }
             KernelOp::ScatterAdd { axis, int } => {
                 let ((d, v), (idx, vi), (s, vs)) = (input(0)?, input(1)?, input(2)?);
                 let vc = v.coalesce();
                 par::rows(out, 1, 2, |first, blk| eval::load(d, &vc, first, blk));
-                scatter_add(idx, vi, s, vs, &k.shape, *axis, *int, out)?;
+                if *int {
+                    let add = |y, x| SumI::done(SumI::join(SumI::of(y), SumI::of(x)));
+                    scatter(idx, vi, s, vs, &k.shape, *axis, out, add)?;
+                } else {
+                    scatter(idx, vi, s, vs, &k.shape, *axis, out, |y, x| y + x)?;
+                }
             }
             KernelOp::Slide { kind, cv, fill } => {
                 let whole = |i: usize| -> Result<&[f32]> {
@@ -562,15 +591,15 @@ fn gather(d: &[f32], v: &View, idx: &[f32], vi: &View, axis: usize, out: &mut [f
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scatter_add(
+fn scatter(
     idx: &[f32],
     vi: &View,
     s: &[f32],
     vs: &View,
     shape: &Dims,
     axis: usize,
-    int: bool,
     out: &mut [f32],
+    f: impl Fn(f32, f32) -> f32,
 ) -> Result<()> {
     let limit = shape[axis];
     let mut base = View {
@@ -599,11 +628,7 @@ fn scatter_add(
                     return Err(INDEX);
                 }
                 let y = &mut out[o.wrapping_add_signed(i.cast_signed() * stride)];
-                *y = if int {
-                    SumI::done(SumI::join(SumI::of(*y), SumI::of(x)))
-                } else {
-                    *y + x
-                };
+                *y = f(*y, x);
                 o = o.wrapping_add_signed(step);
             }
             at += run;
@@ -613,12 +638,13 @@ fn scatter_add(
     Ok(())
 }
 
-/// Philox4x32-10 (Salmon et al., 2011): block `i` under `seed`.
+/// Philox4x32-10 (Salmon et al., 2011): block `i` of stream `s` under
+/// `seed`.
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-fn philox(seed: u64, i: u64) -> [u32; 4] {
+pub(super) fn philox(seed: u64, i: u64, s: [u32; 2]) -> [u32; 4] {
     let mut key = [seed as u32, (seed >> 32) as u32];
-    let mut c = [i as u32, (i >> 32) as u32, 0, 0];
+    let mut c = [i as u32, (i >> 32) as u32, s[0], s[1]];
     for round in 0..10 {
         if round > 0 {
             key[0] = key[0].wrapping_add(0x9E37_79B9);
@@ -644,7 +670,7 @@ fn rand(seed: u64, normal: bool, out: &mut [f32]) {
         let mut at = 0;
         while at < blk.len() {
             let i = first + at;
-            let w = philox(seed, (i / 4) as u64);
+            let w = philox(seed, (i / 4) as u64, [0, 0]);
             let n = (4 - i % 4).min(blk.len() - at);
             for l in i % 4..i % 4 + n {
                 blk[at] = if normal {

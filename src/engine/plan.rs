@@ -20,7 +20,10 @@ use super::backend::{Arg, Backend, Kernel, KernelOp};
 use super::eval::{EOp, Instr, Src, MAX_INS, MAX_OUTS, REGS};
 use super::graph::{Graph, Lazy, Op, NONE};
 use super::view::{Dims, View, MAX_RANK};
+use super::whole::Whole;
+use crate::audio::fft::Fft;
 use crate::error::{Result, StatError};
+use std::sync::Arc;
 
 /// The most nodes a program fuses.
 const MAX_PROGRAM: usize = 224;
@@ -366,6 +369,13 @@ impl Plans {
                         key.extend(d.map(|v| v as u64));
                     }
                 }
+                Op::Whole {
+                    op: Whole::Attention(a) | Whole::AttentionGrad(a),
+                    ..
+                } => {
+                    key.push(u64::from(a.scale.to_bits()) << 1 | u64::from(a.causal.is_some()));
+                    key.push(a.causal.unwrap_or(0).cast_unsigned());
+                }
                 _ => {}
             }
         }
@@ -403,7 +413,9 @@ fn op_key(op: &Op) -> (u64, u32) {
         Op::Gather(a) => (12, u32::from(a)),
         Op::ScatterAdd(a) => (13, u32::from(a)),
         Op::Rand { normal, .. } => (14, u32::from(normal)),
-        Op::Detach | Op::Act(_) => (15, 0),
+        Op::Detach | Op::Act(_) | Op::Rule(_) => (15, 0),
+        Op::Scatter(a) => (17, u32::from(a)),
+        Op::Whole { op, .. } => (18, op.key()),
         Op::Slide { kind, .. } => (16, kind as u32),
     }
 }
@@ -430,6 +442,7 @@ impl Plan {
                     (Op::Const(v), KernelOp::Fill(o)) => *o = *v,
                     (Op::Assemble { fill, .. }, KernelOp::Assemble { fill: o, .. }) => *o = *fill,
                     (Op::Slide { fill, .. }, KernelOp::Slide { fill: o, .. }) => *o = *fill,
+                    (Op::Whole { seed, .. }, KernelOp::Whole { seed: o, .. }) => *o = *seed,
                     (Op::Rand { seed, .. }, KernelOp::Rand { seed: o, .. }) => *o = *seed,
                     _ => {}
                 },
@@ -800,22 +813,43 @@ impl<'a> Compiler<'a> {
                 );
                 self.put(l, v);
             }
-            Op::ScatterAdd(axis) => {
+            Op::Whole { op, .. } => {
+                let mut reads = Vec::with_capacity(n.nargs as usize);
+                for i in 0..op.inputs(n.nargs as usize) {
+                    let r = self.read(self.src(l, i));
+                    reads.push(if r.1.is_contiguous() || op.mask() == Some(i) {
+                        r
+                    } else {
+                        let c = self.step(KernelOp::Copy, r.1.shape, &[r], 1);
+                        (c, View::contiguous(r.1.shape))
+                    });
+                }
+                let fft = match op {
+                    Whole::Fft { .. } => {
+                        let r = n.shape.rank();
+                        Some(Arc::new(Fft::new(n.shape[r - 2].max(1))?))
+                    }
+                    _ => None,
+                };
+                let op = KernelOp::Whole { op, seed: 0, fft };
+                let v = self.step(op, n.shape, &reads, 1);
+                self.hole(l);
+                self.put(l, v);
+            }
+            Op::ScatterAdd(axis) | Op::Scatter(axis) => {
                 let r = [
                     self.read(self.src(l, 0)),
                     self.read(self.src(l, 1)),
                     self.read(self.src(l, 2)),
                 ];
                 let int = n.dtype == super::graph::DType::I32;
-                let v = self.step(
-                    KernelOp::ScatterAdd {
-                        axis: usize::from(axis),
-                        int,
-                    },
-                    n.shape,
-                    &r,
-                    1,
-                );
+                let axis = usize::from(axis);
+                let op = if matches!(n.op, Op::Scatter(_)) {
+                    KernelOp::Scatter { axis }
+                } else {
+                    KernelOp::ScatterAdd { axis, int }
+                };
+                let v = self.step(op, n.shape, &r, 1);
                 self.put(l, v);
             }
             Op::Slide { kind, at, .. } => {
@@ -842,7 +876,7 @@ impl<'a> Compiler<'a> {
                 self.hole(l);
                 self.put(l, v);
             }
-            Op::Leaf | Op::Detach | Op::Act(_) => {
+            Op::Leaf | Op::Detach | Op::Act(_) | Op::Rule(_) => {
                 return Err(StatError::InvalidParameter("the tensor has no memory"));
             }
         }
@@ -1046,6 +1080,8 @@ impl<'a> Compiler<'a> {
             // A product may find no memory for its panels.
             KernelOp::Gather { .. }
             | KernelOp::ScatterAdd { .. }
+            | KernelOp::Scatter { .. }
+            | KernelOp::Whole { .. }
             | KernelOp::MatMul
             | KernelOp::Slide { .. } => true,
             KernelOp::Fused { code, .. } => code.iter().any(|i| i.op == EOp::ModI),

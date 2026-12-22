@@ -15,14 +15,18 @@
 //! them. Matrix products and convolutions use the CPU's vector units and
 //! may differ in the last bits.
 
+mod attn;
 mod backend;
 mod eval;
+mod extra;
 mod gomath;
 mod graph;
 mod plan;
 mod view;
+mod whole;
 mod window;
 
+pub use extra::{Attention, Pattern};
 pub use graph::{DType, Engine, Lazy, Mark};
 pub use view::{Dims, MAX_RANK};
 pub use window::Window;

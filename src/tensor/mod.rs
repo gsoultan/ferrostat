@@ -28,14 +28,14 @@
 //! every result is the same, bit for bit, on any number of threads.
 
 pub(crate) mod conv;
-mod dense;
+pub(crate) mod dense;
 mod dual;
 pub(crate) mod gemm;
 pub mod half;
 pub(crate) mod kernels;
 mod qkernel;
 pub mod quant;
-mod tape;
+pub(crate) mod tape;
 mod transform;
 
 pub use dual::Dual;

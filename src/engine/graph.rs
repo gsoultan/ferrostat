@@ -3,8 +3,10 @@
 
 use super::backend::{Backend, Cpu};
 use super::eval::EOp;
+use super::extra::Rule;
 use super::plan::{Plans, Pool};
 use super::view::{Dims, MAX_RANK};
+use super::whole::Whole;
 use super::window::Slide;
 use crate::error::{Result, StatError};
 use crate::tensor::conv::Conv;
@@ -75,6 +77,12 @@ pub(super) enum Op {
     },
     Gather(u8),
     ScatterAdd(u8),
+    Scatter(u8),
+    /// A kernel over whole inputs.
+    Whole {
+        op: Whole,
+        seed: u64,
+    },
     /// Windows of the geometry at this place in `Graph::windows`.
     Slide {
         kind: Slide,
@@ -89,12 +97,14 @@ pub(super) enum Op {
     Detach,
     /// The first source itself, an activation of the second.
     Act(Act),
+    /// The first source itself, a function of the ones after it.
+    Rule(Rule),
 }
 
 impl Op {
     /// Whether the node is its first source under another name.
     pub(super) fn is_alias(self) -> bool {
-        matches!(self, Op::Detach | Op::Act(_))
+        matches!(self, Op::Detach | Op::Act(_) | Op::Rule(_))
     }
 }
 
@@ -261,7 +271,7 @@ impl Engine {
         }
     }
 
-    fn handle(&self, i: u32) -> Lazy {
+    pub(super) fn handle(&self, i: u32) -> Lazy {
         Lazy {
             i,
             engine: self.id,
@@ -576,7 +586,7 @@ impl Engine {
 
     // --- Elementwise ---
 
-    fn common(&self, ts: &[Lazy]) -> Result<Dims> {
+    pub(super) fn common(&self, ts: &[Lazy]) -> Result<Dims> {
         let mut rank = 0;
         for &t in ts {
             rank = rank.max(self.at(t)?.shape.rank());
@@ -598,7 +608,7 @@ impl Engine {
         Dims::new(&out[..rank])
     }
 
-    fn stretch(&mut self, t: Lazy, shape: Dims) -> Result<Lazy> {
+    pub(super) fn stretch(&mut self, t: Lazy, shape: Dims) -> Result<Lazy> {
         let n = *self.at(t)?;
         if n.shape == shape {
             return Ok(t);
@@ -985,7 +995,7 @@ impl Engine {
 
     // --- Reductions ---
 
-    fn reduce(&mut self, max: bool, t: Lazy, mask: u8) -> Result<Lazy> {
+    pub(super) fn reduce(&mut self, max: bool, t: Lazy, mask: u8) -> Result<Lazy> {
         let n = *self.at(t)?;
         let mut shape = n.shape;
         // Dimensions of size 1 have nothing to reduce.
@@ -1184,6 +1194,28 @@ impl Engine {
         self.push(Op::ScatterAdd(axis as u8), n.dtype, n.shape, &[t, idx, src])
     }
 
+    /// `t` with each element of `src` written where `idx` says, like
+    /// `torch.scatter`. Of several for one place the last along `axis`
+    /// stays; each gets the gradient of the place.
+    ///
+    /// # Errors
+    ///
+    /// As [`gather`](Engine::gather).
+    pub fn scatter(&mut self, t: Lazy, axis: usize, idx: Lazy, src: Lazy) -> Result<Lazy> {
+        let (n, s) = (*self.at(t)?, *self.at(src)?);
+        let shape = self.check_index(&n.shape, idx, axis)?;
+        if s.dtype != n.dtype {
+            return bad("the operands have different types");
+        }
+        if s.shape != shape {
+            return Err(StatError::DimensionMismatch {
+                expected: shape.numel(),
+                found: s.shape.numel(),
+            });
+        }
+        self.push(Op::Scatter(axis as u8), n.dtype, n.shape, &[t, idx, src])
+    }
+
     // --- Composites, defined as mimir defines them ---
 
     /// `a − b`.
@@ -1350,7 +1382,7 @@ impl Engine {
     }
 
     /// `1 − t`.
-    fn one_minus(&mut self, t: Lazy) -> Result<Lazy> {
+    pub(super) fn one_minus(&mut self, t: Lazy) -> Result<Lazy> {
         let n = self.neg(t)?;
         self.add_scalar(n, 1.0)
     }
@@ -1532,7 +1564,7 @@ impl Engine {
                 continue;
             }
             // An activation is a function of its input, the second source.
-            let first = usize::from(matches!(n.op, Op::Act(_)));
+            let first = usize::from(matches!(n.op, Op::Act(_) | Op::Rule(_)));
             needs[i] = (first..n.nargs as usize).any(|k| needs[self.g.src(n, k) as usize]);
         }
         let shape = self.at(loss)?.shape;
@@ -1594,6 +1626,17 @@ impl Engine {
                 EOp::Sqrt => {
                     let d = self.mul_scalar(y, 2.0)?;
                     let d = self.div(g, d)?;
+                    to(self, a, d)?;
+                }
+                EOp::Log1p
+                | EOp::Expm1
+                | EOp::Erf
+                | EOp::ErfInv
+                | EOp::Lgamma
+                | EOp::Digamma
+                | EOp::Trigamma => {
+                    let d = self.special_slope(op, a, y)?;
+                    let d = self.mul(g, d)?;
                     to(self, a, d)?;
                 }
                 EOp::Recip => {
@@ -1748,6 +1791,36 @@ impl Engine {
                     to(self, c, d)?;
                 }
             }
+            Op::Scatter(axis) => {
+                let c = self.handle(self.g.src(&n, 2));
+                if need(self, 0) {
+                    let s = self.at(b)?.shape;
+                    let z = self.full(0.0, s.as_slice())?;
+                    let d = self.scatter(g, usize::from(axis), b, z)?;
+                    to(self, a, d)?;
+                }
+                if need(self, 2) {
+                    let d = self.gather(g, usize::from(axis), b)?;
+                    to(self, c, d)?;
+                }
+            }
+            Op::Whole { .. } | Op::Rule(_) => {
+                let mut src = [a; 8];
+                let mut want = [false; 8];
+                let k = (n.nargs as usize).min(8);
+                for i in 0..k {
+                    src[i] = self.handle(self.g.src(&n, i));
+                    want[i] = need(self, i);
+                }
+                let d = match n.op {
+                    Op::Whole { op, .. } => self.whole_back(op, y, g, &src[..k], want)?,
+                    Op::Rule(r) => self.rule_back(r, y, g, &src[..k], want)?,
+                    _ => [None; 4],
+                };
+                for (t, d) in d.into_iter().flatten() {
+                    to(self, t, d)?;
+                }
+            }
             Op::Slide { kind, at, .. } => {
                 let want = [need(self, 0), n.nargs > 1 && need(self, 1)];
                 let d = self.slide_back(kind, at, g, [a, b], want)?;
@@ -1833,7 +1906,7 @@ const GELU_A: f32 = 0.044_715;
 const GELU_C: f32 = 0.797_884_6;
 const GELU_3A: f32 = 0.134_145;
 
-fn mask_of(shape: &Dims, axes: &[usize]) -> Result<u8> {
+pub(super) fn mask_of(shape: &Dims, axes: &[usize]) -> Result<u8> {
     let r = shape.rank();
     if axes.is_empty() {
         return Ok(((1u32 << r) - 1) as u8);
@@ -1878,6 +1951,19 @@ ops! { unary:
     sqrt(t) = Sqrt;
     /// `1/t`.
     recip(t) = Recip;
+    /// `ln(1 + t)`, exact for small `t` too.
+    log1p(t) = Log1p;
+    /// `e^t − 1`, exact for small `t` too.
+    expm1(t) = Expm1;
+    /// The error function.
+    erf(t) = Erf;
+    /// The inverse of the error function: ±∞ at ±1 and NaN past them.
+    erf_inv(t) = ErfInv;
+    /// `ln |Γ(t)|`: +∞ at zero and the negative integers.
+    lgamma(t) = Lgamma;
+    /// The derivative of `ln Γ(t)`: −∞ at 0 and NaN at the negative
+    /// integers. Its second derivative is not implemented.
+    digamma(t) = Digamma;
 }
 
 ops! { binary:

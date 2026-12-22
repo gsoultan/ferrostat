@@ -598,6 +598,144 @@ fn main() {
         }
     }
 
+    b.group("whole");
+    {
+        // The shapes of mimir's BenchmarkScan, BenchmarkLinalg,
+        // BenchmarkArgsort, BenchmarkFFT, BenchmarkSpecialFunctions and
+        // BenchmarkAttention.
+        use ferrostat::engine::{Attention, Engine, Lazy};
+        type Run<'a> = &'a dyn Fn(&mut Engine, &[Lazy]) -> ferrostat::Result<Lazy>;
+        let mut g = Engine::new();
+        let small = |n: usize| if cfg!(debug_assertions) { n.min(16) } else { n };
+        let mut go = |name: &str, shapes: &[&[usize]], spd: bool, uniform: bool, f: Run<'_>| {
+            let at = g.mark();
+            let mut xs = Vec::new();
+            let made = shapes.iter().enumerate().try_for_each(|(i, s)| {
+                let s: Vec<usize> = s.iter().map(|&n| small(n)).collect();
+                let seed = i as u64 + 1;
+                let mut x = if uniform {
+                    g.rand(seed, &s)?
+                } else {
+                    g.randn(seed, &s)?
+                };
+                if spd && i == 0 {
+                    let t = g.transpose(x)?;
+                    let p = g.matmul(x, t)?;
+                    let e = g.eye(s[0])?;
+                    x = g.add(p, e)?;
+                }
+                g.realize(&[x])?;
+                xs.push(x);
+                Ok::<_, ferrostat::StatError>(())
+            });
+            let n: usize = shapes[0].iter().map(|&n| small(n)).product();
+            if made.is_ok() {
+                b.run(name, n as u64, || -> ferrostat::Result<()> {
+                    let at = g.mark();
+                    let y = f(&mut g, &xs)?;
+                    g.realize(&[y])?;
+                    g.release(at)
+                });
+            }
+            let _ = g.release(at);
+        };
+        for (what, f) in [
+            ("sum", Engine::cumsum as fn(&mut Engine, Lazy, usize) -> _),
+            ("logsumexp", Engine::logcumsumexp),
+            ("max", |g, x, a| Ok(g.cummax(x, a)?.0)),
+        ] {
+            for (name, s, axis) in [
+                ("one line of 4M", &[1, 1 << 22][..], 1),
+                ("4096 lines of 1024", &[4096, 1024], 1),
+                ("262144 lines of 16", &[1 << 18, 16], 1),
+                ("outer 1024 of rows of 4096", &[1024, 4096], 0),
+                ("outer 16 of rows of 262144", &[16, 1 << 18], 0),
+                ("outer 1M of rows of 4", &[1 << 20, 4], 0),
+                ("middle 64 of 4096x16", &[4096, 64, 16], 1),
+            ] {
+                let shared = name.starts_with("4096") || name.starts_with("outer 1024");
+                if what == "sum" || shared {
+                    go(&format!("{what}/{name}"), &[s], false, true, &|g, x| {
+                        f(g, x[0], axis)
+                    });
+                }
+            }
+        }
+        for n in [256, 512, 1024] {
+            let one: &[&[usize]] = &[&[n, n]];
+            go(&format!("cholesky/{n}"), one, true, false, &|g, x| {
+                g.cholesky(x[0])
+            });
+            go(&format!("det/{n}"), one, false, false, &|g, x| g.det(x[0]));
+            let two: &[&[usize]] = &[&[n, n], &[n, n]];
+            go(&format!("trisolve/{n}"), two, true, false, &|g, x| {
+                g.triangular_solve(x[0], x[1], false)
+            });
+            go(&format!("qr/{n}"), one, false, false, &|g, x| {
+                Ok(g.qr(x[0])?.0)
+            });
+            go(&format!("svd/{n}"), one, false, false, &|g, x| {
+                Ok(g.svd(x[0])?.1)
+            });
+            go(&format!("eigh/{n}"), one, true, false, &|g, x| {
+                Ok(g.eigh(x[0])?.0)
+            });
+        }
+        for (rows, n, k) in [
+            (1024, 1024, 1024),
+            (1, 1 << 20, 1 << 20),
+            (1024, 32_000, 10),
+            (1024, 32_000, 1024),
+        ] {
+            let name = format!("argsort/{rows}x{n}/k{k}");
+            go(&name, &[&[rows, n]], false, false, &|g, x| {
+                if k == n {
+                    g.argsort(x[0], 1, false)
+                } else {
+                    Ok(g.topk(x[0], small(k), 1, true)?.1)
+                }
+            });
+        }
+        for (rows, n) in [(256, 1024), (256, 1000), (1, 1 << 20)] {
+            let name = format!("fft/{rows}x{n}");
+            go(&name, &[&[rows, n, 2]], false, false, &|g, x| {
+                g.fft(x[0], 1)
+            });
+        }
+        for (name, f) in [
+            ("lgamma", Engine::lgamma as fn(&mut Engine, Lazy) -> _),
+            ("digamma", Engine::digamma),
+            ("erf", Engine::erf),
+            ("log1p", Engine::log1p),
+        ] {
+            go(name, &[&[1 << 20]], false, true, &|g, x| {
+                let v = g.mul_scalar(x[0], 20.0)?;
+                let v = g.add_scalar(v, 0.1)?;
+                f(g, v)
+            });
+        }
+        let causal = Attention {
+            causal: Some(0),
+            ..Attention::default()
+        };
+        for seq in [256, 1024] {
+            let s: &[usize] = &[8, 12, seq, 64];
+            let name = format!("attention/forward{seq}");
+            go(&name, &[s, s, s], false, false, &|g, x| {
+                g.attention(x[0], x[1], x[2], causal)
+            });
+            let name = format!("attention/train{seq}");
+            go(&name, &[s, s, s, s], false, false, &|g, x| {
+                let y = g.attention(x[0], x[1], x[2], causal)?;
+                let y = g.mul(y, x[3])?;
+                let l = g.sum(y, &[])?;
+                let d = g.grad(l, &x[..3])?;
+                // Nothing but the kernel's outputs is computed.
+                g.cat(&d, 0)
+            });
+        }
+    }
+
     b.group("engine");
     {
         // One training step of mimir's BenchmarkStepOverhead/mlp: a

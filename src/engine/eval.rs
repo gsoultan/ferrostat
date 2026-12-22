@@ -15,6 +15,7 @@
 use super::gomath;
 use super::view::{Runs, View};
 use crate::error::{Result, StatError};
+use crate::special;
 
 /// Elements computed at a time.
 pub(super) const CHUNK: usize = 256;
@@ -37,6 +38,14 @@ pub(super) enum EOp {
     Sin,
     Sqrt,
     Recip,
+    /// Special functions, computed in `f64` and rounded once.
+    Log1p,
+    Expm1,
+    Erf,
+    ErfInv,
+    Lgamma,
+    Digamma,
+    Trigamma,
     Add,
     Mul,
     Max,
@@ -98,7 +107,8 @@ type Outs<'a> = [&'a mut [f32]; MAX_OUTS];
 pub(super) fn run(p: &Program<'_>, outs: Outs<'_>) -> Result<()> {
     let n = outs[0].len();
     // About 2^15 element operations are worth a thread.
-    let grain = ((1usize << 15) / p.code.len().max(1))
+    let cost: usize = p.code.iter().map(|i| i.op.cost()).sum();
+    let grain = ((1usize << 15) / cost.max(1))
         .max(CHUNK)
         .next_multiple_of(CHUNK);
     let level = level();
@@ -147,6 +157,35 @@ fn level() -> u8 {
 #[cfg(not(target_arch = "x86_64"))]
 fn level() -> u8 {
     0
+}
+
+/// A loop to compile for each kind of CPU. `run` must be
+/// `#[inline(always)]`, or it is only compiled for the baseline.
+pub(super) trait Job {
+    type Out;
+    fn run(self) -> Self::Out;
+}
+
+/// Runs `j` with the vector units the CPU has.
+pub(super) fn simd<J: Job>(j: J) -> J::Out {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn avx2<J: Job>(j: J) -> J::Out {
+            j.run()
+        }
+        #[target_feature(enable = "avx2,avx512f,avx512dq")]
+        fn avx512<J: Job>(j: J) -> J::Out {
+            j.run()
+        }
+        // SAFETY: `level` found the features each build is compiled with.
+        match level() {
+            2 => return unsafe { avx512(j) },
+            1 => return unsafe { avx2(j) },
+            _ => {}
+        }
+    }
+    j.run()
 }
 
 fn chunk(level: u8, p: &Program<'_>, lo: usize, outs: Outs<'_>) -> Result<()> {
@@ -338,6 +377,62 @@ pub(super) fn max(a: f32, b: f32) -> f32 {
     }
 }
 
+/// ±∞ at ±1 and NaN past them.
+#[allow(clippy::cast_possible_truncation)]
+fn erf_inv(x: f32) -> f32 {
+    if x.abs() == 1.0 {
+        return x * f32::INFINITY;
+    }
+    special::erf_inv(f64::from(x)).map_or(f32::NAN, |y| y as f32)
+}
+
+/// `ln |Γ(x)|`: +∞ at the poles and at ±∞.
+#[allow(clippy::cast_possible_truncation)]
+fn lgamma(x: f32) -> f32 {
+    if x.is_infinite() || x <= 0.0 && x == x.floor() {
+        return f32::INFINITY;
+    }
+    special::ln_gamma(f64::from(x)) as f32
+}
+
+/// `ψ(x)`: ∓∞ at ±0 and NaN at the other poles and −∞.
+#[allow(clippy::cast_possible_truncation)]
+fn digamma(x: f32) -> f32 {
+    if x == 0.0 {
+        return -f32::INFINITY.copysign(x);
+    }
+    if x == f32::INFINITY {
+        return x;
+    }
+    if x < 0.0 && x == x.floor() {
+        return f32::NAN;
+    }
+    special::digamma(f64::from(x)) as f32
+}
+
+/// `ψ′(x)`: +∞ at the poles and 0 at +∞.
+#[allow(clippy::cast_possible_truncation)]
+fn trigamma(x: f32) -> f32 {
+    if x <= 0.0 && x == x.floor() {
+        return f32::INFINITY;
+    }
+    if x == f32::INFINITY {
+        return 0.0;
+    }
+    special::trigamma(f64::from(x)) as f32
+}
+
+impl EOp {
+    /// About how many simple operations it takes.
+    fn cost(self) -> usize {
+        match self {
+            EOp::Log1p | EOp::Expm1 | EOp::Erf => 32,
+            EOp::ErfInv | EOp::Lgamma | EOp::Digamma | EOp::Trigamma => 64,
+            _ => 1,
+        }
+    }
+}
+
 #[inline(always)]
 #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn apply(op: EOp, dst: &mut [f32], a: Lane<'_>, b: Lane<'_>, c: Lane<'_>) -> Result<()> {
@@ -357,6 +452,13 @@ fn apply(op: EOp, dst: &mut [f32], a: Lane<'_>, b: Lane<'_>, c: Lane<'_>) -> Res
         EOp::Sin => un(dst, a, gomath::sin),
         EOp::Sqrt => un(dst, a, f32::sqrt),
         EOp::Recip => un(dst, a, |x| 1.0 / x),
+        EOp::Log1p => un(dst, a, |x| f64::from(x).ln_1p() as f32),
+        EOp::Expm1 => un(dst, a, |x| f64::from(x).exp_m1() as f32),
+        EOp::Erf => un(dst, a, |x| special::erf(f64::from(x)) as f32),
+        EOp::ErfInv => un(dst, a, erf_inv),
+        EOp::Lgamma => un(dst, a, lgamma),
+        EOp::Digamma => un(dst, a, digamma),
+        EOp::Trigamma => un(dst, a, trigamma),
         EOp::Add => bin(dst, a, b, |x, y| x + y),
         EOp::Mul => bin(dst, a, b, |x, y| x * y),
         EOp::Max => bin(dst, a, b, max),

@@ -5,7 +5,7 @@ mod fft;
 mod graph;
 mod index;
 mod linalg;
-mod sample;
+pub(crate) mod sample;
 mod transform;
 
 pub use conv::{Conv1d, Conv3d};
