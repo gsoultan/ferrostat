@@ -1096,3 +1096,68 @@ fn half_and_quantized_kernels_never_allocate() {
         );
     }
 }
+
+/// One AdamW step on a softmax regression, on the lazy engine.
+fn engine_step(
+    g: &mut ferrostat::engine::Engine,
+    [w, m, v, x, y]: [ferrostat::engine::Lazy; 5],
+    step: u16,
+    grads: &mut Vec<ferrostat::engine::Lazy>,
+) -> ferrostat::Result<f32> {
+    let at = g.mark();
+    let o = g.matmul(x, w)?;
+    let o = g.gelu(o)?;
+    let l = g.cross_entropy(o, y)?;
+    g.grad_into(l, &[w], grads)?;
+    let d = grads[0];
+    let m1 = g.mul_scalar(m, 0.9)?;
+    let d1 = g.mul_scalar(d, 0.1)?;
+    let m1 = g.add(m1, d1)?;
+    let v1 = g.mul_scalar(v, 0.999)?;
+    let d2 = g.mul(d, d)?;
+    let d2 = g.mul_scalar(d2, 0.001)?;
+    let v1 = g.add(v1, d2)?;
+    let r = g.sqrt(v1)?;
+    let r = g.add_scalar(r, 1e-8)?;
+    let u = g.div(m1, r)?;
+    // A rate that changes each step does not change the plan.
+    let u = g.mul_scalar(u, 1e-2 / (1.0 + f32::from(step)))?;
+    let w1 = g.sub(w, u)?;
+    g.assign(w, w1)?;
+    g.assign(m, m1)?;
+    g.assign(v, v1)?;
+    g.realize(&[l])?;
+    let out = g.read(l)?[0];
+    g.release(at)?;
+    Ok(out)
+}
+
+#[test]
+fn a_lazy_training_step_never_allocates_after_the_first() {
+    let mut g = ferrostat::engine::Engine::new();
+    // Small, so that the kernels run on this thread, whose allocations
+    // are counted, and large, on the pool.
+    for (n, k) in [(16, 8), (512, 256)] {
+        let w = g.randn(1, &[k, 10]).unwrap();
+        let x = g.randn(2, &[n, k]).unwrap();
+        g.realize(&[w, x]).unwrap();
+        let m = g.data(&vec![0.0; k * 10], &[k, 10]).unwrap();
+        let v = g.data(&vec![0.0; k * 10], &[k, 10]).unwrap();
+        let y: Vec<i32> = (0..10).cycle().take(n).collect();
+        let y = g.data_i32(&y, &[n]).unwrap();
+        let ts = [w, m, v, x, y];
+        let mut grads = Vec::new();
+        let first = engine_step(&mut g, ts, 0, &mut grads).unwrap();
+        for i in 1..5 {
+            engine_step(&mut g, ts, i, &mut grads).unwrap();
+        }
+        let count = allocations(|| {
+            for i in 5..50 {
+                engine_step(&mut g, ts, i, &mut grads).unwrap();
+            }
+        });
+        assert_eq!(count, 0, "{n}x{k}");
+        let last = engine_step(&mut g, ts, 50, &mut grads).unwrap();
+        assert!(last < first);
+    }
+}

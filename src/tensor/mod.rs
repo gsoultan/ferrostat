@@ -30,7 +30,7 @@
 mod dense;
 mod dual;
 pub mod half;
-mod kernels;
+pub(crate) mod kernels;
 mod qkernel;
 pub mod quant;
 mod tape;
