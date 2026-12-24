@@ -559,6 +559,11 @@ fn panels<S: Slab>(
         S::scratch().set(s);
     };
     if threads > 1 && m * n * nb * qt.block_size() > 1 << 18 {
+        // The other threads may take all the work this time, but not the next.
+        let mut s = S::scratch().take();
+        let room = make_room(qt, rows.min(n), nb, m, &mut s);
+        S::scratch().set(s);
+        room?;
         out.par_chunks_mut(rows * m).enumerate().for_each(one);
     } else {
         out.chunks_mut(rows * m).enumerate().for_each(one);
@@ -569,6 +574,19 @@ fn panels<S: Slab>(
     Ok(())
 }
 
+/// Grows the scratch to what a panel of `rows` rows takes.
+fn make_room<S: Slab>(
+    qt: QType,
+    rows: usize,
+    nb: usize,
+    m: usize,
+    (quads, sums): &mut Scratch<S>,
+) -> Result<()> {
+    let count = rows.div_ceil(QUAD);
+    grown(quads, count * nb)?;
+    grown(sums, count * m.div_ceil(TILE) * super::lanes(qt))
+}
+
 /// One panel of [`panels`].
 fn panel<S: Slab>(
     qt: QType,
@@ -577,12 +595,12 @@ fn panel<S: Slab>(
     tiles: &[u8],
     m: usize,
     out: &mut [f32],
-    (quads, sums): &mut Scratch<S>,
+    s: &mut Scratch<S>,
 ) -> Result<()> {
     let rows = out.len() / m;
     let (count, nt, lanes) = (rows.div_ceil(QUAD), m.div_ceil(TILE), super::lanes(qt));
-    grown(quads, count * nb)?;
-    grown(sums, count * nt * lanes)?;
+    make_room(qt, rows, nb, m, s)?;
+    let (quads, sums) = s;
     let quads = &mut quads[..count * nb];
     let sums = &mut sums[..count * nt * lanes];
     if rows < count * QUAD {

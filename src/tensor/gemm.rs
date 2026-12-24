@@ -880,6 +880,10 @@ pub(crate) fn gemm(
                 };
                 let tasks = down * across;
                 if threads > 1 && tasks > 1 {
+                    // The other threads may take all the work this time, but
+                    // not the next.
+                    let room = rows.min(m).next_multiple_of(g.mr) * kc;
+                    with_scratch(&PACK_A, room, |_| ())?;
                     each(0, tasks, &task)
                 } else {
                     (0..tasks).try_for_each(task)

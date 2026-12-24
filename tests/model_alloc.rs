@@ -97,7 +97,6 @@ fn repeated_runs_allocate_nothing() {
 #[test]
 fn feeding_a_language_model_allocates_nothing() {
     use ferrostat::llm::{LoraConfig, Pretrained};
-    let _turn = TURN.lock().unwrap();
     for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/llm")
@@ -116,13 +115,7 @@ fn feeding_a_language_model_allocates_nothing() {
                     m.feed(&[t + 5]).unwrap();
                 }
             };
-            for _ in 0..3 {
-                round(&mut m);
-            }
-            let before = ALLOCS.load(Relaxed);
-            round(&mut m);
-            let n = ALLOCS.load(Relaxed) - before;
-            assert_eq!(n, 0, "{name}, adapters {lora}");
+            settles(&format!("{name}, adapters {lora}"), || round(&mut m));
         }
     }
 }
