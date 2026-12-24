@@ -476,6 +476,40 @@ fn main() {
         }
     }
 
+    b.group("product");
+    {
+        // mimir's BenchmarkSGEMM sizes, and a decoding step's row, in
+        // the lazy engine.
+        let mut g = ferrostat::engine::Engine::new();
+        for (m, k, n) in [
+            (64, 64, 64),
+            (256, 256, 256),
+            (512, 512, 512),
+            (1024, 1024, 1024),
+            (2048, 2048, 2048),
+            (1, 2048, 2048),
+        ] {
+            if cfg!(debug_assertions) && k > 64 {
+                break;
+            }
+            let made = g
+                .randn(1, &[m, k])
+                .and_then(|x| Ok((x, g.randn(2, &[k, n])?)));
+            if let Ok((x, y)) = made {
+                b.run(
+                    &format!("matmul_{m}x{k}x{n}"),
+                    (2 * m * k * n) as u64,
+                    || -> ferrostat::Result<()> {
+                        let at = g.mark();
+                        let z = g.matmul(x, y)?;
+                        g.realize(&[x, y, z])?;
+                        g.release(at)
+                    },
+                );
+            }
+        }
+    }
+
     b.group("quant");
     {
         // Products by block-quantized weights, mimir's BenchmarkQMatMul
@@ -513,6 +547,193 @@ fn main() {
         b.run("quantize_q4_K_4m", (n * k) as u64, || {
             ferrostat::tensor::quant::quantize(QType::Q4K, &w, &mut bytes)
         });
+    }
+
+    b.group("conv");
+    {
+        // mimir's BenchmarkConv2d: a layer's forward pass and the gradients
+        // of its weights and, but for a network's first layer, its input,
+        // at the shapes of a small CNN and of ResNet-18.
+        use ferrostat::engine::{Engine, Window};
+        let mut g = Engine::new();
+        for (name, [n, c, o, size, k], stride, first) in [
+            ("cnn_conv1", [128, 1, 32, 28, 3], 1, true),
+            ("cnn_conv2", [128, 32, 64, 14, 3], 1, false),
+            ("resnet18_stem", [16, 3, 64, 224, 7], 2, true),
+            ("resnet18_64", [16, 64, 64, 56, 3], 1, false),
+            ("resnet18_128s2", [16, 64, 128, 56, 3], 2, false),
+            ("resnet18_128", [16, 128, 128, 28, 3], 1, false),
+            ("resnet18_128down", [16, 64, 128, 56, 1], 2, false),
+            ("resnet18_256", [16, 256, 256, 14, 3], 1, false),
+            ("resnet18_512", [16, 512, 512, 7, 3], 1, false),
+        ] {
+            if cfg!(debug_assertions) && n * c > 128 {
+                continue;
+            }
+            let opts = Window {
+                stride,
+                padding: k / 2,
+                ..Window::default()
+            };
+            let out = (size + 2 * opts.padding - k) / stride + 1;
+            let passes = if first { 2 } else { 3 };
+            let flops = 2 * passes * n * o * c * k * k * out * out;
+            let made = g
+                .randn(1, &[n, c, size, size])
+                .and_then(|x| Ok([x, g.randn(2, &[o, c, k, k])?]))
+                .and_then(|t| g.realize(&t).map(|()| t));
+            if let Ok([x, w]) = made {
+                let mut d = Vec::new();
+                b.run(name, flops as u64, || -> ferrostat::Result<()> {
+                    let at = g.mark();
+                    let y = g.conv(x, w, None, opts)?;
+                    let y2 = g.mul(y, y)?;
+                    let l = g.sum(y2, &[])?;
+                    let by = [w, x];
+                    g.grad_into(l, &by[..passes - 1], &mut d)?;
+                    g.realize(&d)?;
+                    g.release(at)
+                });
+            }
+        }
+    }
+
+    b.group("whole");
+    {
+        // The shapes of mimir's BenchmarkScan, BenchmarkLinalg,
+        // BenchmarkArgsort, BenchmarkFFT, BenchmarkSpecialFunctions and
+        // BenchmarkAttention.
+        use ferrostat::engine::{Attention, Engine, Lazy};
+        type Run<'a> = &'a dyn Fn(&mut Engine, &[Lazy]) -> ferrostat::Result<Lazy>;
+        let mut g = Engine::new();
+        let small = |n: usize| if cfg!(debug_assertions) { n.min(16) } else { n };
+        let mut go = |name: &str, shapes: &[&[usize]], spd: bool, uniform: bool, f: Run<'_>| {
+            let at = g.mark();
+            let mut xs = Vec::new();
+            let made = shapes.iter().enumerate().try_for_each(|(i, s)| {
+                let s: Vec<usize> = s.iter().map(|&n| small(n)).collect();
+                let seed = i as u64 + 1;
+                let mut x = if uniform {
+                    g.rand(seed, &s)?
+                } else {
+                    g.randn(seed, &s)?
+                };
+                if spd && i == 0 {
+                    let t = g.transpose(x)?;
+                    let p = g.matmul(x, t)?;
+                    let e = g.eye(s[0])?;
+                    x = g.add(p, e)?;
+                }
+                g.realize(&[x])?;
+                xs.push(x);
+                Ok::<_, ferrostat::StatError>(())
+            });
+            let n: usize = shapes[0].iter().map(|&n| small(n)).product();
+            if made.is_ok() {
+                b.run(name, n as u64, || -> ferrostat::Result<()> {
+                    let at = g.mark();
+                    let y = f(&mut g, &xs)?;
+                    g.realize(&[y])?;
+                    g.release(at)
+                });
+            }
+            let _ = g.release(at);
+        };
+        for (what, f) in [
+            ("sum", Engine::cumsum as fn(&mut Engine, Lazy, usize) -> _),
+            ("logsumexp", Engine::logcumsumexp),
+            ("max", |g, x, a| Ok(g.cummax(x, a)?.0)),
+        ] {
+            for (name, s, axis) in [
+                ("one line of 4M", &[1, 1 << 22][..], 1),
+                ("4096 lines of 1024", &[4096, 1024], 1),
+                ("262144 lines of 16", &[1 << 18, 16], 1),
+                ("outer 1024 of rows of 4096", &[1024, 4096], 0),
+                ("outer 16 of rows of 262144", &[16, 1 << 18], 0),
+                ("outer 1M of rows of 4", &[1 << 20, 4], 0),
+                ("middle 64 of 4096x16", &[4096, 64, 16], 1),
+            ] {
+                let shared = name.starts_with("4096") || name.starts_with("outer 1024");
+                if what == "sum" || shared {
+                    go(&format!("{what}/{name}"), &[s], false, true, &|g, x| {
+                        f(g, x[0], axis)
+                    });
+                }
+            }
+        }
+        for n in [256, 512, 1024] {
+            let one: &[&[usize]] = &[&[n, n]];
+            go(&format!("cholesky/{n}"), one, true, false, &|g, x| {
+                g.cholesky(x[0])
+            });
+            go(&format!("det/{n}"), one, false, false, &|g, x| g.det(x[0]));
+            let two: &[&[usize]] = &[&[n, n], &[n, n]];
+            go(&format!("trisolve/{n}"), two, true, false, &|g, x| {
+                g.triangular_solve(x[0], x[1], false)
+            });
+            go(&format!("qr/{n}"), one, false, false, &|g, x| {
+                Ok(g.qr(x[0])?.0)
+            });
+            go(&format!("svd/{n}"), one, false, false, &|g, x| {
+                Ok(g.svd(x[0])?.1)
+            });
+            go(&format!("eigh/{n}"), one, true, false, &|g, x| {
+                Ok(g.eigh(x[0])?.0)
+            });
+        }
+        for (rows, n, k) in [
+            (1024, 1024, 1024),
+            (1, 1 << 20, 1 << 20),
+            (1024, 32_000, 10),
+            (1024, 32_000, 1024),
+        ] {
+            let name = format!("argsort/{rows}x{n}/k{k}");
+            go(&name, &[&[rows, n]], false, false, &|g, x| {
+                if k == n {
+                    g.argsort(x[0], 1, false)
+                } else {
+                    Ok(g.topk(x[0], small(k), 1, true)?.1)
+                }
+            });
+        }
+        for (rows, n) in [(256, 1024), (256, 1000), (1, 1 << 20)] {
+            let name = format!("fft/{rows}x{n}");
+            go(&name, &[&[rows, n, 2]], false, false, &|g, x| {
+                g.fft(x[0], 1)
+            });
+        }
+        for (name, f) in [
+            ("lgamma", Engine::lgamma as fn(&mut Engine, Lazy) -> _),
+            ("digamma", Engine::digamma),
+            ("erf", Engine::erf),
+            ("log1p", Engine::log1p),
+        ] {
+            go(name, &[&[1 << 20]], false, true, &|g, x| {
+                let v = g.mul_scalar(x[0], 20.0)?;
+                let v = g.add_scalar(v, 0.1)?;
+                f(g, v)
+            });
+        }
+        let causal = Attention {
+            causal: Some(0),
+            ..Attention::default()
+        };
+        for seq in [256, 1024] {
+            let s: &[usize] = &[8, 12, seq, 64];
+            let name = format!("attention/forward{seq}");
+            go(&name, &[s, s, s], false, false, &|g, x| {
+                g.attention(x[0], x[1], x[2], causal)
+            });
+            let name = format!("attention/train{seq}");
+            go(&name, &[s, s, s, s], false, false, &|g, x| {
+                let y = g.attention(x[0], x[1], x[2], causal)?;
+                let y = g.mul(y, x[3])?;
+                let l = g.sum(y, &[])?;
+                let d = g.grad(l, &x[..3])?;
+                // Nothing but the kernel's outputs is computed.
+                g.cat(&d, 0)
+            });
+        }
     }
 
     b.group("engine");
@@ -577,6 +798,96 @@ fn main() {
                     g.release(at)
                 });
             }
+        }
+    }
+
+    {
+        // The same benchmark's CNN: two convolutions with pooling and two
+        // layers, 128 images of 28 × 28.
+        use ferrostat::engine::{Engine, Lazy, Window};
+        let small = cfg!(debug_assertions);
+        let n = if small { 4 } else { 128usize };
+        let mut g = Engine::new();
+        let same = Window {
+            padding: 1,
+            ..Window::default()
+        };
+        let halved = Window {
+            stride: 2,
+            ..Window::default()
+        };
+        let setup = |g: &mut Engine| -> ferrostat::Result<_> {
+            let mut state: Vec<[Lazy; 3]> = Vec::new();
+            for (i, s) in [
+                &[32, 1, 3, 3][..],
+                &[32],
+                &[64, 32, 3, 3],
+                &[64],
+                &[64 * 49, 128],
+                &[128],
+                &[128, 10],
+                &[10],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = g.randn(i as u64, s)?;
+                let r = g.mul_scalar(r, 0.02)?;
+                g.realize(&[r])?;
+                let z = vec![0.0; s.iter().product()];
+                state.push([r, g.data(&z, s)?, g.data(&z, s)?]);
+            }
+            let x = g.rand(9, &[n, 1, 28, 28])?;
+            g.realize(&[x])?;
+            let y: Vec<i32> = (0..10).cycle().take(n).collect();
+            let y = g.data_i32(&y, &[n])?;
+            Ok((state, x, y))
+        };
+        if let Ok((state, x, y)) = setup(&mut g) {
+            let p: Vec<_> = state.iter().map(|s| s[0]).collect();
+            let mut grads = Vec::new();
+            b.run(
+                "cnn_step_batch_128",
+                n as u64,
+                || -> ferrostat::Result<()> {
+                    let at = g.mark();
+                    let mut z = x;
+                    for l in 0..2 {
+                        z = g.conv(z, p[2 * l], Some(p[2 * l + 1]), same)?;
+                        z = g.relu(z)?;
+                        z = g.max_pool(z, &[2, 2], halved)?;
+                    }
+                    let z = g.reshape(z, &[n, 64 * 49])?;
+                    let z = g.matmul(z, p[4])?;
+                    let z = g.add(z, p[5])?;
+                    let z = g.relu(z)?;
+                    let z = g.matmul(z, p[6])?;
+                    let z = g.add(z, p[7])?;
+                    let l = g.cross_entropy(z, y)?;
+                    g.grad_into(l, &p, &mut grads)?;
+                    for (&[p, m, v], &d) in state.iter().zip(&grads) {
+                        let q = g.mul_scalar(p, 0.999_99)?;
+                        let m1 = g.mul_scalar(m, 0.9)?;
+                        let d1 = g.mul_scalar(d, 0.1)?;
+                        let m1 = g.add(m1, d1)?;
+                        let v1 = g.mul_scalar(v, 0.999)?;
+                        let d2 = g.mul(d, d)?;
+                        let d2 = g.mul_scalar(d2, 0.001)?;
+                        let v1 = g.add(v1, d2)?;
+                        let r = g.sqrt(v1)?;
+                        let r = g.mul_scalar(r, 1.5)?;
+                        let r = g.add_scalar(r, 1e-8)?;
+                        let u = g.div(m1, r)?;
+                        let u = g.mul_scalar(u, 1e-3)?;
+                        let q = g.sub(q, u)?;
+                        g.assign(p, q)?;
+                        g.assign(m, m1)?;
+                        g.assign(v, v1)?;
+                    }
+                    g.realize(&[l])?;
+                    g.release(at)
+                },
+            );
         }
     }
 

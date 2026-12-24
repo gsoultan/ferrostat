@@ -1161,3 +1161,94 @@ fn a_lazy_training_step_never_allocates_after_the_first() {
         assert!(last < first);
     }
 }
+
+/// Every kind of kernel the CPU backend has beyond the elementwise ones, on
+/// inputs that change from call to call.
+fn engine_kernels(
+    g: &mut ferrostat::engine::Engine,
+    [x, w, q, seq, spd]: [ferrostat::engine::Lazy; 5],
+    seed: u64,
+    grads: &mut Vec<ferrostat::engine::Lazy>,
+) -> ferrostat::Result<f32> {
+    use ferrostat::engine::{Attention, DType, Window};
+    let at = g.mark();
+    // Convolution, pooling and a loss in half precision, with gradients.
+    let c = g.conv(x, w, None, Window::default())?;
+    let c = g.relu(c)?;
+    let c = g.max_pool(c, &[2, 2], Window::default())?;
+    let c = g.avg_pool(c, &[2, 2], Window::default())?;
+    let c = g.cast(c, DType::BF16)?;
+    let l0 = g.mean(c, &[])?;
+    // Attention over products by quantized weights, scans and orders.
+    let k = g.matmul_t(seq, q)?;
+    let a = g.attention(k, k, k, Attention::default())?;
+    let s = g.cumsum(a, 1)?;
+    let (s, _) = g.cummax(s, 2)?;
+    let e = g.logcumsumexp(s, 0)?;
+    let (o, _) = g.sort(e, 1, true)?;
+    let (t, _) = g.topk(o, 3, 2, true)?;
+    let l1 = g.mean(t, &[])?;
+    // Spectra and linear algebra.
+    let f = g.rfft(seq, 1)?;
+    let f = g.mul(f, f)?;
+    let l2 = g.mean(f, &[])?;
+    let r = g.cholesky(spd)?;
+    let v = g.solve(spd, r)?;
+    let (u, _) = g.qr(v)?;
+    let d = g.det(spd)?;
+    let l3 = g.mean(u, &[])?;
+    let l3 = g.add(l3, d)?;
+    let n = g.randn(seed, &[8, 8])?;
+    let n = g.abs(n)?;
+    let n = g.add_scalar(n, 1.0)?;
+    let n = g.rand_gamma(seed, n)?;
+    let l4 = g.mean(n, &[])?;
+    let l0 = g.cast(l0, DType::F32)?;
+    let mut l = l0;
+    for x in [l1, l2, l3, l4] {
+        l = g.add(l, x)?;
+    }
+    g.grad_into(l, &[x, w, seq, spd], grads)?;
+    grads.push(l);
+    g.realize(grads)?;
+    let out = g.read(l)?[0];
+    g.release(at)?;
+    Ok(out)
+}
+
+#[test]
+fn the_engines_kernels_never_allocate_after_the_first_run() {
+    use ferrostat::tensor::quant::{QMatrix, QType};
+    let mut g = ferrostat::engine::Engine::new();
+    // Small, on this thread, and large enough for the pool.
+    for (n, size, len, dim) in [(2, 8, 4, 8), (16, 32, 64, 64)] {
+        let x = g.randn(1, &[n, 8, size, size]).unwrap();
+        let w = g.randn(2, &[16, 8, 3, 3]).unwrap();
+        let seq = g.randn(3, &[4, len, 256]).unwrap();
+        let a = g.randn(4, &[dim, dim]).unwrap();
+        let b = g.transpose(a).unwrap();
+        let spd = g.matmul(a, b).unwrap();
+        let spd = g.mul_scalar(spd, 1.0 / dim as f32).unwrap();
+        let eye = g.eye(dim).unwrap();
+        let spd = g.add(spd, eye).unwrap();
+        g.realize(&[x, w, seq, spd]).unwrap();
+        for qt in [QType::Q8_0, QType::Q4K, QType::Q6K] {
+            let v: Vec<f32> = (0..32 * 256).map(|i| (i as f32 * 0.37).sin()).collect();
+            let q = QMatrix::quantize(qt, &v, 32, 256).unwrap();
+            let q = g.quantized(&q).unwrap();
+            let ts = [x, w, q, seq, spd];
+            let mut grads = Vec::new();
+            for i in 0..20 {
+                assert!(engine_kernels(&mut g, ts, i, &mut grads)
+                    .unwrap()
+                    .is_finite());
+            }
+            let count = allocations(|| {
+                for i in 20..40 {
+                    engine_kernels(&mut g, ts, i, &mut grads).unwrap();
+                }
+            });
+            assert_eq!(count, 0, "{n}x{size} {qt:?}");
+        }
+    }
+}

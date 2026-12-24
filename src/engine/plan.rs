@@ -10,17 +10,21 @@
 //!    program that reads it if no other kernel does. Movement operations
 //!    become views of what they move.
 //! 2. **Kernels**, in the order of the graph, copying only where a
-//!    reshape or a matrix product cannot read a view.
+//!    reshape cannot be a view.
 //! 3. **Memory**: a value's memory is reused after its last reader; a
 //!    program writes over an input it is the last to read; an assigned
 //!    value is computed over the tensor it replaces if nothing after
 //!    reads the old one, and no kernel after can fail.
 
-use super::backend::{Arg, Backend, Kernel, KernelOp};
+use super::backend::{Arg, Backend, Buf, Kernel, KernelOp};
 use super::eval::{EOp, Instr, Src, MAX_INS, MAX_OUTS, REGS};
-use super::graph::{Graph, Lazy, Op, NONE};
+use super::graph::{DType, Graph, Lazy, Op, NONE};
+use super::half::words;
 use super::view::{Dims, View, MAX_RANK};
+use super::whole::Whole;
+use crate::audio::fft::Fft;
 use crate::error::{Result, StatError};
+use std::sync::Arc;
 
 /// The most nodes a program fuses.
 const MAX_PROGRAM: usize = 224;
@@ -118,11 +122,30 @@ impl<B: Default> Pool<B> {
     }
 }
 
-impl Pool<Vec<f32>> {
-    /// Takes back a buffer for reuse.
+impl Pool<Buf> {
+    /// Takes back a buffer for reuse; a file's is dropped.
     pub(super) fn give(&mut self, b: u32) {
-        let n = self.bufs[b as usize].len();
-        self.give_len(b, n);
+        match &mut self.bufs[b as usize] {
+            Buf::Own(v) => {
+                let n = v.len();
+                self.give_len(b, n);
+            }
+            m => {
+                *m = Buf::default();
+                self.empty.push(b);
+            }
+        }
+    }
+
+    /// A buffer that is part of a file.
+    pub(super) fn map(&mut self, m: Buf) -> u32 {
+        if let Some(b) = self.empty.pop() {
+            self.bufs[b as usize] = m;
+            return b;
+        }
+        self.bufs.push(m);
+        self.sizes_hint();
+        (self.bufs.len() - 1) as u32
     }
 }
 
@@ -200,7 +223,7 @@ pub(super) struct Plans {
     bufs: Vec<u32>,
 }
 
-fn words(key: &mut Vec<u64>, s: &Dims) {
+fn sizes(key: &mut Vec<u64>, s: &Dims) {
     key.push(s.rank() as u64);
     key.extend(s.as_slice().iter().map(|&d| d as u64));
 }
@@ -342,8 +365,8 @@ impl Plans {
             self.nodes.push(i as u32);
             let n = &g.nodes[i];
             let (tag, x) = if n.buf == NONE { op_key(&n.op) } else { (0, 0) };
-            key.push(tag << 40 | u64::from(x) << 8 | n.dtype as u64);
-            words(key, &n.shape);
+            key.push(tag << 40 | u64::from(x) << 8 | n.dtype.code());
+            sizes(key, &n.shape);
             if n.buf != NONE {
                 continue;
             }
@@ -358,6 +381,20 @@ impl Plans {
                     for c in &g.corners[at as usize..(at + n.nargs) as usize] {
                         key.extend(c.iter().map(|&c| c as u64));
                     }
+                }
+                Op::Slide { at, .. } => {
+                    let w = &g.windows[at as usize];
+                    key.extend([w.n, w.g, w.c, w.m].map(|v| v as u64));
+                    for d in [w.k, w.stride, w.dil, w.pad, w.i, w.o] {
+                        key.extend(d.map(|v| v as u64));
+                    }
+                }
+                Op::Whole {
+                    op: Whole::Attention(a) | Whole::AttentionGrad(a),
+                    ..
+                } => {
+                    key.push(u64::from(a.scale.to_bits()) << 1 | u64::from(a.causal.is_some()));
+                    key.push(a.causal.unwrap_or(0).cast_unsigned());
                 }
                 _ => {}
             }
@@ -392,11 +429,16 @@ fn op_key(op: &Op) -> (u64, u32) {
         Op::Flip(m) => (8, u32::from(m)),
         Op::Reduce { max, mask } => (9, u32::from(max) << 8 | u32::from(mask)),
         Op::MatMul => (10, 0),
+        Op::QMatMul => (19, 0),
+        Op::Decode => (20, 0),
         Op::Assemble { .. } => (11, 0),
         Op::Gather(a) => (12, u32::from(a)),
         Op::ScatterAdd(a) => (13, u32::from(a)),
         Op::Rand { normal, .. } => (14, u32::from(normal)),
-        Op::Detach | Op::Act(_) => (15, 0),
+        Op::Detach | Op::Act(_) | Op::Rule(_) => (15, 0),
+        Op::Scatter(a) => (17, u32::from(a)),
+        Op::Whole { op, .. } => (18, op.key()),
+        Op::Slide { kind, .. } => (16, kind as u32),
     }
 }
 
@@ -421,6 +463,8 @@ impl Plan {
                 Hole::Whole { kernel } => match (op, &mut self.steps[kernel as usize].k.op) {
                     (Op::Const(v), KernelOp::Fill(o)) => *o = *v,
                     (Op::Assemble { fill, .. }, KernelOp::Assemble { fill: o, .. }) => *o = *fill,
+                    (Op::Slide { fill, .. }, KernelOp::Slide { fill: o, .. }) => *o = *fill,
+                    (Op::Whole { seed, .. }, KernelOp::Whole { seed: o, .. }) => *o = *seed,
                     (Op::Rand { seed, .. }, KernelOp::Rand { seed: o, .. }) => *o = *seed,
                     _ => {}
                 },
@@ -508,7 +552,6 @@ struct Compiler<'a> {
     stored: Vec<bool>,
     loc: Vec<Loc>,
     fills: Vec<(u32, u32)>,
-    packs: Vec<(u32, u32)>,
     p: Plan,
 }
 
@@ -543,7 +586,6 @@ impl<'a> Compiler<'a> {
             stored: vec![false; n],
             loc: vec![Loc::Inner; n],
             fills: Vec::new(),
-            packs: Vec::new(),
             p: Plan::default(),
         }
     }
@@ -665,9 +707,13 @@ impl<'a> Compiler<'a> {
     /// Adds a kernel and returns its first output's value.
     fn step(&mut self, op: KernelOp, shape: Dims, reads: &[(u32, View)], n_outs: usize) -> u32 {
         let k = self.p.steps.len();
+        let types = match &op {
+            KernelOp::Fused { types, .. } => *types,
+            _ => [DType::F32; MAX_OUTS],
+        };
         let mut outs = [0; MAX_OUTS];
-        for o in outs.iter_mut().take(n_outs) {
-            *o = self.val(shape.numel(), Home::Slot(NONE));
+        for (o, t) in outs.iter_mut().zip(types).take(n_outs) {
+            *o = self.val(words(t, shape.numel()), Home::Slot(NONE));
             let v = &mut self.p.vals[*o as usize];
             (v.def, v.last) = (k, k);
         }
@@ -687,6 +733,25 @@ impl<'a> Compiler<'a> {
             own: [0; MAX_INS],
         });
         outs[0]
+    }
+
+    /// Copies the elements of a view into memory of their own.
+    fn copy(&mut self, v: u32, view: View, from: DType) -> u32 {
+        let op = if from.is_half() {
+            KernelOp::Fused {
+                code: vec![Instr::load(0, 0, from)],
+                stores: [0; MAX_OUTS],
+                types: [from; MAX_OUTS],
+            }
+        } else {
+            KernelOp::Copy
+        };
+        let read = if from.is_half() {
+            view.coalesce()
+        } else {
+            view
+        };
+        self.step(op, view.shape, &[(v, read)], 1)
     }
 
     fn hole(&mut self, l: u32) {
@@ -718,25 +783,6 @@ impl<'a> Compiler<'a> {
         (v, view)
     }
 
-    /// As [`read`](Self::read), with the rows of each matrix adjacent.
-    fn read_packed(&mut self, l: u32) -> (u32, View) {
-        let (v, view) = self.read(l);
-        let r = view.shape.rank();
-        let (m, k) = (view.shape[r - 2], view.shape[r - 1]);
-        if (k == 1 || view.strides[r - 1] == 1)
-            && (m == 1 || view.strides[r - 2] == k.cast_signed())
-        {
-            return (v, view);
-        }
-        let flat = View::contiguous(view.shape);
-        if let Some(p) = self.packs.iter().find(|p| p.0 == l) {
-            return (p.1, flat);
-        }
-        let c = self.step(KernelOp::Copy, view.shape, &[(v, view)], 1);
-        self.packs.push((l, c));
-        (c, flat)
-    }
-
     fn put(&mut self, l: u32, v: u32) {
         self.loc[l as usize] = Loc::At(v, View::contiguous(self.node(l).shape));
     }
@@ -744,7 +790,7 @@ impl<'a> Compiler<'a> {
     fn emit(&mut self, l: u32) -> Result<()> {
         let n = self.node(l);
         if n.buf != NONE {
-            let v = self.val(n.shape.numel(), Home::Leaf(l));
+            let v = self.val(words(n.dtype, n.shape.numel()), Home::Leaf(l));
             self.put(l, v);
             return Ok(());
         }
@@ -774,23 +820,38 @@ impl<'a> Compiler<'a> {
                 match moved {
                     Some(m) => self.loc[l as usize] = Loc::At(v, m),
                     None => {
-                        let c = self.step(KernelOp::Copy, view.shape, &[(v, view)], 1);
+                        let c = self.copy(v, view, n.dtype);
                         self.put(l, c);
                     }
                 }
             }
             Op::Reduce { max, mask } => {
                 let r = self.read(self.src(l, 0));
-                let int = n.dtype == super::graph::DType::I32;
+                let int = n.dtype == DType::I32;
                 let v = self.step(KernelOp::Reduce { max, int, mask }, n.shape, &[r], 1);
                 self.put(l, v);
             }
             Op::MatMul => {
-                let (a, b) = (
-                    self.read_packed(self.src(l, 0)),
-                    self.read_packed(self.src(l, 1)),
-                );
+                let (a, b) = (self.read(self.src(l, 0)), self.read(self.src(l, 1)));
                 let v = self.product(a, b, n.shape);
+                self.put(l, v);
+            }
+            Op::QMatMul | Op::Decode => {
+                let last = self.src(l, n.nargs as usize - 1);
+                let DType::Quant(q) = self.node(last).dtype else {
+                    return Err(StatError::InvalidParameter("the tensor has another type"));
+                };
+                let w = self.read(last);
+                let v = if n.op == Op::Decode {
+                    self.step(KernelOp::Decode(q), n.shape, &[w], 1)
+                } else {
+                    let mut x = self.read(self.src(l, 0));
+                    if !x.1.is_contiguous() {
+                        let s = x.1.shape;
+                        x = (self.copy(x.0, x.1, DType::F32), View::contiguous(s));
+                    }
+                    self.step(KernelOp::QMatMul(q), n.shape, &[x, w], 1)
+                };
                 self.put(l, v);
             }
             Op::Assemble { at, .. } => {
@@ -808,6 +869,7 @@ impl<'a> Compiler<'a> {
                 let v = self.step(
                     KernelOp::Gather {
                         axis: usize::from(axis),
+                        from: self.node(self.src(l, 0)).dtype,
                     },
                     n.shape,
                     &r,
@@ -815,22 +877,62 @@ impl<'a> Compiler<'a> {
                 );
                 self.put(l, v);
             }
-            Op::ScatterAdd(axis) => {
+            Op::Whole { op, .. } => {
+                let mut reads = Vec::with_capacity(n.nargs as usize);
+                for i in 0..op.inputs(n.nargs as usize) {
+                    let r = self.read(self.src(l, i));
+                    reads.push(if r.1.is_contiguous() || op.mask() == Some(i) {
+                        r
+                    } else {
+                        let c = self.step(KernelOp::Copy, r.1.shape, &[r], 1);
+                        (c, View::contiguous(r.1.shape))
+                    });
+                }
+                let fft = match op {
+                    Whole::Fft { .. } => {
+                        let r = n.shape.rank();
+                        Some(Arc::new(Fft::new(n.shape[r - 2].max(1))?))
+                    }
+                    _ => None,
+                };
+                let op = KernelOp::Whole { op, seed: 0, fft };
+                let v = self.step(op, n.shape, &reads, 1);
+                self.hole(l);
+                self.put(l, v);
+            }
+            Op::ScatterAdd(axis) | Op::Scatter(axis) => {
                 let r = [
                     self.read(self.src(l, 0)),
                     self.read(self.src(l, 1)),
                     self.read(self.src(l, 2)),
                 ];
-                let int = n.dtype == super::graph::DType::I32;
-                let v = self.step(
-                    KernelOp::ScatterAdd {
-                        axis: usize::from(axis),
-                        int,
-                    },
-                    n.shape,
-                    &r,
-                    1,
-                );
+                let int = n.dtype == DType::I32;
+                let axis = usize::from(axis);
+                let op = if matches!(n.op, Op::Scatter(_)) {
+                    KernelOp::Scatter { axis }
+                } else {
+                    KernelOp::ScatterAdd { axis, int }
+                };
+                let v = self.step(op, n.shape, &r, 1);
+                self.put(l, v);
+            }
+            Op::Slide { kind, at, .. } => {
+                let mut reads = [(0, View::contiguous(Dims::empty())); 2];
+                let k = (n.nargs as usize).min(2);
+                for (i, r) in reads.iter_mut().enumerate().take(k) {
+                    *r = self.read(self.src(l, i));
+                    if !r.1.is_contiguous() {
+                        let c = self.step(KernelOp::Copy, r.1.shape, &[*r], 1);
+                        *r = (c, View::contiguous(r.1.shape));
+                    }
+                }
+                let op = KernelOp::Slide {
+                    kind,
+                    cv: self.g.windows[at as usize],
+                    fill: 0.0,
+                };
+                let v = self.step(op, n.shape, &reads[..k], 1);
+                self.hole(l);
                 self.put(l, v);
             }
             Op::Rand { normal, .. } => {
@@ -838,7 +940,7 @@ impl<'a> Compiler<'a> {
                 self.hole(l);
                 self.put(l, v);
             }
-            Op::Leaf | Op::Detach | Op::Act(_) => {
+            Op::Leaf | Op::Detach | Op::Act(_) | Op::Rule(_) => {
                 return Err(StatError::InvalidParameter("the tensor has no memory"));
             }
         }
@@ -850,7 +952,7 @@ impl<'a> Compiler<'a> {
     fn product(&mut self, a: (u32, View), b: (u32, View), shape: Dims) -> u32 {
         let r = shape.rank();
         let one = (0..r - 2).all(|i| b.1.strides[i] == 0 || shape[i] == 1);
-        if r > 2 && one && a.1.is_contiguous() && shape.numel() > 0 {
+        if r > 2 && one && shape.numel() > 0 {
             let (k, n) = (a.1.shape[r - 1], shape[r - 1]);
             let rows = shape.numel() / n;
             let pair = |x: usize, y: usize| {
@@ -859,15 +961,15 @@ impl<'a> Compiler<'a> {
                 d.push(y);
                 d
             };
-            let va = View {
-                offset: a.1.offset,
-                ..View::contiguous(pair(rows, k))
-            };
-            let vb = View {
-                offset: b.1.offset,
-                ..View::contiguous(pair(k, n))
-            };
-            return self.step(KernelOp::MatMul, pair(rows, n), &[(a.0, va), (b.0, vb)], 1);
+            if let (Some(va), true) = (a.1.reshape(pair(rows, k)), k > 0) {
+                let mut vb = View {
+                    shape: pair(k, n),
+                    strides: [0; MAX_RANK],
+                    offset: b.1.offset,
+                };
+                (vb.strides[0], vb.strides[1]) = (b.1.strides[r - 2], b.1.strides[r - 1]);
+                return self.step(KernelOp::MatMul, pair(rows, n), &[(a.0, va), (b.0, vb)], 1);
+            }
         }
         self.step(KernelOp::MatMul, shape, &[a, b], 1)
     }
@@ -878,6 +980,7 @@ impl<'a> Compiler<'a> {
         let shape = self.node(g.nodes[0]).shape;
         // The distinct inputs, and the last position that reads each.
         let mut ins: Vec<(u32, View)> = Vec::new();
+        let mut types: Vec<DType> = Vec::new();
         let mut last_in: Vec<usize> = Vec::new();
         let mut last = vec![0usize; g.nodes.len()];
         let mut args: Vec<[Option<std::result::Result<usize, usize>>; 3]> =
@@ -902,6 +1005,7 @@ impl<'a> Compiler<'a> {
                 let r = (v, view.coalesce());
                 let i = ins.iter().position(|x| *x == r).unwrap_or_else(|| {
                     ins.push(r);
+                    types.push(self.node(s).dtype);
                     last_in.push(0);
                     ins.len() - 1
                 });
@@ -937,12 +1041,14 @@ impl<'a> Compiler<'a> {
                 *s = match args[at][k] {
                     None => continue,
                     Some(Ok(m)) => Src::Reg(reg[m]),
-                    Some(Err(i)) if ins[i].1.is_contiguous() => Src::In(i as u8),
+                    Some(Err(i)) if ins[i].1.is_contiguous() && !types[i].is_half() => {
+                        Src::In(i as u8)
+                    }
                     Some(Err(i)) => {
                         if in_reg[i] == u8::MAX {
                             let r = take(&mut spare)?;
                             in_reg[i] = r;
-                            code.push(Instr::load(r, i as u8));
+                            code.push(Instr::load(r, i as u8, types[i]));
                         }
                         Src::Reg(in_reg[i])
                     }
@@ -983,13 +1089,20 @@ impl<'a> Compiler<'a> {
             });
         }
         let (mut stores, mut n_outs) = ([0; MAX_OUTS], 0);
+        let mut kinds = [DType::F32; MAX_OUTS];
         for (at, &l) in g.nodes.iter().enumerate() {
             if self.stored[l as usize] {
                 stores[n_outs] = reg[at];
+                kinds[n_outs] = self.node(l).dtype;
                 n_outs += 1;
             }
         }
-        self.step(KernelOp::Fused { code, stores }, shape, &ins, n_outs);
+        let op = KernelOp::Fused {
+            code,
+            stores,
+            types: kinds,
+        };
+        self.step(op, shape, &ins, n_outs);
         let outs = self.p.steps[kernel as usize].outs;
         let mut o = 0;
         for &l in &g.nodes {
@@ -1015,18 +1128,18 @@ impl<'a> Compiler<'a> {
 
     /// Makes a value that holds node `l` the memory of node `to`.
     fn keep(&mut self, to: u32, l: u32) {
-        let shape = self.node(l).shape;
+        let (shape, dtype) = (self.node(l).shape, self.node(l).dtype);
         let v = match self.loc[l as usize] {
             Loc::At(v, view)
                 if view.is_contiguous()
                     && view.offset == 0
                     && self.p.vals[v as usize].home == Home::Slot(NONE)
-                    && self.p.vals[v as usize].n == shape.numel()
+                    && self.p.vals[v as usize].n == words(dtype, shape.numel())
                     && !self.p.vals[v as usize].kept =>
             {
                 v
             }
-            Loc::At(v, view) => self.step(KernelOp::Copy, shape, &[(v, view)], 1),
+            Loc::At(v, view) => self.copy(v, view, dtype),
             _ => {
                 let v = self.step(KernelOp::Fill(0.0), shape, &[], 1);
                 self.hole(l);
@@ -1039,7 +1152,15 @@ impl<'a> Compiler<'a> {
 
     fn fallible(k: &KernelOp) -> bool {
         match k {
-            KernelOp::Gather { .. } | KernelOp::ScatterAdd { .. } => true,
+            // A product may find no memory for its panels.
+            KernelOp::Gather { .. }
+            | KernelOp::ScatterAdd { .. }
+            | KernelOp::Scatter { .. }
+            | KernelOp::Whole { .. }
+            | KernelOp::MatMul
+            | KernelOp::QMatMul(_)
+            | KernelOp::Decode(_)
+            | KernelOp::Slide { .. } => true,
             KernelOp::Fused { code, .. } => code.iter().any(|i| i.op == EOp::ModI),
             _ => false,
         }
@@ -1168,6 +1289,16 @@ fn own(steps: &mut [Step], holes: &mut [(u32, Hole)], k: usize, v: u32, x: u32) 
     if !view.is_contiguous() || view.offset != 0 || view.shape.numel() != s.k.shape.numel() {
         return false;
     }
+    // A half type is read into a register already.
+    let loads = |c: &Instr| matches!(c.op, EOp::LoadB | EOp::LoadH) && c.a == Src::In(i as u8);
+    if code.iter().any(loads) {
+        if s.owned >> i & 1 == 1 {
+            return false;
+        }
+        s.own[i] = o as u8;
+        s.owned |= 1 << i;
+        return true;
+    }
     // It is loaded before the output is stored, chunk by chunk, into a
     // register of its own.
     let r = code
@@ -1187,7 +1318,7 @@ fn own(steps: &mut [Step], holes: &mut [(u32, Hole)], k: usize, v: u32, x: u32) 
             }
         }
     }
-    code.insert(0, Instr::load(r as u8, i as u8));
+    code.insert(0, Instr::load(r as u8, i as u8, DType::F32));
     for (_, h) in holes {
         if let Hole::Operand { kernel, instr, .. } = h {
             *instr += u32::from(*kernel as usize == k);

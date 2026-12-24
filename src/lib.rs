@@ -87,8 +87,9 @@
 //! ```
 
 // `unsafe` is denied everywhere except the few kernel modules that opt in
-// with `#![allow(unsafe_code)]`: SIMD kernels today (`tensor::qkernel`,
-// `engine::eval`). Each such module documents why it needs it, checks
+// with `#![allow(unsafe_code)]`: SIMD kernels today (`tensor::gemm`,
+// `tensor::gemm64`, `tensor::conv`, `tensor::qkernel`, `engine::eval`)
+// and file mappings (`map`). Each such module documents why it needs it, checks
 // bounds at its safe boundary and carries a `// SAFETY:` note on every
 // block.
 #![deny(unsafe_code)]
@@ -108,6 +109,7 @@ pub mod forecast;
 pub mod hypothesis;
 pub mod linalg;
 pub mod llm;
+pub mod map;
 pub mod metrics;
 pub mod ml;
 pub mod nn;

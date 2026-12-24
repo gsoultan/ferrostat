@@ -11,14 +11,23 @@
 //! graph with other numbers, finds its plan, and runs without planning or
 //! allocating.
 //!
-//! Elements computed here have the bits mimir's CPU backend gives them.
+//! Elementwise operations have the bits mimir's portable CPU kernels give
+//! them. Matrix products and convolutions use the CPU's vector units and
+//! may differ in the last bits.
 
+mod attn;
 mod backend;
 mod eval;
+mod extra;
 mod gomath;
 mod graph;
+mod half;
 mod plan;
 mod view;
+mod whole;
+mod window;
 
+pub use extra::{Attention, Pattern};
 pub use graph::{DType, Engine, Lazy, Mark};
 pub use view::{Dims, MAX_RANK};
+pub use window::Window;
