@@ -50,7 +50,7 @@ impl Default for Config {
 
 impl Config {
     fn check(&self) -> Result<()> {
-        if self.hidden.iter().any(|&h| h == 0) {
+        if self.hidden.contains(&0) {
             return Err(StatError::InvalidParameter(
                 "hidden layers need at least one unit",
             ));
