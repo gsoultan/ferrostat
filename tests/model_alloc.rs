@@ -97,7 +97,6 @@ fn repeated_runs_allocate_nothing() {
 #[test]
 fn feeding_a_language_model_allocates_nothing() {
     use ferrostat::llm::{LoraConfig, Pretrained};
-    let _turn = TURN.lock().unwrap();
     for name in ["llama", "qwen2", "qwen3", "gemma2", "gemma3", "phi3"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/llm")
@@ -116,13 +115,25 @@ fn feeding_a_language_model_allocates_nothing() {
                     m.feed(&[t + 5]).unwrap();
                 }
             };
-            for _ in 0..3 {
-                round(&mut m);
-            }
-            let before = ALLOCS.load(Relaxed);
-            round(&mut m);
-            let n = ALLOCS.load(Relaxed) - before;
-            assert_eq!(n, 0, "{name}, adapters {lora}");
+            settles(&format!("{name}, adapters {lora}"), || round(&mut m));
         }
     }
+}
+
+/// Runs `f` until it allocates nothing: threads that have not helped yet
+/// get their scratch when they do.
+fn settles(name: &str, mut f: impl FnMut()) {
+    let _turn = TURN.lock().unwrap();
+    let mut last = 0;
+    for _ in 0..200 {
+        let before = ALLOCS.load(Relaxed);
+        for _ in 0..5 {
+            f();
+        }
+        last = ALLOCS.load(Relaxed) - before;
+        if last == 0 {
+            break;
+        }
+    }
+    assert_eq!(last, 0, "{name}");
 }
