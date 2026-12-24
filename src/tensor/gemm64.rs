@@ -645,6 +645,12 @@ pub(super) fn mul(neg: bool, a: View<'_>, b: View<'_>, mut c: Block<'_>, acc: bo
                         nc
                     },
                 };
+                if threads > 1 {
+                    // The other threads may take all the work this time, but
+                    // not the next.
+                    let room = rows.min(m).next_multiple_of(g.mr) * kc;
+                    with_scratch(&PACK_A, room, |_| ());
+                }
                 job.go(a, c, 0, threads > 1);
             });
             k0 += kc;
