@@ -542,8 +542,10 @@ fn train(c: &Config, x: &Matrix, target: Target<'_>, out: usize, rng: &mut Rng) 
         copy(&tape, &mut best)?;
     }
     let layers = best
-        .chunks_exact(2)
-        .map(|p| (p[0].clone(), p[1].clone()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[w, b]| (w.clone(), b.clone()))
         .collect();
     let widest = widths.iter().copied().max().unwrap_or(1);
     Ok(Net {
