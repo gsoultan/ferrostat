@@ -12,7 +12,7 @@ image = (
     modal.Image.from_registry("rust:1-bookworm", add_python="3.12")
     .apt_install("git", "curl")
     .run_commands(
-        "curl -fsSL https://go.dev/dl/go1.27.4.linux-amd64.tar.gz | tar -C /usr/local -xz"
+        "curl -fsSL https://go.dev/dl/go1.27.5.linux-amd64.tar.gz | tar -C /usr/local -xz"
     )
 )
 app = modal.App("ferrostat-against-mimir", image=image)

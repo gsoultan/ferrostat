@@ -48,7 +48,8 @@
   tables two classes take 0.13 s against mimir's 0.52 s and three classes
   0.16 s (2.3 s before) against 0.78 s.
 - Random forests hold up to 48 MiB less a thread and train a little
-  faster when they split on every feature, with the same trees.
+  faster when they split on every feature. Regression forests may differ
+  from before in the last digits, for sums are rounded in another order.
 
 ## Unreleased: convolutions padded only after the image
 
