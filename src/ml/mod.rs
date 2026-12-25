@@ -43,6 +43,7 @@
 //! | [`Pca`] | dimensionality reduction | `PCA` |
 //! | [`Svc`], [`Svr`] | kernel SVM (SMO) | `SVC`, `SVR` |
 //! | [`LinearSvc`] | linear SVM (dual coordinate descent) | `LinearSVC` |
+//! | [`MlpClassifier`], [`MlpRegressor`] | neural network for tables | `MLPClassifier`, `MLPRegressor` |
 //!
 //! Trees grow on histograms of binned features; see the tree types' docs for
 //! the details.
@@ -56,6 +57,7 @@ mod knn;
 mod linear;
 mod lof;
 mod logistic;
+mod mlp;
 mod moments;
 mod naive_bayes;
 pub(crate) mod par;
@@ -73,6 +75,7 @@ pub use knn::{
 pub use linear::{FittedLinearRegression, LinearRegression};
 pub use lof::{FittedLof, LocalOutlierFactor};
 pub use logistic::{FittedLogisticRegression, LogisticRegression, Solver};
+pub use mlp::{FittedMlpClassifier, FittedMlpRegressor, MlpClassifier, MlpRegressor};
 pub use naive_bayes::{
     BernoulliNb, FittedBernoulliNb, FittedGaussianNb, FittedMultinomialNb, GaussianNb,
     MultinomialNb,

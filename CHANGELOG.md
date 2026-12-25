@@ -106,6 +106,12 @@
 
 ## Unreleased: the CPU backend (mimir engine port, step E3)
 
+- `ml::MlpClassifier` and `ml::MlpRegressor`: a ready-made network for
+  tables (scikit-learn's `MLPClassifier` and `MLPRegressor`). Inputs are
+  standardized; it trains with AdamW, stops once the held-back rows go
+  `patience` epochs without a lower loss, keeps the best epoch, and halves
+  the learning rate on stalls under a cosine over `max_epochs`.
+  Predictions write into the caller's buffer without allocating.
 - The lazy engine has the rest of mimir's operations: convolutions in one
   to three dimensions, transposed and grouped, pooling, `unfold` and
   `fold`; `attention`; running sums, maxima and `logcumsumexp`; `sort`,
