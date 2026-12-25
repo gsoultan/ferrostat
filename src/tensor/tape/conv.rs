@@ -7,6 +7,7 @@
 
 use super::{bad, mismatch, Conv2d, Op, Tape, Var};
 use crate::error::Result;
+use crate::tensor::conv::{Conv, Pass};
 use crate::tensor::{Float, Shape};
 
 /// Settings of a 1-D convolution: stride, zero padding on each side,
@@ -141,6 +142,23 @@ impl Geom3 {
         })
     }
 
+    /// The convolution of `n` images of `g` groups into `m` channels each.
+    fn slide(&self, [n, g, m]: [usize; 3]) -> Conv {
+        let list = |(a, b, c)| [a, b, c];
+        Conv {
+            n,
+            g,
+            c: self.c,
+            m,
+            k: list(self.k),
+            stride: list(self.p.stride),
+            dil: list(self.p.dilation),
+            pad: list(self.p.padding),
+            i: [self.d, self.h, self.w],
+            o: list(self.o),
+        }
+    }
+
     fn taps(&self) -> usize {
         self.k.0 * self.k.1 * self.k.2
     }
@@ -252,7 +270,7 @@ impl<T: Float> Tape<T> {
         let w4 = self.reshape(w, &[o, cg, 1, k])?;
         let y = self.conv2d(x4, w4, p.as_2d())?;
         let lo = self.shape(y.0).dims()[3];
-        self.reshape(y, &[n, o, lo])
+        self.reshape_own(y, &[n, o, lo])
     }
 
     /// Transposed 1-D convolution (PyTorch's `conv_transpose1d`, the
@@ -266,7 +284,7 @@ impl<T: Float> Tape<T> {
         let w4 = self.reshape(w, &[ci, o, 1, k])?;
         let y = self.conv_transpose2d(x4, w4, p.as_2d(), (0, extra))?;
         let lo = self.shape(y.0).dims()[3];
-        self.reshape(y, &[n, o, lo])
+        self.reshape_own(y, &[n, o, lo])
     }
 
     /// 3-D convolution (cross-correlation, PyTorch's `conv3d`) of `x`
@@ -288,6 +306,11 @@ impl<T: Float> Tape<T> {
         let (ckk, outs, gv) = (cg * g.taps(), g.outs(), cg * g.vol());
         let so = Shape::new(&[n, o, g.o.0, g.o.1, g.o.2])?;
         let mut out = self.take_dirty(so.numel())?;
+        let ng = self.nodes[x.0].needs_grad || self.nodes[w.0].needs_grad;
+        let cv = g.slide([n, gr, og]);
+        if T::slide(Pass::Forward, &cv, self.data(x.0), self.data(w.0), &mut out) {
+            return Ok(self.push(so, out, Op::Conv3d(x.0, w.0, p), ng));
+        }
         let mut cols = self.take_dirty(ckk * outs)?;
         let (xd, wdat) = (self.data(x.0), self.data(w.0));
         for b in 0..n {
@@ -306,7 +329,6 @@ impl<T: Float> Tape<T> {
             }
         }
         self.give(cols);
-        let ng = self.nodes[x.0].needs_grad || self.nodes[w.0].needs_grad;
         Ok(self.push(so, out, Op::Conv3d(x.0, w.0, p), ng))
     }
 
@@ -318,6 +340,9 @@ impl<T: Float> Tape<T> {
         let og = o / gr;
         let g = Geom3::new(cg, (d, h, wd), (kd, kh, kw), p)?;
         let (ckk, outs, gv) = (cg * g.taps(), g.outs(), cg * g.vol());
+        if T::FAST && self.back_slide(&g.slide([n, gr, og]), x, w, dy, false)? {
+            return Ok(());
+        }
         let mut cols = self.take_dirty(ckk * outs)?;
         let mut gw = if self.ng(w) {
             Some(self.take(o * ckk)?)

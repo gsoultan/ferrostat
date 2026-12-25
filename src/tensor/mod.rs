@@ -7,8 +7,8 @@
 //! computes its result at once and records how, so [`Tape::backward`] can
 //! apply the chain rule in reverse. Parameters live on the tape across
 //! steps; [`Tape::reset`] drops the rest and keeps every buffer in a pool,
-//! so a training loop with fixed shapes allocates nothing after its first
-//! step.
+//! so a training loop with fixed shapes allocates nothing after its first few
+//! steps.
 //!
 //! ```
 //! use ferrostat::tensor::{Tape, Tensor};
@@ -30,6 +30,7 @@
 pub(crate) mod conv;
 pub(crate) mod dense;
 mod dual;
+mod fast;
 pub(crate) mod gemm;
 mod gemm64;
 pub mod half;
@@ -129,6 +130,43 @@ pub trait Float:
     fn erf(self) -> Self {
         Self::from_f64(crate::special::erf(self.to_f64()))
     }
+    /// `σ(x) = 1 / (1 + e⁻ˣ)`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn sigmoid(self) -> Self {
+        if self >= Self::ZERO {
+            Self::ONE / (Self::ONE + (-self).exp())
+        } else {
+            let e = self.exp();
+            e / (Self::ONE + e)
+        }
+    }
+    /// `x σ(x)`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn silu(self) -> Self {
+        self * self.sigmoid()
+    }
+    /// The normal distribution function at `x`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn normal_cdf(self) -> Self {
+        let t = self * Self::from_f64(std::f64::consts::FRAC_1_SQRT_2);
+        Self::from_f64(0.5) * (Self::ONE + t.erf())
+    }
+    /// `x Φ(x)`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn gelu(self) -> Self {
+        self * self.normal_cdf()
+    }
+    /// The derivative of `x Φ(x)`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn gelu_slope(self) -> Self {
+        let e = (-(self * self) * Self::from_f64(0.5)).exp();
+        self.normal_cdf() + self * Self::from_f64(0.398_942_280_401_432_7) * e
+    }
     /// Whether [`product`](Float::product) computes anything.
     #[doc(hidden)]
     const FAST: bool = false;
@@ -148,6 +186,13 @@ pub trait Float:
         let _ = (a, b, flip, c, size, acc, serial);
         false
     }
+    /// Runs a convolution or max pooling by SIMD kernels, overwriting
+    /// `out`. Says whether it did.
+    #[doc(hidden)]
+    fn slide(pass: conv::Pass, cv: &conv::Conv, a: &[Self], b: &[Self], out: &mut [Self]) -> bool {
+        let _ = (pass, cv, a, b, out);
+        false
+    }
 }
 
 macro_rules! float_impl {
@@ -158,67 +203,59 @@ macro_rules! float_impl {
             const ONE: Self = 1.0;
             const NEG_INFINITY: Self = <$t>::NEG_INFINITY;
             const EPSILON: Self = <$t>::EPSILON;
-            #[inline]
+            #[inline(always)]
             fn from_f64(v: f64) -> Self {
                 v as $t
             }
-            #[inline]
+            #[inline(always)]
             fn to_f64(self) -> f64 {
                 self as f64
             }
-            #[inline]
-            fn exp(self) -> Self {
-                <$t>::exp(self)
-            }
-            #[inline]
+            #[inline(always)]
             fn exp_m1(self) -> Self {
                 <$t>::exp_m1(self)
             }
-            #[inline]
+            #[inline(always)]
             fn ln(self) -> Self {
                 <$t>::ln(self)
             }
-            #[inline]
+            #[inline(always)]
             fn ln_1p(self) -> Self {
                 <$t>::ln_1p(self)
             }
-            #[inline]
+            #[inline(always)]
             fn sqrt(self) -> Self {
                 <$t>::sqrt(self)
             }
-            #[inline]
-            fn tanh(self) -> Self {
-                <$t>::tanh(self)
-            }
-            #[inline]
+            #[inline(always)]
             fn sin(self) -> Self {
                 <$t>::sin(self)
             }
-            #[inline]
+            #[inline(always)]
             fn cos(self) -> Self {
                 <$t>::cos(self)
             }
-            #[inline]
+            #[inline(always)]
             fn abs(self) -> Self {
                 <$t>::abs(self)
             }
-            #[inline]
+            #[inline(always)]
             fn powf(self, y: Self) -> Self {
                 <$t>::powf(self, y)
             }
-            #[inline]
+            #[inline(always)]
             fn max(self, other: Self) -> Self {
                 <$t>::max(self, other)
             }
-            #[inline]
+            #[inline(always)]
             fn min(self, other: Self) -> Self {
                 <$t>::min(self, other)
             }
-            #[inline]
+            #[inline(always)]
             fn is_nan(self) -> bool {
                 <$t>::is_nan(self)
             }
-            #[inline]
+            #[inline(always)]
             fn is_finite(self) -> bool {
                 <$t>::is_finite(self)
             }
@@ -227,6 +264,34 @@ macro_rules! float_impl {
 }
 float_impl!(
     f32,
+    #[inline(always)]
+    fn exp(self) -> Self {
+        fast::exp(self)
+    },
+    #[inline(always)]
+    fn tanh(self) -> Self {
+        fast::tanh(self)
+    },
+    #[inline(always)]
+    fn erf(self) -> Self {
+        fast::erf(self)
+    },
+    #[inline(always)]
+    fn sigmoid(self) -> Self {
+        fast::sigmoid(self)
+    },
+    #[inline(always)]
+    fn silu(self) -> Self {
+        fast::silu(self)
+    },
+    #[inline(always)]
+    fn gelu(self) -> Self {
+        fast::gelu(self)
+    },
+    #[inline(always)]
+    fn gelu_slope(self) -> Self {
+        fast::gelu_slope(self)
+    },
     const FAST: bool = true;,
     fn product(
         a: &[f32],
@@ -249,9 +314,22 @@ float_impl!(
             Mat::rows(b, n)
         };
         gemm::gemm(a, b, c, n, [m, k, n], acc, serial).is_ok()
+    },
+    fn slide(pass: conv::Pass, cv: &conv::Conv, a: &[f32], b: &[f32], out: &mut [f32]) -> bool {
+        conv::run(pass, cv, a, b, out).is_ok()
     }
 );
-float_impl!(f64);
+float_impl!(
+    f64,
+    #[inline]
+    fn exp(self) -> Self {
+        f64::exp(self)
+    },
+    #[inline]
+    fn tanh(self) -> Self {
+        f64::tanh(self)
+    }
+);
 
 /// A tensor's dimensions: at most [`MAX_DIMS`], stored inline (`Copy`,
 /// never allocates). A shape with no dimensions holds one scalar.
@@ -401,6 +479,11 @@ impl<T: Float> Debug for Tensor<T> {
 }
 
 impl<T: Float> Tensor<T> {
+    /// The values its buffer has room for.
+    pub(crate) fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+
     /// A tensor of `dims` filled with `v`.
     pub fn full(dims: &[usize], v: T) -> Result<Self> {
         let shape = Shape::new(dims)?;

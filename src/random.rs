@@ -50,6 +50,16 @@ pub struct Rng {
 }
 
 impl Rng {
+    /// All that decides the numbers to come, for checkpoints.
+    pub(crate) fn state(&self) -> ([u64; 4], Option<f64>) {
+        (self.s, self.cached_normal)
+    }
+
+    /// A generator in a given state, unless that is one it cannot be in.
+    pub(crate) fn from_state(s: [u64; 4], cached_normal: Option<f64>) -> Option<Self> {
+        (s != [0; 4]).then_some(Self { s, cached_normal })
+    }
+
     /// A generator whose whole stream is determined by `seed`.
     pub fn seed_from_u64(seed: u64) -> Self {
         let mut sm = SplitMix64::new(seed);

@@ -404,10 +404,7 @@ impl Spectrogram {
         let (n, t) = (self.cfg.fft, clip.len());
         let pad = n / 2;
         let start = f * self.cfg.hop;
-        sc.frame.resize(n, 0.0);
-        sc.spectrum.resize(self.fft.bins(), Complex::default());
-        sc.fft.resize(self.fft.scratch_len(), Complex::default());
-        sc.power.resize(self.fft.bins(), 0.0);
+        self.make_room(sc);
         if start >= pad && start - pad + n <= t {
             // Inside the clip: no padding to work out.
             let src = &clip[start - pad..start - pad + n];
@@ -426,6 +423,13 @@ impl Spectrogram {
                 *p = z.norm_sqr();
             }
         }
+    }
+
+    fn make_room(&self, sc: &mut Scratch) {
+        sc.frame.resize(self.cfg.fft, 0.0);
+        sc.spectrum.resize(self.fft.bins(), Complex::default());
+        sc.fft.resize(self.fft.scratch_len(), Complex::default());
+        sc.power.resize(self.fft.bins(), 0.0);
     }
 
     /// A frame that runs past an end of the clip, padded.
@@ -462,6 +466,8 @@ impl Spectrogram {
                 found: out.len(),
             });
         }
+        // The other threads may take all the work this time, but not the next.
+        with_scratch(|sc| self.make_room(sc));
         par::rows(out, bins * frames, bins * frames * 16, |first, block| {
             with_scratch(|sc| {
                 for (c, o) in block.chunks_mut(bins * frames).enumerate() {
@@ -582,6 +588,8 @@ impl MelSpectrogram {
         self.rows.resize(batch * frames * mels, 0.0);
         let (spec, first, at, weights) = (&self.spec, &self.first, &self.at, &self.weights);
         let work = spec.cfg.fft * 8;
+        // The other threads may take all the work this time, but not the next.
+        with_scratch(|sc| spec.make_room(sc));
         par::rows(&mut self.rows, mels, work, |row0, block| {
             with_scratch(|sc| {
                 for (r, o) in block.chunks_mut(mels).enumerate() {

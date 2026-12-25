@@ -68,6 +68,32 @@ pub trait Module<T: Float> {
     }
     /// Training (dropout on, batch statistics) or evaluation mode.
     fn set_training(&mut self, _on: bool) {}
+    /// Calls `f` with everything besides parameters that training changes,
+    /// in a fixed order, so that it can be saved and restored. A layer made
+    /// of others passes `f` on to them.
+    fn states(&mut self, _f: &mut dyn FnMut(LayerState<'_>)) {}
+    /// Whether [`forward`](Self::forward) keeps no hold of its result, so
+    /// that the next layer may take over its memory.
+    #[doc(hidden)]
+    fn lets_go(&self) -> bool {
+        false
+    }
+    /// As [`forward`](Self::forward), for an `x` that nobody else uses.
+    #[doc(hidden)]
+    fn forward_own(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+        self.forward(tape, x)
+    }
+}
+
+/// Something that a layer keeps besides its parameters and that training
+/// changes; see [`Module::states`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LayerState<'a> {
+    /// A batch normalization, which has running averages.
+    BatchNorm(&'a mut BatchNorm),
+    /// A generator of random numbers, for dropout.
+    Random(&'a mut Rng),
 }
 
 /// `U(−b, b)` values for a new parameter.
@@ -153,6 +179,9 @@ impl Linear {
 }
 
 impl<T: Float> Module<T> for Linear {
+    fn lets_go(&self) -> bool {
+        true
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let shape = last_dim(tape, x, self.inp)?;
         let nd = shape.ndim();
@@ -165,11 +194,11 @@ impl<T: Float> Module<T> for Linear {
         };
         let mut y = tape.matmul(flat, self.weight)?;
         if let Some(b) = self.bias {
-            y = tape.add(y, b)?;
+            y = tape.add_own(y, b)?;
         }
         if nd != 2 {
             let so = shape.with_axis(nd - 1, Some(self.out))?;
-            y = tape.reshape(y, so.dims())?;
+            y = tape.reshape_own(y, so.dims())?;
         }
         Ok(y)
     }
@@ -239,10 +268,13 @@ impl Conv2dLayer {
 }
 
 impl<T: Float> Module<T> for Conv2dLayer {
+    fn lets_go(&self) -> bool {
+        true
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let y = tape.conv2d(x, self.weight, self.spec)?;
         match self.bias {
-            Some(b) => tape.add(y, b),
+            Some(b) => tape.add_own(y, b),
             None => Ok(y),
         }
     }
@@ -292,10 +324,13 @@ impl ConvTranspose2dLayer {
 }
 
 impl<T: Float> Module<T> for ConvTranspose2dLayer {
+    fn lets_go(&self) -> bool {
+        true
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let y = tape.conv_transpose2d(x, self.weight, self.spec, self.extra)?;
         match self.bias {
-            Some(b) => tape.add(y, b),
+            Some(b) => tape.add_own(y, b),
             None => Ok(y),
         }
     }
@@ -466,6 +501,22 @@ impl BatchNorm {
     pub fn running(&self) -> (&[f64], &[f64]) {
         (&self.running_mean, &self.running_var)
     }
+
+    /// The running mean and variance per channel, to set them.
+    pub fn running_mut(&mut self) -> (&mut [f64], &mut [f64]) {
+        (&mut self.running_mean, &mut self.running_var)
+    }
+
+    /// The share of each batch in the running averages, 0.1 if not set.
+    pub fn momentum(&self) -> f64 {
+        self.momentum
+    }
+
+    /// Sets the share of each batch in the running averages. With `1/k` for
+    /// the `k`-th batch they become plain averages.
+    pub fn set_momentum(&mut self, momentum: f64) {
+        self.momentum = momentum;
+    }
 }
 
 impl<T: Float> Module<T> for BatchNorm {
@@ -509,6 +560,9 @@ impl<T: Float> Module<T> for BatchNorm {
     }
     fn set_training(&mut self, on: bool) {
         self.training = on;
+    }
+    fn states(&mut self, f: &mut dyn FnMut(LayerState<'_>)) {
+        f(LayerState::BatchNorm(self));
     }
 }
 
@@ -556,6 +610,9 @@ impl<T: Float> Module<T> for Dropout {
     fn set_training(&mut self, on: bool) {
         self.training = on;
     }
+    fn states(&mut self, f: &mut dyn FnMut(LayerState<'_>)) {
+        f(LayerState::Random(&mut self.rng));
+    }
 }
 
 /// An activation function as a layer.
@@ -592,6 +649,21 @@ pub enum Activation {
 }
 
 impl<T: Float> Module<T> for Activation {
+    fn lets_go(&self) -> bool {
+        true
+    }
+    fn forward_own(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+        match *self {
+            Activation::Relu => tape.relu_own(x),
+            Activation::Tanh => tape.tanh_own(x),
+            Activation::Sigmoid => tape.sigmoid_own(x),
+            Activation::Flatten => {
+                let [n, rest] = flat(tape.value(x)?.shape())?;
+                tape.reshape_own(x, &[n, rest])
+            }
+            _ => self.forward(tape, x),
+        }
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let last = || -> Result<usize> {
             let n = tape.value(x)?.dims().len();
@@ -621,12 +693,7 @@ impl<T: Float> Module<T> for Activation {
                 tape.log_softmax(x, a)
             }
             Activation::Flatten => {
-                let s = tape.value(x)?.shape();
-                let n = *s
-                    .dims()
-                    .first()
-                    .ok_or(StatError::InvalidParameter("nothing to flatten"))?;
-                let rest = s.numel().checked_div(n).unwrap_or(0);
+                let [n, rest] = flat(tape.value(x)?.shape())?;
                 tape.reshape(x, &[n, rest])
             }
             Activation::MaxPool(p) => tape.max_pool2d(x, p),
@@ -639,9 +706,18 @@ impl<T: Float> Module<T> for Activation {
     }
 }
 
+/// The sizes of `[n, …]` as `[n, rest]`.
+fn flat(s: Shape) -> Result<[usize; 2]> {
+    let n = *s
+        .dims()
+        .first()
+        .ok_or(StatError::InvalidParameter("nothing to flatten"))?;
+    Ok([n, s.numel().checked_div(n).unwrap_or(0)])
+}
+
 /// Layers applied in order.
 pub struct Sequential<T: Float> {
-    layers: Vec<Box<dyn Module<T>>>,
+    layers: Vec<Box<dyn Module<T> + Send>>,
 }
 
 impl<T: Float> Default for Sequential<T> {
@@ -664,9 +740,21 @@ impl<T: Float> Sequential<T> {
 
     /// Appends a layer.
     #[allow(clippy::should_implement_trait)]
-    pub fn add(mut self, layer: impl Module<T> + 'static) -> Self {
+    pub fn add(mut self, layer: impl Module<T> + Send + 'static) -> Self {
         self.layers.push(Box::new(layer));
         self
+    }
+
+    fn run(&mut self, tape: &mut Tape<T>, mut x: Var, mut own: bool) -> Result<Var> {
+        for l in &mut self.layers {
+            x = if own {
+                l.forward_own(tape, x)?
+            } else {
+                l.forward(tape, x)?
+            };
+            own = l.lets_go();
+        }
+        Ok(x)
     }
 
     /// The number of layers.
@@ -681,11 +769,14 @@ impl<T: Float> Sequential<T> {
 }
 
 impl<T: Float> Module<T> for Sequential<T> {
-    fn forward(&mut self, tape: &mut Tape<T>, mut x: Var) -> Result<Var> {
-        for l in &mut self.layers {
-            x = l.forward(tape, x)?;
-        }
-        Ok(x)
+    fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+        self.run(tape, x, false)
+    }
+    fn lets_go(&self) -> bool {
+        self.layers.last().is_some_and(|l| l.lets_go())
+    }
+    fn forward_own(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
+        self.run(tape, x, true)
     }
     fn params(&self) -> Vec<Var> {
         self.layers.iter().flat_map(|l| l.params()).collect()
@@ -693,6 +784,11 @@ impl<T: Float> Module<T> for Sequential<T> {
     fn set_training(&mut self, on: bool) {
         for l in &mut self.layers {
             l.set_training(on);
+        }
+    }
+    fn states(&mut self, f: &mut dyn FnMut(LayerState<'_>)) {
+        for l in &mut self.layers {
+            l.states(f);
         }
     }
 }
