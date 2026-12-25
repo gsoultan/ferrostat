@@ -28,12 +28,14 @@
 //! integers do not fit is refused, and arithmetic on them wraps at 32 bits.
 //! Results of narrower integers wrap at their own width.
 
+mod import;
 mod load;
 pub(crate) mod parts;
 mod run;
 mod stdlib;
 mod weights;
 
+pub use import::{import, import_maps, ImportOptions};
 pub use run::{Feed, Session};
 pub use weights::Weights;
 
