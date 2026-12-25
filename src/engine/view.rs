@@ -66,7 +66,7 @@ impl Dims {
         self.as_slice().iter().product()
     }
 
-    pub(super) fn set(&mut self, i: usize, v: usize) {
+    pub(crate) fn set(&mut self, i: usize, v: usize) {
         self.d[i] = v;
     }
 

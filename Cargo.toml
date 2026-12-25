@@ -11,9 +11,13 @@ keywords = ["statistics", "math", "linear-algebra", "probability", "machine-lear
 categories = ["mathematics", "science", "algorithms"]
 
 [dependencies]
-# The only dependency, approved by the maintainer: a zero-allocation
-# data-parallel runtime (pure std, no dependencies of its own).
+# The only dependencies, both approved by the maintainer.
+# A zero-allocation data-parallel runtime (pure std, no dependencies of its
+# own).
 looma = "0.4"
+# The reader and writer of `.mim` model files (no dependencies either). It
+# is not on crates.io, so a commit is pinned.
+mim = { git = "https://github.com/gsoultan/mimir-model", rev = "bf89d58bbec5bb278ad6fb8d9707b5575b838439" }
 
 [package.metadata.docs.rs]
 all-features = true

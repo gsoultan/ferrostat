@@ -128,6 +128,12 @@ impl Map {
         Ok(Self(Arc::new(Kind::Own(v, b.len()))))
     }
 
+    /// The bytes of `v`, as they lie in memory.
+    pub(crate) fn from_words(v: Vec<f32>) -> Self {
+        let n = v.len() * 4;
+        Self(Arc::new(Kind::Own(v, n)))
+    }
+
     /// The number of bytes.
     #[must_use]
     pub fn len(&self) -> usize {

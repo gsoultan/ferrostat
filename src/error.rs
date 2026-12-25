@@ -60,6 +60,11 @@ pub enum StatError {
     /// [`Tape::set_memory_budget`](crate::tensor::Tape::set_memory_budget)
     /// allows.
     MemoryBudget,
+    /// A model file is damaged. The message says how.
+    BadModel(&'static str),
+    /// A model is valid but needs what ferrostat does not have: the name
+    /// of an operation, a type or a feature.
+    Unsupported(&'static str),
     /// Reading or writing a file failed.
     Io(std::io::ErrorKind),
     /// A value in a file of data cannot be used.
@@ -110,6 +115,10 @@ impl fmt::Display for StatError {
                 "{algorithm} did not converge after {iterations} iterations"
             ),
             StatError::MemoryBudget => write!(f, "the memory budget is used up"),
+            StatError::BadModel(what) => write!(f, "the model file is invalid: {what}"),
+            StatError::Unsupported(what) => {
+                write!(f, "the model needs {what}, which is not supported")
+            }
             StatError::Io(kind) => write!(f, "input or output failed: {kind}"),
             StatError::BadData {
                 shard,

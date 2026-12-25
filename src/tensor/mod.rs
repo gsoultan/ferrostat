@@ -30,7 +30,7 @@
 pub(crate) mod conv;
 pub(crate) mod dense;
 mod dual;
-mod fast;
+pub(crate) mod fast;
 pub(crate) mod gemm;
 mod gemm64;
 pub mod half;

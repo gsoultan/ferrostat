@@ -1,6 +1,7 @@
 //! The lazy graph: operations record nodes, and [`Engine::realize`]
 //! computes the ones asked for.
 
+use super::attn::Attn;
 use super::backend::{Backend, Buf, Cpu};
 use super::eval::{simd, EOp, Job};
 use super::extra::Rule;
@@ -109,7 +110,9 @@ pub(super) enum Op {
     },
     MatMul,
     /// The first source times the transpose of the second, quantized.
-    QMatMul,
+    /// By quantized weights: with activations rounded too, or by their
+    /// exact values.
+    QMatMul(bool),
     /// The values of a quantized source.
     Decode,
     /// Source `i`'s elements lie from corner `at + i` on, over `fill`.
@@ -120,6 +123,9 @@ pub(super) enum Op {
     Gather(u8),
     ScatterAdd(u8),
     Scatter(u8),
+    /// Slices along the dimension at given positions, read and written.
+    Take(u8),
+    Put(u8),
     /// A kernel over whole inputs.
     Whole {
         op: Whole,
@@ -341,7 +347,7 @@ impl Engine {
         for (k, &a) in args.iter().enumerate() {
             let reads = matches!(
                 (op, k),
-                (Op::QMatMul, 1) | (Op::Decode | Op::Gather(_) | Op::Detach, 0)
+                (Op::QMatMul(_), 1) | (Op::Decode | Op::Gather(_) | Op::Take(_) | Op::Detach, 0)
             );
             if matches!(self.at(a)?.dtype, DType::Quant(_)) && !reads {
                 return bad(QUANT);
@@ -358,6 +364,7 @@ impl Engine {
                 | Op::Permute(_)
                 | Op::Shrink(_)
                 | Op::Flip(_)
+                | Op::Put(_)
                 | Op::Detach
                 | Op::Act(_)
                 | Op::Rule(_)
@@ -375,12 +382,17 @@ impl Engine {
             .get_mut(..args.len())
             .ok_or(StatError::InvalidParameter("too many operands"))?;
         for (k, (w, &a)) in wide.iter_mut().zip(args).enumerate() {
-            // Gathering reads halves itself: tables may be large.
-            *w = if k == 0 && matches!(op, Op::Gather(_)) {
-                a
-            } else {
-                self.widened(a)?
+            // Tables and weights may be large: these read halves themselves.
+            let native = match op {
+                Op::Gather(_) | Op::Take(_) => k == 0,
+                Op::QMatMul(_) => k == 1,
+                Op::Whole {
+                    op: Whole::Attention(Attn { half: Some(_), .. }),
+                    ..
+                } => k == 1 || k == 2,
+                _ => false,
             };
+            *w = if native { a } else { self.widened(a)? };
         }
         if !dtype.is_half() {
             return self.record(op, dtype, shape, wide);
@@ -537,7 +549,7 @@ impl Engine {
 
     // --- Sources ---
 
-    fn leaf(&mut self, dtype: DType, n: usize, shape: &[usize]) -> Result<Lazy> {
+    pub(super) fn leaf(&mut self, dtype: DType, n: usize, shape: &[usize]) -> Result<Lazy> {
         let shape = Dims::new(shape)?;
         if shape.numel() != n {
             return Err(StatError::DimensionMismatch {
@@ -694,6 +706,12 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn fill_zero(&mut self, t: Lazy) -> Result<()> {
+        let n = *self.at(t)?;
+        self.writable(t, n.dtype, n.shape.numel())?.fill(0.0);
+        Ok(())
+    }
+
     fn writable(&mut self, t: Lazy, dtype: DType, n: usize) -> Result<&mut [f32]> {
         let node = *self.at(t)?;
         if node.dtype != dtype {
@@ -811,6 +829,11 @@ impl Engine {
             _ => out.copy_from_slice(v),
         }
         Ok(())
+    }
+
+    /// The memory of a realized tensor of any type, as words.
+    pub(crate) fn words_of(&self, t: Lazy) -> Result<&[f32]> {
+        self.memory_of(t, self.at(t)?.dtype)
     }
 
     fn memory_of(&self, t: Lazy, dtype: DType) -> Result<&[f32]> {
@@ -987,7 +1010,7 @@ impl Engine {
         self.stretch(t, want)
     }
 
-    fn unary(&mut self, op: EOp, t: Lazy) -> Result<Lazy> {
+    pub(super) fn unary(&mut self, op: EOp, t: Lazy) -> Result<Lazy> {
         let n = *self.at(t)?;
         let op = match (op, n.dtype) {
             (EOp::Neg, DType::I32) => EOp::NegI,
@@ -997,7 +1020,7 @@ impl Engine {
         self.push(Op::Elem(op), n.dtype, n.shape, &[t])
     }
 
-    fn binary(&mut self, op: EOp, a: Lazy, b: Lazy) -> Result<Lazy> {
+    pub(super) fn binary(&mut self, op: EOp, a: Lazy, b: Lazy) -> Result<Lazy> {
         let dtype = self.promoted(&[a, b])?;
         let op = match (op, dtype) {
             _ if dtype.is_float() => op,
@@ -1007,6 +1030,8 @@ impl Engine {
             (EOp::Lt, _) => EOp::LtI,
             (EOp::Eq, _) => EOp::EqI,
             (EOp::Mod, _) => EOp::ModI,
+            (EOp::DivZ | EOp::RemZ | EOp::And | EOp::Or | EOp::Xor | EOp::Shl | EOp::Shr, _)
+            | (EOp::DivU | EOp::RemU | EOp::ShrU, _) => op,
             _ => return bad("the operation takes floats"),
         };
         let shape = self.common(&[a, b])?;
@@ -1518,11 +1543,31 @@ impl Engine {
     /// [`StatError::InvalidParameter`] unless both hold floats or `w` is
     /// quantized.
     pub fn matmul_t(&mut self, t: Lazy, w: Lazy) -> Result<Lazy> {
+        self.by_weights(t, w, false)
+    }
+
+    /// [`matmul_t`](Engine::matmul_t), with quantized weights by the exact
+    /// values that they stand for, and without a gradient for `w`. A matrix
+    /// of halves in memory is not widened as a whole.
+    pub(crate) fn matmul_exact(&mut self, t: Lazy, mut w: Lazy) -> Result<Lazy> {
+        let n = *self.at(w)?;
+        if matches!(n.op, Op::Elem(EOp::Widen)) {
+            let i = self.g.real(self.g.src(&n, 0));
+            let from = &self.g.nodes[i as usize];
+            if from.dtype.is_half() && from.buf != NONE && from.shape == n.shape {
+                w = self.handle(i);
+            }
+        }
+        self.by_weights(t, w, true)
+    }
+
+    fn by_weights(&mut self, t: Lazy, w: Lazy, exact: bool) -> Result<Lazy> {
         let (n, m) = (*self.at(t)?, *self.at(w)?);
-        let DType::Quant(_) = m.dtype else {
+        let rows = exact && m.dtype.is_half() && m.buf != NONE && m.shape.rank() == 2;
+        if !(rows || matches!(m.dtype, DType::Quant(_))) {
             let w = self.transpose(w)?;
             return self.matmul(t, w);
-        };
+        }
         if !n.dtype.is_float() {
             return bad("the operation takes floats");
         }
@@ -1539,7 +1584,7 @@ impl Engine {
         let mut s = n.shape;
         s.set(r - 1, m.shape[0]);
         let s = Dims::new(s.as_slice())?;
-        self.push(Op::QMatMul, n.dtype, s, &[t, w])
+        self.push(Op::QMatMul(exact), n.dtype, s, &[t, w])
     }
 
     fn check_index(&self, whole: &Dims, idx: Lazy, axis: usize) -> Result<Dims> {
@@ -1812,6 +1857,24 @@ impl Engine {
         self.add_scalar(n, 1.0)
     }
 
+    /// The derivative of [`gelu`](Engine::gelu).
+    pub(super) fn gelu_slope(&mut self, x: Lazy) -> Result<Lazy> {
+        // (1 + th)/2 + x/2 · (1 − th²) · c·(1 + 3a·x²)
+        let th = self.gelu_tanh(x)?;
+        let q = self.mul_scalar(x, GELU_3A)?;
+        let q = self.mul(q, x)?;
+        let q = self.add_scalar(q, 1.0)?;
+        let q = self.mul_scalar(q, GELU_C)?;
+        let l = self.add_scalar(th, 1.0)?;
+        let l = self.mul_scalar(l, 0.5)?;
+        let t2 = self.mul(th, th)?;
+        let t2 = self.one_minus(t2)?;
+        let h = self.mul_scalar(x, 0.5)?;
+        let r = self.mul(h, t2)?;
+        let r = self.mul(r, q)?;
+        self.add(l, r)
+    }
+
     /// The derivative of an activation at `x`, where it is `y`.
     fn slope(&mut self, a: Act, x: Lazy, y: Lazy) -> Result<Lazy> {
         match a {
@@ -1829,22 +1892,7 @@ impl Engine {
                 let t2 = self.mul(t, t)?;
                 self.one_minus(t2)
             }
-            Act::Gelu => {
-                // (1 + th)/2 + x/2 · (1 − th²) · c·(1 + 3a·x²)
-                let th = self.gelu_tanh(x)?;
-                let q = self.mul_scalar(x, GELU_3A)?;
-                let q = self.mul(q, x)?;
-                let q = self.add_scalar(q, 1.0)?;
-                let q = self.mul_scalar(q, GELU_C)?;
-                let l = self.add_scalar(th, 1.0)?;
-                let l = self.mul_scalar(l, 0.5)?;
-                let t2 = self.mul(th, th)?;
-                let t2 = self.one_minus(t2)?;
-                let h = self.mul_scalar(x, 0.5)?;
-                let r = self.mul(h, t2)?;
-                let r = self.mul(r, q)?;
-                self.add(l, r)
-            }
+            Act::Gelu => self.gelu_slope(x),
             Act::Silu => {
                 // s·(1 + x·(1 − s))
                 let s = self.sigmoid_of(x)?;
@@ -2133,6 +2181,34 @@ impl Engine {
                     let d = self.widened(g)?;
                     to(self, a, d)?;
                 }
+                EOp::Exp
+                | EOp::Ln
+                | EOp::Tanh
+                | EOp::Sigmoid
+                | EOp::Silu
+                | EOp::GeluTanh
+                | EOp::Gelu
+                | EOp::FastErf => {
+                    let d = self.fast_slope(op, a, y)?;
+                    let d = self.mul(g, d)?;
+                    to(self, a, d)?;
+                }
+                EOp::Pow => {
+                    if need(self, 0) {
+                        // y·xʸ⁻¹
+                        let e = self.add_scalar(b, -1.0)?;
+                        let p = self.pow(a, e)?;
+                        let d = self.mul(b, p)?;
+                        let d = self.mul(g, d)?;
+                        to(self, a, d)?;
+                    }
+                    if need(self, 1) {
+                        let l = self.fast(EOp::Ln, a)?;
+                        let d = self.mul(y, l)?;
+                        let d = self.mul(g, d)?;
+                        to(self, b, d)?;
+                    }
+                }
                 // Comparisons and integers have no derivative.
                 _ => {}
             },
@@ -2190,7 +2266,7 @@ impl Engine {
                     to(self, b, d)?;
                 }
             }
-            Op::QMatMul => {
+            Op::QMatMul(_) => {
                 let w = self.cast(b, DType::F32)?;
                 let d = self.matmul(g, w)?;
                 to(self, a, d)?;
@@ -2242,6 +2318,24 @@ impl Engine {
                 }
                 if need(self, 2) {
                     let d = self.gather(g, usize::from(axis), b)?;
+                    to(self, c, d)?;
+                }
+            }
+            Op::Take(axis) => {
+                let d = self.take_back(a, usize::from(axis), b, g)?;
+                to(self, a, d)?;
+            }
+            Op::Put(axis) => {
+                let (axis, c) = (usize::from(axis), self.handle(self.g.src(&n, 2)));
+                let s = self.at(c)?.shape;
+                if need(self, 0) {
+                    let z = self.full(0.0, s.as_slice())?;
+                    let z = self.cast(z, self.at(g)?.dtype)?;
+                    let d = self.put(g, axis, b, z)?;
+                    to(self, a, d)?;
+                }
+                if need(self, 2) {
+                    let d = self.take(g, axis, b)?;
                     to(self, c, d)?;
                 }
             }
@@ -2337,6 +2431,7 @@ impl Engine {
                 &self.backend,
                 targets,
                 &self.assigns,
+                false,
             )
         });
         self.assigns.clear();

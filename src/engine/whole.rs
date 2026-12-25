@@ -5,7 +5,7 @@
 //! How the work is split depends on the shapes alone, so the results do
 //! not depend on the number of threads.
 
-use super::attn::{self, Attn, Mask, Sizes};
+use super::attn::{self, Attn, Kept, Mask, Sizes};
 use super::eval::{max, simd, Job};
 use super::view::{Dims, View};
 use super::{backend::philox, gomath};
@@ -157,6 +157,16 @@ impl<'a, F: Fn(usize) -> Result<(&'a [f32], &'a View)>> Inputs<'a, F> {
         Ok((d.get(v.offset..end).ok_or(SHORT)?, &v.shape))
     }
 
+    /// Input `i`, which may be packed halves.
+    fn kept(&self, i: usize, half: Option<bool>) -> Result<(Kept<'a>, &'a Dims)> {
+        let (data, v) = (self.at)(i)?;
+        let end = v.offset.checked_add(v.shape.numel()).ok_or(SHORT)?;
+        let words = if half.is_some() { end.div_ceil(2) } else { end };
+        let data = data.get(..words).ok_or(SHORT)?;
+        let off = v.offset;
+        Ok((Kept { data, off, half }, &v.shape))
+    }
+
     /// Input `i`, if there is one, with the strides it has.
     fn mask(&self, i: usize) -> Result<Option<Mask<'a>>> {
         if i >= self.n {
@@ -245,9 +255,9 @@ pub(super) fn run<'a>(
             Ok(())
         }
         Whole::Attention(a) => {
-            let ((k, sk), (v, sv)) = (ins.get(1)?, ins.get(2)?);
+            let ((k, sk), (v, sv)) = (ins.kept(1, a.half)?, ins.kept(2, a.half)?);
             let g = Sizes::new(sx.as_slice(), sk.as_slice(), sv.as_slice())?;
-            attn::forward(&a, &g, [x, k, v], ins.mask(3)?, out)
+            attn::forward(&a, &g, x, [k, v], ins.mask(3)?, out)
         }
         Whole::AttentionGrad(a) => {
             let ((k, sk), (v, sv)) = (ins.get(1)?, ins.get(2)?);

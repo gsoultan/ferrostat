@@ -19,6 +19,10 @@
 //! [`Llm::save_adapters`] writes the pairs alone, and [`Llm::merge_lora`]
 //! folds them into the weights.
 //!
+//! [`Pretrained`] is a language model of a `.mim` file, such as one
+//! converted from GGUF, whose weights stay in the file and in its types,
+//! quantized or not: it generates, scores, and fine-tunes with LoRA.
+//!
 //! ```
 //! use ferrostat::llm::{Decoder, Llm, LlmConfig, Sampler};
 //! use ferrostat::random::Rng;
@@ -38,9 +42,14 @@
 //! assert_eq!(out.len(), 10);
 //! ```
 
+mod adapt;
 mod decode;
+mod net;
+mod pretrained;
 
 pub use decode::{Decoder, Sampler};
+pub use net::Arch;
+pub use pretrained::{Pretrained, Score};
 
 use crate::error::{Result, StatError};
 use crate::nn::checkpoint::{load_params, save_params};
@@ -257,6 +266,18 @@ impl Default for LoraConfig {
             targets: [true, true, true, true, false, false, false],
             seed: 0,
         }
+    }
+}
+
+impl LoraConfig {
+    fn check(&self) -> Result<()> {
+        if self.rank == 0
+            || !(self.alpha > 0.0 && self.alpha.is_finite())
+            || !self.targets.contains(&true)
+        {
+            return Err(StatError::InvalidParameter("invalid LoRA configuration"));
+        }
+        Ok(())
     }
 }
 
@@ -487,12 +508,7 @@ impl Llm {
     /// only parameters (right after [`new`](Self::new) or after
     /// [`Tape::reset`]); a model takes pairs once.
     pub fn add_lora<T: Float>(&mut self, tape: &mut Tape<T>, cfg: LoraConfig) -> Result<()> {
-        if cfg.rank == 0
-            || !(cfg.alpha > 0.0 && cfg.alpha.is_finite())
-            || !cfg.targets.contains(&true)
-        {
-            return Err(StatError::InvalidParameter("invalid LoRA configuration"));
-        }
+        cfg.check()?;
         if self.has_lora() {
             return Err(StatError::InvalidParameter(
                 "the model already has LoRA pairs",

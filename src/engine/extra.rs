@@ -1026,7 +1026,29 @@ impl Engine {
     /// if the shapes do not fit.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn attention(&mut self, q: Lazy, k: Lazy, v: Lazy, how: Attention) -> Result<Lazy> {
-        let (q, k, v) = (self.wide(q)?, self.wide(k)?, self.wide(v)?);
+        let (k, v) = (self.wide(k)?, self.wide(v)?);
+        self.attention_kept(q, k, v, how)
+    }
+
+    /// [`Engine::attention`] that reads keys and values of 16-bit floats
+    /// where they are, only as far as a query sees them. It has no gradient
+    /// if they are.
+    pub(crate) fn attention_kept(
+        &mut self,
+        q: Lazy,
+        mut k: Lazy,
+        mut v: Lazy,
+        how: Attention,
+    ) -> Result<Lazy> {
+        let q = self.wide(q)?;
+        let half = match (self.at(k)?.dtype, self.at(v)?.dtype) {
+            (DType::F16, DType::F16) => Some(false),
+            (DType::BF16, DType::BF16) => Some(true),
+            _ => {
+                (k, v) = (self.wide(k)?, self.wide(v)?);
+                None
+            }
+        };
         let shapes = [self.at(q)?.shape, self.at(k)?.shape, self.at(v)?.shape];
         let r = shapes[0].rank();
         if r < 2 || shapes.iter().any(|s| s.rank() != r) {
@@ -1037,7 +1059,7 @@ impl Engine {
             for (t, s) in one.iter_mut().zip(&shapes) {
                 *t = self.reshape(*t, &[1, s[0], s[1]])?;
             }
-            let y = self.attention(one[0], one[1], one[2], how)?;
+            let y = self.attention_kept(one[0], one[1], one[2], how)?;
             return self.reshape(y, &[shapes[0][0], shapes[2][1]]);
         }
         // The leading dimensions broadcast, the heads do not.
@@ -1079,6 +1101,7 @@ impl Engine {
         let op = Attn {
             scale: how.scale.unwrap_or((1.0 / (z.d as f64).sqrt()) as f32),
             causal: how.causal,
+            half,
         };
         let rows = z.heads * z.rows();
         let flat = Dims::new(&[rows * (z.dv + 1)])?;
@@ -1104,6 +1127,9 @@ impl Engine {
         src: &[Lazy],
         want: [bool; 8],
     ) -> Result<Grads> {
+        if a.half.is_some() {
+            return bad("attention to 16-bit keys has no gradient");
+        }
         let (q, k, v) = (src[0], src[1], src[2]);
         let s = [q, k, v].map(|t| self.g.nodes[t.i as usize].shape);
         let z = Sizes::new(s[0].as_slice(), s[1].as_slice(), s[2].as_slice())?;
@@ -1540,5 +1566,63 @@ impl Engine {
             ga = self.add(ga, p)?;
         }
         Ok(ga)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn values(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 7919 % 257) as f32 - 128.0) / 64.0)
+            .collect()
+    }
+
+    #[test]
+    fn attention_reads_halves_as_it_reads_floats() {
+        for half in [DType::F16, DType::BF16] {
+            for queries in [1, 3, 200] {
+                let g = &mut Engine::new();
+                let q = g
+                    .data(&values(4 * queries * 5), &[1, 4, queries, 5])
+                    .unwrap();
+                // Odd offsets, and views that must be copied.
+                let k = g.data_as(&values(2 * 301 * 5), half, &[1, 2, 301, 5]);
+                let v = g.data_as(&values(2 * 300 * 3 + 1), half, &[1801]);
+                let (k, v) = (k.unwrap(), v.unwrap());
+                let k = g.shrink(k, &[0, 0, 1, 0], &[1, 2, 300, 5]).unwrap();
+                let v = g.shrink(v, &[1], &[1800]).unwrap();
+                let v = g.reshape(v, &[1, 2, 300, 3]).unwrap();
+                let how = Attention {
+                    causal: Some(70),
+                    ..Attention::default()
+                };
+                let a = g.attention_kept(q, k, v, how).unwrap();
+                let b = g.attention(q, k, v, how).unwrap();
+                g.realize(&[a, b]).unwrap();
+                assert_eq!(g.read(a).unwrap(), g.read(b).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn products_by_rows_of_halves_are_exact() {
+        for half in [DType::F16, DType::BF16] {
+            for (m, k, n) in [(1, 7, 5), (3, 64, 9), (4, 33, 4), (21, 130, 50)] {
+                let g = &mut Engine::new();
+                let x = g.data(&values(m * k), &[m, k]).unwrap();
+                let w = g.data_as(&values(n * k), half, &[n, k]).unwrap();
+                let a = g.matmul_exact(x, w).unwrap();
+                let wide = g.cast(w, DType::F32).unwrap();
+                let c = g.matmul_exact(x, wide).unwrap();
+                let b = g.matmul_t(x, w).unwrap();
+                g.realize(&[a, b, c]).unwrap();
+                // The values are multiples of 1/64 below 2: sums are exact.
+                assert_eq!(g.read(a).unwrap(), g.read(b).unwrap());
+                assert_eq!(g.read(c).unwrap(), g.read(b).unwrap());
+            }
+        }
     }
 }

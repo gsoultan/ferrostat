@@ -52,6 +52,25 @@ pub(super) fn has_simd() -> bool {
     }
 }
 
+/// Decodes the whole blocks of `b` to `y`, if the CPU has the vectors.
+pub(super) fn decode(qt: QType, y: &mut [f32], b: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") && has_simd() {
+            // SAFETY: the CPU has the features.
+            unsafe { decode::wide(qt, y, b) };
+            return true;
+        }
+        if has_simd() {
+            // SAFETY: the CPU has the feature.
+            unsafe { decode::avx2(qt, y, b) };
+            return true;
+        }
+    }
+    let _ = (qt, y, b);
+    false
+}
+
 /// Adds to `acc` (`lanes` values per row, zeroed by the caller) the
 /// products of the weights `w`, one row of blocks of `qt`, with the rows
 /// of activations in `act`, `xstride` bytes each.
@@ -184,6 +203,113 @@ fn portable(qt: QType, w: &[u8], act: &[u8], xstride: usize, acc: &mut [f32]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod decode {
+    use super::{f16, scale_min_k4, QType};
+    use std::arch::x86_64::*;
+
+    /// Writes `s·q − m`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn put_avx2(y: &mut [f32; 32], q: __m256i, s: [f32; 2], m: f32) {
+        let m = _mm256_set1_ps(m);
+        let halves = [_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q)];
+        for ((y, q), s) in y.as_chunks_mut::<16>().0.iter_mut().zip(halves).zip(s) {
+            let s = _mm256_set1_ps(s);
+            let eight = [q, _mm_unpackhi_epi64(q, q)];
+            for (y, q) in y.as_chunks_mut::<8>().0.iter_mut().zip(eight) {
+                let v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+                let v = _mm256_sub_ps(_mm256_mul_ps(s, v), m);
+                // SAFETY: `y` points to eight writable floats.
+                unsafe { _mm256_storeu_ps(y.as_mut_ptr(), v) };
+            }
+        }
+    }
+
+    /// The same.
+    #[inline]
+    #[target_feature(enable = "avx2,avx512f")]
+    fn put_wide(y: &mut [f32; 32], q: __m256i, s: [f32; 2], m: f32) {
+        let m = _mm512_set1_ps(m);
+        let halves = [_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q)];
+        for ((y, q), s) in y.as_chunks_mut::<16>().0.iter_mut().zip(halves).zip(s) {
+            let v = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q));
+            let v = _mm512_sub_ps(_mm512_mul_ps(_mm512_set1_ps(s), v), m);
+            // SAFETY: `y` points to 16 writable floats.
+            unsafe { _mm512_storeu_ps(y.as_mut_ptr(), v) };
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load(b: &[u8; 32]) -> __m256i {
+        // SAFETY: `b` points to 32 readable bytes; the load is unaligned.
+        unsafe { _mm256_loadu_si256(b.as_ptr().cast()) }
+    }
+
+    macro_rules! decoders {
+        ($($name:ident, $put:ident, $features:literal;)*) => {$(
+            #[target_feature(enable = $features)]
+            pub(super) fn $name(qt: QType, y: &mut [f32], b: &[u8]) {
+                let low = _mm256_set1_epi8(0x0f);
+                match qt {
+                    QType::Q8_0 => {
+                        for (y, b) in y.as_chunks_mut().0.iter_mut().zip(b.as_chunks::<34>().0) {
+                            if let Some(q) = b.last_chunk() {
+                                $put(y, load(q), [f16(b); 2], 0.0);
+                            }
+                        }
+                    }
+                    QType::Q4K => {
+                        for (y, b) in y.as_chunks_mut::<256>().0.iter_mut().zip(b.as_chunks::<144>().0) {
+                            let (d, dmin) = (f16(b), f16(&b[2..]));
+                            let (y, _) = y.as_chunks_mut::<32>();
+                            let (y, _) = y.as_chunks_mut::<2>();
+                            for (j, ([lo, hi], q)) in y.iter_mut().zip(b[16..].as_chunks().0).enumerate() {
+                                let q = load(q);
+                                let (s, m) = scale_min_k4(2 * j, &b[4..16]);
+                                let (s, m) = (d * f32::from(s), dmin * f32::from(m));
+                                $put(lo, _mm256_and_si256(q, low), [s; 2], m);
+                                let (s, m) = scale_min_k4(2 * j + 1, &b[4..16]);
+                                let (s, m) = (d * f32::from(s), dmin * f32::from(m));
+                                let q = _mm256_and_si256(_mm256_srli_epi16::<4>(q), low);
+                                $put(hi, q, [s; 2], m);
+                            }
+                        }
+                    }
+                    QType::Q6K => {
+                        let (two, bias) = (_mm256_set1_epi8(0x30), _mm256_set1_epi8(32));
+                        for (y, b) in y.as_chunks_mut::<256>().0.iter_mut().zip(b.as_chunks::<210>().0) {
+                            let d = f16(&b[208..]);
+                            let scales = b[192..208].as_chunks::<2>().0;
+                            let (ql, qh) = (b[..128].as_chunks::<32>().0, b[128..192].as_chunks().0);
+                            for (j, (y, s)) in y.as_chunks_mut().0.iter_mut().zip(scales).enumerate() {
+                                // Four runs of 32 share the high bits.
+                                let l = load(&ql[j / 4 * 2 + j % 2]);
+                                let h = load(&qh[j / 4]);
+                                let (l, h) = match j % 4 {
+                                    0 => (l, _mm256_slli_epi16::<4>(h)),
+                                    1 => (l, _mm256_slli_epi16::<2>(h)),
+                                    2 => (_mm256_srli_epi16::<4>(l), h),
+                                    _ => (_mm256_srli_epi16::<4>(l), _mm256_srli_epi16::<2>(h)),
+                                };
+                                let q = _mm256_or_si256(_mm256_and_si256(l, low), _mm256_and_si256(h, two));
+                                let s = s.map(|s| d * f32::from(s.cast_signed()));
+                                $put(y, _mm256_sub_epi8(q, bias), s, 0.0);
+                            }
+                        }
+                    }
+                }
+            }
+        )*};
+    }
+
+    decoders! {
+        avx2, put_avx2, "avx2";
+        wide, put_wide, "avx2,avx512f";
     }
 }
 
