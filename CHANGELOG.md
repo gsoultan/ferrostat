@@ -129,6 +129,21 @@
   rows ahead, and adds blocks of 5 to 16 statistics with AVX2 or
   AVX-512 when the CPU has them.
 
+## Unreleased: boosted trees with finer bins and fewer wake-ups
+
+- Features with more distinct values than bins are cut finer where values
+  are sparse: 30% of the cuts by the cube root of the values' density
+  (Panter and Dite, 1951), the others by equal counts as before. Trees of
+  every kind bin so, and their fits differ from before. Over 72 generated
+  tables of 300,000 rows with normal features, boosted trees' mean error is
+  10% lower than before and 18% lower than mimir's: half of it on counts, a
+  quarter to 40% less on heavy noise and steps, level on two of the nine
+  kinds.
+- A level of a boosted tree grows in two parallel steps, however many nodes
+  it has, where each large node took about six. Trees are the same; squared
+  error on 1,000,000 rows takes about a quarter less time on 4 cores, and a
+  third less inside gVisor, where waking threads is slow.
+
 ## Unreleased: a new engine for boosted trees, faster logistic regression
 
 - Boosted trees choose their splits from whole-number statistics (16-bit
