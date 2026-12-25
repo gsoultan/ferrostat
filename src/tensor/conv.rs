@@ -736,7 +736,7 @@ fn convolve(cv: &Conv, x: &[f32], w: &[f32], flip: bool, out: &mut [f32]) -> Res
         return Ok(());
     }
     if cv.winograd() {
-        return winograd::forward(cv, x, w, flip, out);
+        return winograd::forward(kern(), cv, x, w, flip, out);
     }
     let g = kern();
     let (taps, oo) = (cv.taps(), cv.positions());
@@ -933,7 +933,7 @@ pub(crate) fn weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> 
         return Ok(());
     }
     if cv.winograd() {
-        return winograd::weight_grad(cv, x, dy, out);
+        return winograd::weight_grad(kern(), cv, x, dy, out);
     }
     let g = kern();
     let (oo, ck, img) = (cv.positions(), cv.c * cv.taps(), cv.c * cv.image());
@@ -1157,6 +1157,21 @@ mod tests {
         assert!(y0 == y1, "forward {cv:?}");
         assert!(x0 == x1, "image {cv:?}");
         assert!(w0 == w1, "weights {cv:?}");
+        // The kernel of CPUs without vectors, whose panels are narrower.
+        let g = &super::super::gemm::PORTABLE;
+        if cv.winograd() {
+            y1.fill(f32::NAN);
+            w1.fill(f32::NAN);
+            winograd::forward(g, cv, &x, &w, false, &mut y1).unwrap();
+            winograd::weight_grad(g, cv, &x, &dy, &mut w1).unwrap();
+            assert!(y0 == y1, "portable forward {cv:?}");
+            assert!(w0 == w1, "portable weights {cv:?}");
+        }
+        if let Some(r) = cv.reversed().filter(Conv::winograd) {
+            x1.fill(f32::NAN);
+            winograd::forward(g, &r, &dy, &w, true, &mut x1).unwrap();
+            assert!(x0 == x1, "portable image {cv:?}");
+        }
     }
 
     #[test]

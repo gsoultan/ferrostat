@@ -28,6 +28,8 @@
 - Fixed: a convolution, or its weights' gradient, whose padding lies only
   after the image, as "same" padding with a stride of 2 may, read values
   left in memory in place of zeros. `unfold` did too.
+- Fixed: on CPUs without AVX2 or NEON, convolutions with windows of 3×3 and
+  8 channels or more could be wrong.
 - On 4 cores (Xeon, 2.1 GHz, AVX-512) against mimir, on a machine that
   other programs share:
 
