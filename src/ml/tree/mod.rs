@@ -14,7 +14,8 @@
 //! depth-first growth. A node's larger child gets its histograms by
 //! subtracting the smaller child's from the parent's, so each level costs
 //! one pass over half the rows. Histograms are built and searched in
-//! parallel across features, and forests grow their trees in parallel.
+//! parallel across features, and forests grow their trees in parallel, each
+//! from its own packed rows (see `packed`).
 //!
 //! Fitted trees predict from raw rows (`value ≤ threshold` goes left), in
 //! parallel over rows, and the `*_into` forms never allocate. Results are
@@ -27,6 +28,7 @@ mod decision;
 mod group;
 mod grow;
 mod isolation;
+mod packed;
 mod quant;
 mod sampled;
 pub(crate) mod simd;

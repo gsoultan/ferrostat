@@ -1,5 +1,6 @@
 //! Feature binning: each feature's values sorted into at most 256 bins by
-//! their quantiles, stored as one byte per value, column by column.
+//! their quantiles, finer where values are sparse, stored as one byte per
+//! value, column by column.
 //!
 //! Trees then search at most 255 split points per feature whatever the
 //! number of distinct values, and histograms replace sorting, as in
@@ -301,7 +302,7 @@ fn place(cuts: &[f64; 256], v: &[f64; SIDE]) -> [u32; SIDE] {
 }
 
 /// Cut points for one feature: midpoints between consecutive distinct
-/// values when there are few enough, quantiles otherwise.
+/// values when there are few enough, [`cut_places`] otherwise.
 fn feature_cuts(x: &Matrix, f: usize, max_bins: usize) -> Vec<f64> {
     let n = x.rows();
     let take = n.min(CUT_SAMPLE);
@@ -325,10 +326,9 @@ fn feature_cuts(x: &Matrix, f: usize, max_bins: usize) -> Vec<f64> {
             cuts.push(midpoint(w[0], w[1]));
         }
     } else {
-        // Quantiles of the distinct values, then the midpoint to the next
+        // Places among the distinct values, then the midpoint to the next
         // distinct value above each.
-        for q in 1..max_bins {
-            let pos = q * distinct / max_bins;
+        for pos in cut_places(&sample, max_bins) {
             if pos == 0 || pos >= distinct {
                 continue;
             }
@@ -341,6 +341,66 @@ fn feature_cuts(x: &Matrix, f: usize, max_bins: usize) -> Vec<f64> {
     cuts
 }
 
+/// Where to cut the increasing values `v` into `bins` bins: the places of
+/// the first value of each bin but the lowest.
+///
+/// Bins of equal counts are widest where values are sparse, and there a
+/// feature's effect is lost in its bins. For the least error of a value
+/// rounded to its bin, bins should instead be as dense as the cube root of
+/// the values' density (Panter and Dite, *Quantizing Distortion in
+/// Pulse-Count Modulation with Nonuniform Spacing of Levels*, 1951). Trees
+/// need enough rows on both sides of a cut too, so [`SPREAD`] of the cuts
+/// follow that rule and the others the counts, and no stretch of values
+/// gets more than [`DENSER`] times its share by the rule, which keeps far
+/// outliers from taking the bins.
+fn cut_places(v: &[f64], bins: usize) -> impl Iterator<Item = usize> {
+    const KNOTS: usize = 1024;
+    const SPREAD: f64 = 0.3;
+    const DENSER: f64 = 4.0;
+    let last = v.len() - 1;
+    let knots = last.min(KNOTS);
+    let knot = move |k: usize| k * last / knots;
+    let count = move |k: usize| (knot(k + 1) - knot(k)) as f64 * knots as f64 / last as f64;
+    // A stretch's density is its count over its width, and the width times
+    // the density's cube root its share of the cuts. Halves first: the
+    // width of the widest doubles overflows.
+    let mut share = [0.0f64; KNOTS];
+    let share_of = &mut share[..knots];
+    let whole = v[last] * 0.5 - v[0] * 0.5;
+    for (k, s) in share_of.iter_mut().enumerate() {
+        let width = (v[knot(k + 1)] * 0.5 - v[knot(k)] * 0.5) / whole;
+        // An infinite value has no width to go by.
+        *s = if width.is_finite() {
+            (width * width * count(k)).cbrt()
+        } else {
+            1.0
+        };
+    }
+    // What the cap takes from one stretch goes to the others, as far as
+    // they have a share.
+    for _ in 0..8 {
+        let mean = share_of.iter().sum::<f64>() / knots as f64;
+        share_of
+            .iter_mut()
+            .for_each(|s| *s = (*s / mean).min(DENSER));
+    }
+    for (k, s) in share_of.iter_mut().enumerate() {
+        *s = (1.0 - SPREAD) * count(k) + SPREAD * *s;
+    }
+    let total: f64 = share_of.iter().sum();
+    let (mut k, mut before) = (0, 0.0);
+    (1..bins).map(move |q| {
+        let want = total * q as f64 / bins as f64;
+        while k + 1 < knots && before + share[k] <= want {
+            before += share[k];
+            k += 1;
+        }
+        let part = ((want - before) / share[k]).clamp(0.0, 1.0);
+        let (from, to) = (knot(k), knot(k + 1));
+        from + (part * (to - from) as f64) as usize
+    })
+}
+
 /// A point `a ≤ m < b` between `a < b`, without overflow.
 pub(crate) fn midpoint(a: f64, b: f64) -> f64 {
     let m = a + (b - a) * 0.5;
@@ -350,5 +410,55 @@ pub(crate) fn midpoint(a: f64, b: f64) -> f64 {
         a * 0.5 + b * 0.5
     } else {
         a
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut_places;
+
+    fn places(v: &[f64], bins: usize) -> Vec<usize> {
+        let p: Vec<usize> = cut_places(v, bins).collect();
+        assert_eq!(p.len(), bins - 1);
+        assert!(p.windows(2).all(|w| w[0] <= w[1]));
+        assert!(p.iter().all(|&p| p < v.len()));
+        p
+    }
+
+    #[test]
+    fn even_values_are_cut_evenly() {
+        let v: Vec<f64> = (0..10_000).map(f64::from).collect();
+        for (q, p) in places(&v, 100).into_iter().enumerate() {
+            assert!(p.abs_diff((q + 1) * 100) <= 1, "{q}: {p}");
+        }
+    }
+
+    #[test]
+    fn sparse_values_get_more_cuts_but_not_all() {
+        // One value in ten lies in a stretch a hundred times sparser.
+        let v: Vec<f64> = (0..10_000)
+            .map(|i| f64::from(i) + 100.0 * f64::from((i - 9000).max(0)))
+            .collect();
+        let far = places(&v, 256).iter().filter(|&&p| p >= 9000).count();
+        assert!((40..=110).contains(&far), "{far}");
+    }
+
+    #[test]
+    fn far_outliers_leave_the_rest_their_cuts() {
+        for far in [1e6, 1e300, f64::MAX, f64::INFINITY] {
+            let mut v: Vec<f64> = (0..5000).map(f64::from).collect();
+            v.push(far);
+            v.insert(0, -far);
+            let near = places(&v, 256);
+            let near = near.iter().filter(|&&p| (100..4900).contains(&p)).count();
+            assert!(near > 230, "{far}: {near}");
+        }
+    }
+
+    #[test]
+    fn a_few_values_more_than_bins() {
+        let v: Vec<f64> = (0..5).map(f64::from).collect();
+        places(&v, 2);
+        places(&v, 4);
     }
 }

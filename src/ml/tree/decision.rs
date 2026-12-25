@@ -3,6 +3,7 @@
 use super::bins::Bins;
 use super::category::{check_tree_predict, check_tree_rows, prepare, tag_widths, Category};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Tree};
+use super::packed::{self, Amounts, Classes, PackedGrower, Target};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{
@@ -300,6 +301,21 @@ fn grow_forest<C: Criterion>(
     key: u64,
 ) -> Result<(Vec<Tree>, Vec<f64>)> {
     let (n, d) = (grower.bins.n, grower.bins.d);
+    grow_all(n, d, cats, n_trees, key, |rng, work| {
+        grow_one(grower, features, bootstrap, rng, work)
+    })
+}
+
+/// Grows `n_trees` trees in parallel with `one`, which may keep buffers
+/// from one tree to the next; see [`grow_forest`].
+fn grow_all<W>(
+    n: usize,
+    d: usize,
+    cats: &[Category],
+    n_trees: usize,
+    key: u64,
+    one: impl Fn(Rng, &mut Option<W>) -> Result<GrownTree> + Sync,
+) -> Result<(Vec<Tree>, Vec<f64>)> {
     let mut slots: Vec<Option<Result<GrownTree>>> = Vec::new();
     slots
         .try_reserve_exact(n_trees)
@@ -313,13 +329,7 @@ fn grow_forest<C: Criterion>(
             let mut work = None;
             for (j, slot) in block.iter_mut().enumerate() {
                 let t = (first + j) as u64;
-                *slot = Some(grow_one(
-                    grower,
-                    features,
-                    bootstrap,
-                    Rng::stream(key, t),
-                    &mut work,
-                ));
+                *slot = Some(one(Rng::stream(key, t), &mut work));
             }
         },
     );
@@ -338,6 +348,76 @@ fn grow_forest<C: Criterion>(
     }
     normalize(&mut importance);
     Ok((trees, importance))
+}
+
+/// Forests of at least this many trees grow each from its own packed
+/// records; smaller ones share out the nodes of each tree instead.
+const PACKED_TREES: usize = 4;
+
+/// What a forest is grown from, whatever its trees predict.
+struct Forest<'a> {
+    bins: &'a Bins,
+    raw: &'a Matrix,
+    features: &'a [u32],
+    params: &'a TreeParams,
+    config: GrowConfig,
+    n_trees: usize,
+    bootstrap: bool,
+    key: u64,
+}
+
+impl Forest<'_> {
+    /// Grows the forest from packed records, or returns nothing when they
+    /// don't suit it.
+    fn packed<C: Criterion, T: Target>(
+        &self,
+        crit: &C,
+        target: &T,
+    ) -> Option<Result<(Vec<Tree>, Vec<f64>)>> {
+        let suits = self.n_trees >= PACKED_TREES
+            && self.params.max_leaves.is_none()
+            && packed::fits::<T>(self.features.len(), self.bins.n);
+        suits.then(|| {
+            let grower = PackedGrower {
+                bins: self.bins,
+                raw: self.raw,
+                crit,
+                target,
+                least: self.params.min_samples_leaf as f64,
+                config: self.config,
+                features: self.features,
+            };
+            let (n, d, cats) = (self.bins.n, self.bins.d, &self.params.cats);
+            grow_all(
+                n,
+                d,
+                cats,
+                self.n_trees,
+                self.key,
+                |mut rng, _: &mut Option<()>| grower.grow(self.bootstrap, &mut rng),
+            )
+        })
+    }
+
+    /// Grows the forest from the rows' statistics.
+    fn general<C: Criterion>(&self, crit: &C, stats: &[f64]) -> Result<(Vec<Tree>, Vec<f64>)> {
+        let grower = Grower {
+            bins: self.bins,
+            stats,
+            crit,
+            raw: Some(self.raw),
+            config: self.config,
+            shared: super::group::Shared(None),
+        };
+        grow_forest(
+            &grower,
+            self.features,
+            &self.params.cats,
+            self.n_trees,
+            self.bootstrap,
+            self.key,
+        )
+    }
 }
 
 fn grow_one<C: Criterion>(
@@ -400,12 +480,17 @@ fn class_stats(y: &[usize], k: usize) -> Result<Vec<f64>> {
     Ok(stats)
 }
 
-/// Regression statistics around the mean target; returns them and the mean.
-fn reg_stats(y: &[f64]) -> Result<(Vec<f64>, f64)> {
+/// The mean of the targets, which must be finite.
+fn centre(y: &[f64]) -> Result<f64> {
     check_finite(y)?;
     let mean = y.iter().sum::<f64>() / y.len() as f64;
     // A second pass removes the first pass's rounding from the mean.
-    let mean = mean + y.iter().map(|v| v - mean).sum::<f64>() / y.len() as f64;
+    Ok(mean + y.iter().map(|v| v - mean).sum::<f64>() / y.len() as f64)
+}
+
+/// Regression statistics around the mean target; returns them and the mean.
+fn reg_stats(y: &[f64]) -> Result<(Vec<f64>, f64)> {
+    let mean = centre(y)?;
     let mut stats = try_vec(
         y.len()
             .checked_mul(3)
@@ -860,28 +945,33 @@ impl RandomForestClassifier {
         let (n, d) = x.shape();
         let config = self.params.config(n, prep.features.len())?;
         let bins = Bins::new(&prep.x, self.params.max_bins, &prep.kinds)?;
-        let stats = class_stats(y, k)?;
         let crit = ClassCrit {
             k,
             kind: self.criterion,
             min_leaf: self.params.min_samples_leaf as f64,
         };
-        let grower = Grower {
+        let forest = Forest {
             bins: &bins,
-            stats: &stats,
-            crit: &crit,
-            raw: Some(&prep.x),
+            raw: &prep.x,
+            features: &prep.features,
+            params: &self.params,
             config,
-            shared: super::group::Shared(None),
+            n_trees: self.n_trees,
+            bootstrap: self.bootstrap,
+            key: rng.next_u64(),
         };
-        let (trees, importances) = grow_forest(
-            &grower,
-            &prep.features,
-            &self.params.cats,
-            self.n_trees,
-            self.bootstrap,
-            rng.next_u64(),
-        )?;
+        let entropy = self.criterion == ClassCriterion::Entropy;
+        let packed = match k {
+            1 | 2 => forest.packed(&crit, &Classes::<2> { y, entropy }),
+            3 | 4 => forest.packed(&crit, &Classes::<4> { y, entropy }),
+            5..=8 => forest.packed(&crit, &Classes::<8> { y, entropy }),
+            9..=16 => forest.packed(&crit, &Classes::<16> { y, entropy }),
+            _ => None,
+        };
+        let (trees, importances) = match packed {
+            Some(grown) => grown?,
+            None => forest.general(&crit, &class_stats(y, k)?)?,
+        };
         Ok(FittedRandomForestClassifier {
             trees,
             n_classes: k,
@@ -962,28 +1052,26 @@ impl RandomForestRegressor {
         check_len(x.rows(), y.len())?;
         let (n, d) = x.shape();
         let config = self.params.config(n, prep.features.len())?;
-        let (stats, mean) = reg_stats(y)?;
+        let mean = centre(y)?;
         let bins = Bins::new(&prep.x, self.params.max_bins, &prep.kinds)?;
         let crit = MseCrit {
             min_leaf: self.params.min_samples_leaf as f64,
             offset: mean,
         };
-        let grower = Grower {
+        let forest = Forest {
             bins: &bins,
-            stats: &stats,
-            crit: &crit,
-            raw: Some(&prep.x),
+            raw: &prep.x,
+            features: &prep.features,
+            params: &self.params,
             config,
-            shared: super::group::Shared(None),
+            n_trees: self.n_trees,
+            bootstrap: self.bootstrap,
+            key: rng.next_u64(),
         };
-        let (trees, importances) = grow_forest(
-            &grower,
-            &prep.features,
-            &self.params.cats,
-            self.n_trees,
-            self.bootstrap,
-            rng.next_u64(),
-        )?;
+        let (trees, importances) = match forest.packed(&crit, &Amounts { y, mean }) {
+            Some(grown) => grown?,
+            None => forest.general(&crit, &reg_stats(y)?.0)?,
+        };
         Ok(FittedRandomForestRegressor {
             trees,
             n_features: d,
