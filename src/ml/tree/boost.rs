@@ -284,10 +284,10 @@ impl MultiCrit {
     }
 }
 
-/// The statistics per row for `k` classes: `1 + 2k`, padded with zeros to
-/// a multiple of 4 so the histogram adds run as whole vector registers.
+/// The statistics per row for `k` classes: the Hessian summed over the
+/// classes, then each class's Hessian and gradient.
 fn multi_dim(k: usize) -> usize {
-    (1 + 2 * k).next_multiple_of(4)
+    1 + 2 * k
 }
 
 impl Criterion for MultiCrit {
@@ -940,12 +940,24 @@ fn boost(
                 for (j, s) in block.chunks_exact_mut(dim).enumerate() {
                     let i = first + j;
                     let f = &sc[i * k..(i + 1) * k];
-                    let l = log_sum_exp(f);
+                    // The softmax with one exponential per class: each
+                    // class's e^(f − max) is parked in its gradient slot,
+                    // then turned into p − [y = class] and p(1 − p).
+                    let m = f.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let mut sum = 0.0;
+                    for (class, &fc) in f.iter().enumerate() {
+                        let e = (fc - m).exp();
+                        s[2 + 2 * class] = e;
+                        sum += e;
+                    }
+                    let inv = 1.0 / sum;
+                    let label = y[i] as usize;
                     let mut total = 0.0;
                     for class in 0..k {
-                        let (g, h) = obj.grad(f[class], y[i], class, l);
+                        let p = s[2 + 2 * class] * inv;
+                        let h = (p * (1.0 - p)).max(1e-16);
                         s[1 + 2 * class] = h;
-                        s[2 + 2 * class] = g;
+                        s[2 + 2 * class] = p - if class == label { 1.0 } else { 0.0 };
                         total += h;
                     }
                     s[0] = total;

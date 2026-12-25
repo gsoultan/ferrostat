@@ -948,8 +948,11 @@ impl<C: Criterion> Grower<'_, C> {
             2 => self.fill_dim::<2>(rows, features, all, hist),
             3 => self.fill_dim::<3>(rows, features, all, hist),
             4 => self.fill_dim::<4>(rows, features, all, hist),
-            // Wide blocks (several classes at once) add as whole vectors.
+            // Wide blocks (several classes at once) add as vectors.
+            5 => super::simd::wide(|| self.fill_dim::<5>(rows, features, all, hist)),
+            7 => super::simd::wide(|| self.fill_dim::<7>(rows, features, all, hist)),
             8 => super::simd::wide(|| self.fill_dim::<8>(rows, features, all, hist)),
+            9 => super::simd::wide(|| self.fill_dim::<9>(rows, features, all, hist)),
             12 => super::simd::wide(|| self.fill_dim::<12>(rows, features, all, hist)),
             16 => super::simd::wide(|| self.fill_dim::<16>(rows, features, all, hist)),
             dim => {
