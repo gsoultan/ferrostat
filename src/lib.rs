@@ -88,9 +88,10 @@
 
 // `unsafe` is denied everywhere except the few kernel modules that opt in
 // with `#![allow(unsafe_code)]`: SIMD kernels today (`tensor::gemm`,
-// `tensor::gemm64`, `tensor::conv`, `tensor::qkernel`, `engine::eval`),
-// file mappings (`map`) and the drivers of GPUs (`engine::gpu`: its `mem`,
-// `cu` and `metal`, and the trait they share). Each such module documents why it needs it, checks
+// `tensor::gemm64`, `tensor::conv`, `tensor::qkernel`, `engine::eval`,
+// `ml::tree::simd`), file mappings (`map`) and the drivers of GPUs
+// (`engine::gpu`: its `mem`, `cu` and `metal`, and the trait they share).
+// Each such module documents why it needs it, checks
 // bounds at its safe boundary and carries a `// SAFETY:` note on every
 // block.
 #![deny(unsafe_code)]
