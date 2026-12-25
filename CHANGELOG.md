@@ -1,5 +1,65 @@
 # Changelog
 
+## Unreleased: GPUs (mimir engine port, step E6)
+
+- `engine::Engine::on` computes on a GPU: `Device::Cuda` and `Device::Rocm`
+  on Linux, `Device::Metal` on a Mac. `engine::set_default_device` chooses
+  one for every engine and model made after it, and `Mesh::on` takes a list
+  of them. Nothing is linked and no crate is added: the drivers are loaded
+  when a device is asked for, and without one that is an error.
+- Kernels are generated from the graph for the device, compiled once and
+  kept: fused elementwise programs, products, convolutions, reductions,
+  attention, scans, sorts, FFTs, lookups, 16-bit and quantized weights.
+  Products use cuBLAS, hipBLAS, Metal Performance Shaders or the tensor
+  operations of Metal 4 where they are. Decompositions, gamma and Poisson
+  samples, and a few very long lines are computed by the CPU, on copies.
+- Results are within about 1e-6 of a tensor's largest element of the CPU's,
+  and uniform random numbers are the same to the bit. On a Mac, a power below
+  1.2e-38, the smallest normal number, may come out as 0. A product by quantized
+  weights is nearer to the definition than the CPU's, which rounds the other
+  operand to 8 bits. An index out of range or an integer division by zero is
+  an error, and leaves every tensor as it was.
+- **Not measured on a CUDA or ROCm device**: none was at hand. The tests
+  build a stand-in for those drivers (`tests/fake_gpu`), which compiles each
+  kernel with a C++ compiler and stops at a read or write out of bounds, at
+  memory read before it is written, and at threads that wait at different
+  barriers. All kernels run on it as CUDA, as ROCm with waves of 32 and 64
+  threads, and as Metal, against the CPU.
+- Not ported from mimir: recorded CUDA graphs, NCCL and direct copies from
+  one GPU to another (parts of a mesh move through the CPU's memory).
+
+## Unreleased: sharding over a mesh (mimir engine port, step E6)
+
+- `engine::Mesh` computes one graph on several devices, after
+  `jax.sharding`. Tensors are placed with a `Spec` that says which axis of
+  the mesh splits which dimension, by sections if asked; operations and
+  gradients are recorded for whole tensors, and the mesh works out what each
+  device computes and what they exchange. So a model trains data-parallel,
+  tensor-parallel, or fully sharded as FSDP and ZeRO-3 do, by where its
+  weights lie. The devices are GPUs, or parts of the CPU.
+- Results and gradients of 55 graphs agree with one engine within 2e-5
+  of their largest element in thousands of random layouts, and so do weights
+  after training. A step moves what the strategies are known for: fully
+  sharded, each weight is gathered once and each gradient scattered once.
+- A recorded step (`Mesh::record`, `Mesh::replay`) allocates nothing.
+- A product of a stack of matrices by one matrix is recorded as one product
+  of a taller matrix. Its gradient no longer computes a matrix for each of
+  the stack to add them up.
+- A training step of a GPT-2 block (256 features, 8 heads, sequences of 64,
+  AdamW, 8 sequences for each device that splits the batch) on 4 cores,
+  against mimir, best of two interleaved runs:
+
+  | | ferrostat | mimir |
+  |---|---|---|
+  | one engine | 13.6 ms | 12.6 ms |
+  | mesh of one device | 13.0 ms | 12.4 ms |
+  | data-parallel, 4 devices | 43 ms | 57 ms |
+  | fully sharded, 4 devices | 39 ms | 54 ms |
+  | tensor-parallel, 4 devices | 15 ms | 21 ms |
+
+  Matrix products near the speed limit of the cores take most of a step, so
+  one engine is level with mimir; a mesh loses less on top of it.
+
 ## Unreleased: encoders, speech and pictures (mimir engine port, step E7)
 
 - `text::Encoder` turns texts into embeddings for search and scores texts

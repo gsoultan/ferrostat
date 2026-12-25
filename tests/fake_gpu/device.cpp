@@ -1,0 +1,550 @@
+// A GPU of the CPU, to test the kernels and the driver without one.
+//
+// This library has the functions of the CUDA driver, NVRTC and cuBLAS, and
+// of HIP, hiprtc and hipBLAS, that src/engine/gpu/cu.rs calls. It compiles
+// a kernel with the system's C++ compiler, and runs the threads of a group
+// in turn, each until it waits for the others. It is strict where a GPU
+// would go wrong quietly:
+//
+// - Every buffer ends at a page that cannot be touched, and starts full of
+//   NaN.
+// - All threads of a group must reach the same barrier, and all of a wave
+//   the same shuffle.
+// - Work is queued, and runs when the host waits. Freed memory is gone at
+//   once.
+//
+// FAKE_GPU_DIR is where compiled kernels go.
+#include <dlfcn.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#include <functional>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+
+[[noreturn]] void die(const char *why) {
+	fprintf(stderr, "fake GPU: %s\n", why);
+	abort();
+}
+
+// What every kernel sees, whatever its language.
+const char *const COMMON = R"(
+#define F1(name) inline float name(float x) { return __builtin_##name##f(x); }
+F1(exp) F1(exp2) F1(log) F1(log2) F1(sin) F1(cos) F1(sqrt) F1(tanh) F1(trunc)
+inline float pow(float x, float y) { return __builtin_powf(x, y); }
+inline float fmod(float x, float y) { return __builtin_fmodf(x, y); }
+inline float fma(float x, float y, float z) { return __builtin_fmaf(x, y, z); }
+template <class T, class F> inline T bits_(F f) { T t; __builtin_memcpy(&t, &f, 4); return t; }
+inline float cospi_(float x) {
+	double r = __builtin_fmod(x < 0 ? -(double)x : x, 2.0);
+	return r == 0.5 || r == 1.5 ? 0.0f : (float)__builtin_cos(3.14159265358979323846 * r);
+}
+inline float sinpi_(float x) {
+	double r = __builtin_fmod(x, 2.0);
+	return r == 1.0 || r == -1.0 ? 0.0f : (float)__builtin_sin(3.14159265358979323846 * r);
+}
+struct Sys_ { void (*wait)(int); float (*down)(float, unsigned, int, int); unsigned tid, bid; };
+extern "C" { Sys_ *sys_; }
+template <int... I> struct Seq_ {};
+template <int N, int... I> struct Make_ : Make_<N - 1, N - 1, I...> {};
+template <int... I> struct Make_<0, I...> { typedef Seq_<I...> T; };
+)";
+
+const char *const CUDA = R"(
+#define __device__
+#define __global__
+#define __launch_bounds__(n)
+#define __shared__ static
+#define __syncthreads() sys_->wait(__LINE__)
+struct Idx_ { unsigned x; };
+#define threadIdx (Idx_{sys_->tid})
+#define blockIdx (Idx_{sys_->bid})
+#define blockDim (Idx_{256u})
+inline float __int_as_float(int b) { return bits_<float>(b); }
+inline float __uint_as_float(unsigned b) { return bits_<float>(b); }
+inline unsigned __float_as_uint(float f) { return bits_<unsigned>(f); }
+inline float cospif(float x) { return cospi_(x); }
+inline float sinpif(float x) { return sinpi_(x); }
+inline unsigned __umulhi(unsigned a, unsigned b) { return (unsigned long long)a * b >> 32; }
+inline void atomicOr(unsigned *p, unsigned b) { *p |= b; }
+inline float __shfl_down(float v, unsigned d, int w) { return sys_->down(v, d, w, __LINE__); }
+inline int __shfl_down(int v, unsigned d, int w) { return bits_<int>(sys_->down(bits_<float>(v), d, w, __LINE__)); }
+template <class... A, int... I> void call_(void (*f)(A...), void **a, Seq_<I...>) { f(*(A *)a[I]...); }
+template <class... A> void call_(void (*f)(A...), void **a) { call_(f, a, typename Make_<sizeof...(A)>::T()); }
+)";
+
+const char *const METAL = R"(
+typedef unsigned uint; typedef unsigned short ushort; typedef unsigned char uchar;
+#define kernel extern "C"
+#define device
+#define constant const
+#define threadgroup static
+#define threadgroup_barrier(x) sys_->wait(__LINE__)
+namespace mem_flags { enum { mem_threadgroup, mem_device }; }
+struct atomic_uint { unsigned v; };
+enum { memory_order_relaxed };
+inline void atomic_fetch_or_explicit(atomic_uint *p, unsigned b, int) { p->v |= b; }
+template <class T, class F> inline T as_type(F f) { return bits_<T>(f); }
+inline float cospi(float x) { return cospi_(x); }
+inline float sinpi(float x) { return sinpi_(x); }
+inline unsigned mulhi(unsigned a, unsigned b) { return (unsigned long long)a * b >> 32; }
+)";
+
+// Metal passes the parameters by address, and a thread's place as
+// arguments.
+const char *const METAL_CALL = R"(
+template <class T, int K> struct Arg_ { static T of(void **a, int i) { return *(T *)a[i]; } };
+template <class T> struct Arg_<T, 0> { static T of(void **a, int i) { return (T)a[i]; } };
+template <class T> struct Arg_<T, 2> { static T of(void **, int) { return sys_->bid * 256u + sys_->tid; } };
+template <class T> struct Arg_<T, 3> { static T of(void **, int) { return sys_->tid; } };
+template <class T> struct Arg_<T, 4> { static T of(void **, int) { return sys_->bid; } };
+template <class... A, int... I> void call_(void (*f)(A...), void **a, Seq_<I...>) {
+	f(Arg_<A, I - (int)sizeof...(A) + 5>::of(a, I)...);
+}
+template <class... A> void call_(void (*f)(A...), void **a) { call_(f, a, typename Make_<sizeof...(A)>::T()); }
+)";
+
+const char *const END = "\nextern \"C\" void run_(void **a) { call_(k, a); }\n";
+
+// --- Compiling ---
+
+struct Program {
+	std::string src, options, path, log;
+};
+
+std::string directory() {
+	const char *d = getenv("FAKE_GPU_DIR");
+	return d ? d : "/tmp";
+}
+
+std::string read(const std::string &path) {
+	std::string s;
+	if (FILE *f = fopen(path.c_str(), "r")) {
+		char b[4096];
+		for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) s.append(b, n);
+		fclose(f);
+	}
+	return s;
+}
+
+bool build(Program &p) {
+	std::string src = p.src, text = COMMON;
+	const std::string include = "#include <metal_stdlib>\nusing namespace metal;\n";
+	if (src.compare(0, include.size(), include) == 0) {
+		text += std::string(METAL) + "#line 3\n" + src.substr(include.size()) + METAL_CALL + END;
+	} else {
+		text += std::string(CUDA) + "#line 1\n" + src + END;
+	}
+	size_t h = std::hash<std::string>()(text);
+	char name[64];
+	snprintf(name, sizeof name, "/k%016zx", h);
+	std::string base = directory() + name;
+	p.path = base + ".so";
+	if (access(p.path.c_str(), R_OK) == 0) return true;
+	std::string own = base + "." + std::to_string(getpid());
+	FILE *f = fopen((own + ".cpp").c_str(), "w");
+	if (!f) die("FAKE_GPU_DIR cannot be written");
+	fputs(text.c_str(), f);
+	fclose(f);
+	const char *flags = " -O1 -march=native -ffp-contract=off -fno-strict-aliasing -shared -fPIC -w -o ";
+	std::string cmd = "c++" + std::string(flags) + own + ".so " + own + ".cpp 2> " + own + ".log";
+	bool ok = system(cmd.c_str()) == 0;
+	p.log = read(own + ".log");
+	if (ok) {
+		rename((own + ".so").c_str(), p.path.c_str());
+		unlink((own + ".cpp").c_str());
+	}
+	unlink((own + ".log").c_str());
+	return ok;
+}
+
+// --- Running ---
+
+const int THREADS = 256;
+const size_t STACK = 64 << 10;
+
+struct Sys {
+	void (*wait)(int);
+	float (*down)(float, unsigned, int, int);
+	unsigned tid, bid;
+};
+
+struct Kernel {
+	void (*run)(void **);
+	Sys **sys;
+	int args, words;
+	bool waits;
+};
+
+enum State { READY, BARRIER, SHUFFLE, DONE };
+
+Sys sys;
+jmp_buf home, at[THREADS];
+State state[THREADS];
+int line[THREADS], wave[THREADS];
+unsigned from[THREADS];
+float value[THREADS], got[THREADS];
+char *stacks;
+const Kernel *running;
+void **arguments;
+
+void block(State s, int l) {
+	unsigned t = sys.tid;
+	state[t] = s;
+	line[t] = l;
+	if (!_setjmp(at[t])) _longjmp(home, 1);
+}
+
+void wait(int l) { block(BARRIER, l); }
+
+float down(float v, unsigned d, int w, int l) {
+	unsigned t = sys.tid;
+	value[t] = v;
+	from[t] = t % w + d < (unsigned)w ? t + d : t;
+	wave[t] = w;
+	block(SHUFFLE, l);
+	return got[t];
+}
+
+void fiber() {
+	running->run(arguments);
+	state[sys.tid] = DONE;
+	_longjmp(home, 1);
+}
+
+void group(const Kernel &k, void **args, unsigned bid) {
+	sys.bid = bid;
+	if (!k.waits) {
+		for (sys.tid = 0; sys.tid < THREADS; sys.tid++) k.run(args);
+		return;
+	}
+	running = &k;
+	arguments = args;
+	static ucontext_t start[THREADS], back;
+	if (!stacks) {
+		stacks = (char *)mmap(0, STACK * THREADS, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (stacks == MAP_FAILED) die("no memory for stacks");
+	}
+	for (int t = 0; t < THREADS; t++) {
+		getcontext(&start[t]);
+		start[t].uc_stack.ss_sp = stacks + t * STACK;
+		start[t].uc_stack.ss_size = STACK;
+		start[t].uc_link = &back;
+		makecontext(&start[t], fiber, 0);
+		state[t] = READY;
+	}
+	for (bool first = true;; first = false) {
+		for (int t = 0; t < THREADS; t++) {
+			if (state[t] != READY) continue;
+			sys.tid = t;
+			if (!_setjmp(home)) {
+				if (first) setcontext(&start[t]);
+				_longjmp(at[t], 1);
+			}
+		}
+		int done = 0, barrier = 0;
+		bool moved = false;
+		for (int t = 0; t < THREADS; t++) {
+			done += state[t] == DONE;
+			barrier += state[t] == BARRIER && line[t] == line[0];
+		}
+		if (done == THREADS) return;
+		if (barrier == THREADS) {
+			for (int t = 0; t < THREADS; t++) state[t] = READY;
+			continue;
+		}
+		for (int t = 0; t < THREADS; t++) {
+			if (state[t] != SHUFFLE || t % wave[t]) continue;
+			int w = wave[t];
+			for (int i = t; i < t + w; i++)
+				if (state[i] != SHUFFLE || line[i] != line[t]) die("a wave does not shuffle together");
+			for (int i = t; i < t + w; i++) got[i] = value[from[i]];
+			for (int i = t; i < t + w; i++) state[i] = READY;
+			moved = true;
+		}
+		if (!moved) die("not all threads of a group reach a barrier");
+	}
+}
+
+std::mutex lock;
+std::vector<std::function<void()>> queue;
+
+void drain() {
+	auto q = std::move(queue);
+	queue.clear();
+	for (auto &f : q) f();
+}
+
+struct Block {
+	char *map;
+	size_t size;
+};
+std::map<uint64_t, Block> blocks;
+
+void segv(int, siginfo_t *i, void *) {
+	char b[96];
+	int n = snprintf(b, sizeof b, "fake GPU: a bad address, %p\n", i->si_addr);
+	if (write(2, b, n)) {}
+	signal(SIGSEGV, SIG_DFL);
+}
+
+// Whether `n` bytes from `p` on lie in one buffer.
+bool inside(uint64_t p, size_t n) {
+	auto b = blocks.upper_bound(p);
+	if (b == blocks.begin()) return false;
+	--b;
+	return p + n <= b->first + b->second.size;
+}
+
+int allocate(uint64_t *p, size_t n) {
+	std::lock_guard<std::mutex> g(lock);
+	const size_t page = 4096;
+	size_t size = (n + page - 1) / page * page + page;
+	char *m = (char *)mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (m == MAP_FAILED) return 2;
+	mprotect(m + size - page, page, PROT_NONE);
+	char *at = m + size - page - (n + 3) / 4 * 4;
+	memset(at, 0xff, n);
+	*p = (uint64_t)at;
+	blocks[*p] = {m, n};
+	static bool once = false;
+	if (!once) {
+		once = true;
+		struct sigaction a = {};
+		a.sa_sigaction = segv;
+		a.sa_flags = SA_SIGINFO | SA_ONSTACK;
+		sigaction(SIGSEGV, &a, 0);
+	}
+	return 0;
+}
+
+int release(uint64_t p) {
+	std::lock_guard<std::mutex> g(lock);
+	auto b = blocks.find(p);
+	if (b == blocks.end()) die("memory freed that is not");
+	size_t end = (size_t)((char *)p - b->second.map) + b->second.size;
+	munmap(b->second.map, (end + 4095) / 4096 * 4096 + 4096);
+	blocks.erase(b);
+	return 0;
+}
+
+int copy(char *to, const char *from, size_t n, uint64_t dev) {
+	std::lock_guard<std::mutex> g(lock);
+	if (!inside(dev, n)) die("a copy past the end of a buffer");
+	queue.push_back([=] { memcpy(to, from, n); });
+	return 0;
+}
+
+int launch(void *f, unsigned groups, unsigned threads, void **args) {
+	std::lock_guard<std::mutex> g(lock);
+	const Kernel k = *(Kernel *)f;
+	if (threads != THREADS) die("a group of another size");
+	// The addresses come first, then the parameters, and the error word.
+	const int n = k.args, words = k.words;
+	std::vector<uint64_t> p(n);
+	std::vector<int> v((int *)args[n - 2], (int *)args[n - 2] + words);
+	for (int i = 0; i < n; i++)
+		if (i != n - 2) p[i] = *(uint64_t *)args[i];
+	queue.push_back([=]() mutable {
+		std::vector<void *> a(n);
+		for (int i = 0; i < n; i++) a[i] = i == n - 2 ? (void *)v.data() : (void *)&p[i];
+		*k.sys = &sys;
+		sys.wait = wait;
+		sys.down = down;
+		for (unsigned b = 0; b < groups; b++) group(k, a.data(), b);
+	});
+	return 0;
+}
+
+int load(void **module, const void *image) {
+	void *lib = dlopen((const char *)image, RTLD_NOW | RTLD_LOCAL);
+	if (!lib) die(dlerror());
+	*module = lib;
+	return 0;
+}
+
+int gemm(int m, int n, int k, uint64_t a, int lda, int64_t sa, bool ta, uint64_t b, int ldb, int64_t sb, bool tb,
+	uint64_t c, int ldc, int64_t sc, int batch) {
+	std::lock_guard<std::mutex> g(lock);
+	queue.push_back([=] {
+		for (int t = 0; t < batch; t++) {
+			const float *x = (float *)a + t * sa, *y = (float *)b + t * sb;
+			float *z = (float *)c + t * sc;
+			for (int j = 0; j < n; j++)
+				for (int i = 0; i < m; i++) {
+					double s = 0;
+					for (int l = 0; l < k; l++)
+						s += (double)x[ta ? i * (int64_t)lda + l : l * (int64_t)lda + i] *
+							y[tb ? l * (int64_t)ldb + j : j * (int64_t)ldb + l];
+					z[j * (int64_t)ldc + i] = (float)s;
+				}
+		}
+	});
+	return 0;
+}
+
+} // namespace
+
+extern "C" {
+
+// --- Both runtimes ---
+
+int cuInit(unsigned) { return 0; }
+int hipInit(unsigned) { return 0; }
+int cuDeviceGetCount(int *n) { return *n = 2, 0; }
+int hipGetDeviceCount(int *n) { return *n = 2, 0; }
+int cuDeviceGet(int *d, int n) { return *d = n, 0; }
+int cuDevicePrimaryCtxRetain(void **c, int) { return *c = (void *)1, 0; }
+int cuCtxSetCurrent(void *) { return 0; }
+int hipSetDevice(int) { return 0; }
+int cuStreamCreate(void **s, unsigned) { return *s = (void *)2, 0; }
+int hipStreamCreate(void **s) { return *s = (void *)2, 0; }
+int cuDeviceGetAttribute(int *v, int what, int) { return *v = what == 75 ? 8 : 6, 0; }
+
+// The waves of the first device have 64 threads, and of the second 32.
+static int wave_size(int dev) { return dev == 1 ? 32 : 64; }
+int hipDeviceGetAttribute(int *v, int, int dev) { return *v = wave_size(dev), 0; }
+int hipGetDevicePropertiesR0600(char *p, int dev) {
+	int w = wave_size(dev);
+	memcpy(p + 308, &w, 4);
+	strcpy(p + 1160, "gfx90a:sramecc+:xnack-");
+	return 0;
+}
+
+int cuStreamSynchronize(void *) {
+	std::lock_guard<std::mutex> g(lock);
+	drain();
+	return 0;
+}
+int hipStreamSynchronize(void *s) { return cuStreamSynchronize(s); }
+
+int cuModuleLoadData(void **m, const void *image) { return load(m, image); }
+int hipModuleLoadData(void **m, const void *image) { return load(m, image); }
+
+int cuModuleGetFunction(void **f, void *lib, const char *) {
+	Kernel *l = new Kernel;
+	l->run = (void (*)(void **))dlsym(lib, "run_");
+	l->sys = (Sys **)dlsym(lib, "sys_");
+	int *about = (int *)dlsym(lib, "about_");
+	if (!l->run || !l->sys || !about) die("a kernel lacks its parts");
+	l->args = about[0];
+	l->words = about[1];
+	l->waits = about[2];
+	*f = l;
+	return 0;
+}
+int hipModuleGetFunction(void **f, void *lib, const char *n) { return cuModuleGetFunction(f, lib, n); }
+
+int cuFuncGetAttribute(int *v, int, void *) { return *v = 1024, 0; }
+int hipFuncGetAttribute(int *v, int, void *) { return *v = 1024, 0; }
+
+int cuLaunchKernel(void *f, unsigned gx, unsigned, unsigned, unsigned bx, unsigned, unsigned, unsigned, void *,
+	void **args, void **) {
+	return launch(f, gx, bx, args);
+}
+int hipModuleLaunchKernel(void *f, unsigned gx, unsigned, unsigned, unsigned bx, unsigned, unsigned, unsigned, void *,
+	void **args, void **) {
+	return launch(f, gx, bx, args);
+}
+
+int cuMemAlloc_v2(uint64_t *p, size_t n) { return allocate(p, n); }
+int hipMalloc(uint64_t *p, size_t n) { return allocate(p, n); }
+int cuMemFree_v2(uint64_t p) { return release(p); }
+int hipFree(uint64_t p) { return release(p); }
+int cuMemcpyHtoDAsync_v2(uint64_t to, const void *from, size_t n, void *) {
+	return copy((char *)to, (const char *)from, n, to);
+}
+int hipMemcpyHtoDAsync(uint64_t to, const void *from, size_t n, void *) {
+	return copy((char *)to, (const char *)from, n, to);
+}
+int cuMemcpyDtoHAsync_v2(void *to, uint64_t from, size_t n, void *) {
+	return copy((char *)to, (const char *)from, n, from);
+}
+int hipMemcpyDtoHAsync(void *to, uint64_t from, size_t n, void *) {
+	return copy((char *)to, (const char *)from, n, from);
+}
+
+// --- Both compilers ---
+
+int nvrtcGetNumSupportedArchs(int *n) { return *n = 3, 0; }
+int nvrtcGetSupportedArchs(int *a) { return a[0] = 70, a[1] = 80, a[2] = 90, 0; }
+
+int nvrtcCreateProgram(void **p, const char *src, const char *, int, const char *const *, const char *const *) {
+	Program *q = new Program;
+	q->src = src;
+	*p = q;
+	return 0;
+}
+int nvrtcDestroyProgram(void **p) { return delete (Program *)*p, *p = 0, 0; }
+int nvrtcCompileProgram(void *p, int n, const char *const *options) {
+	std::lock_guard<std::mutex> g(lock);
+	Program &q = *(Program *)p;
+	std::string o;
+	for (int i = 0; i < n; i++) o += std::string(options[i]) + " ";
+	if (o != "--gpu-architecture=compute_80 --fmad=false " &&
+		o != "--offload-arch=gfx90a:sramecc+:xnack- -ffp-contract=off ")
+		die(("unknown options " + o).c_str());
+	// The number of arguments, of parameters, and whether threads wait.
+	size_t sig = q.src.find(" k("), end = q.src.find(") {", sig);
+	std::string args = q.src.substr(sig, end - sig);
+	int count = 0;
+	for (char c : args) count += c == ',';
+	bool metal = q.src[0] == '#';
+	count = metal ? count + 1 - 3 : count + 1;
+	int words = 0;
+	if (metal) {
+		for (size_t at = 0; (at = q.src.find("p[", at)) != std::string::npos; at += 2)
+			words = std::max(words, atoi(q.src.c_str() + at + 2) + 1);
+	} else {
+		words = atoi(q.src.c_str() + q.src.find("struct Params { int v[") + 22);
+	}
+	bool waits = q.src.find(metal ? "threadgroup_barrier(" : "__syncthreads(") != std::string::npos ||
+		q.src.find("__shfl_down(") != std::string::npos;
+	char about[96];
+	snprintf(about, sizeof about, "\nextern \"C\" { int about_[3] = {%d, %d, %d}; }\n", count, words, (int)waits);
+	q.src += about;
+	return build(q) ? 0 : 6;
+}
+int nvrtcGetProgramLogSize(void *p, size_t *n) { return *n = ((Program *)p)->log.size() + 1, 0; }
+int nvrtcGetProgramLog(void *p, char *s) { return strcpy(s, ((Program *)p)->log.c_str()), 0; }
+int nvrtcGetPTXSize(void *p, size_t *n) { return *n = ((Program *)p)->path.size() + 1, 0; }
+int nvrtcGetPTX(void *p, char *s) { return strcpy(s, ((Program *)p)->path.c_str()), 0; }
+
+int hiprtcCreateProgram(void **p, const char *s, const char *n, int c, const char *const *h, const char *const *i) {
+	return nvrtcCreateProgram(p, s, n, c, h, i);
+}
+int hiprtcDestroyProgram(void **p) { return nvrtcDestroyProgram(p); }
+int hiprtcCompileProgram(void *p, int n, const char *const *o) { return nvrtcCompileProgram(p, n, o); }
+int hiprtcGetProgramLogSize(void *p, size_t *n) { return nvrtcGetProgramLogSize(p, n); }
+int hiprtcGetProgramLog(void *p, char *s) { return nvrtcGetProgramLog(p, s); }
+int hiprtcGetCodeSize(void *p, size_t *n) { return nvrtcGetPTXSize(p, n); }
+int hiprtcGetCode(void *p, char *s) { return nvrtcGetPTX(p, s); }
+
+// --- Both libraries of products ---
+
+int cublasCreate_v2(void **h) { return *h = (void *)3, 0; }
+int hipblasCreate(void **h) { return *h = (void *)3, 0; }
+int cublasSetStream_v2(void *, void *) { return 0; }
+int hipblasSetStream(void *, void *) { return 0; }
+int cublasSgemmStridedBatched(void *, int ta, int tb, int m, int n, int k, const float *, uint64_t a, int lda,
+	int64_t sa, uint64_t b, int ldb, int64_t sb, const float *, uint64_t c, int ldc, int64_t sc, int batch) {
+	if ((ta | tb) & ~1) die("not an operation of cuBLAS");
+	return gemm(m, n, k, a, lda, sa, ta, b, ldb, sb, tb, c, ldc, sc, batch);
+}
+int hipblasSgemmStridedBatched(void *, int ta, int tb, int m, int n, int k, const float *, uint64_t a, int lda,
+	int64_t sa, uint64_t b, int ldb, int64_t sb, const float *, uint64_t c, int ldc, int64_t sc, int batch) {
+	if (ta < 111 || ta > 112 || tb < 111 || tb > 112) die("not an operation of hipBLAS");
+	return gemm(m, n, k, a, lda, sa, ta == 112, b, ldb, sb, tb == 112, c, ldc, sc, batch);
+}
+}

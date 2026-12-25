@@ -195,6 +195,13 @@ pub(crate) fn bytes_of(v: &[f32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
+/// Integers as words of floats with their bits.
+pub(crate) fn words_of_i32(v: &[i32]) -> &[f32] {
+    // SAFETY: both types are four bytes of the same alignment, every bit
+    // pattern is an `f32`, and the result borrows `v`.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), v.len()) }
+}
+
 #[cfg(unix)]
 mod sys {
     use std::ffi::{c_int, c_long, c_void};

@@ -210,3 +210,41 @@ fn asking_about_a_picture_allocates_nothing_once_warm() {
         }
     });
 }
+
+#[test]
+fn a_sharded_training_step_allocates_nothing() {
+    use ferrostat::engine::{Mesh, Spec};
+    for (shape, split) in [([4, 1], false), ([2, 2], true)] {
+        let mut m = Mesh::new(&shape, &["data", "model"]).unwrap();
+        let data = Spec::over(&["data"]);
+        let (up, down) = if split {
+            (Spec::over(&["", "model"]), Spec::over(&["model"]))
+        } else {
+            (data.clone(), data.clone())
+        };
+        let x = m.shard(&vec![0.5; 16 * 64], &[16, 64], &data).unwrap();
+        let w = m.shard(&vec![0.01; 64 * 128], &[64, 128], &up).unwrap();
+        let v = m.shard(&vec![0.01; 128 * 8], &[128, 8], &down).unwrap();
+        let g = m.graph();
+        let h = g.matmul(x, w).unwrap();
+        let h = g.tanh(h).unwrap();
+        let y = g.matmul(h, v).unwrap();
+        let y = g.mul(y, y).unwrap();
+        let loss = g.mean(y, &[]).unwrap();
+        for (p, d) in [w, v].into_iter().zip(m.grad(loss, &[w, v]).unwrap()) {
+            let s = m.graph().mul_scalar(d, 0.01).unwrap();
+            let next = m.graph().sub(p, s).unwrap();
+            m.assign(p, next).unwrap();
+        }
+        let mut step = m.record(&[loss]).unwrap();
+        let input: Vec<f32> = (0..16 * 64).map(|i| i as f32 * 1e-3).collect();
+        let mut out = [0.0];
+        settles("a sharded step", || {
+            m.set(x, &input).unwrap();
+            m.replay(&mut step).unwrap();
+            m.read_into(loss, &mut out).unwrap();
+        });
+        assert!(out[0].is_finite());
+        m.forget(step);
+    }
+}

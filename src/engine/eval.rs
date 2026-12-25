@@ -572,7 +572,7 @@ fn apply(op: EOp, dst: &mut [f32], a: Lane<'_>, b: Lane<'_>, c: Lane<'_>) -> Res
                 Lane::S(y) => i(y) == 0,
             };
             if zero {
-                return Err(StatError::InvalidParameter("integer division by zero"));
+                return Err(super::backend::DIVIDE);
             }
             bin(dst, a, b, |x, y| f(i(x).wrapping_rem(i(y))));
         }
