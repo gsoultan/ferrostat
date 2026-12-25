@@ -3,7 +3,9 @@
 use super::bins::{Bins, Kinds};
 use super::category::{check_tree_predict, check_tree_rows, coded, prepare, tag_widths, Category};
 use super::group::{Group, Shared};
-use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Tree, CAT_SMOOTH};
+use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Ridge, Tree, CAT_SMOOTH};
+use super::quant::{QuantGrower, QuantWork};
+use super::sampled::{Rounds, MAX_OUTPUTS};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{
@@ -34,7 +36,7 @@ pub enum Loss {
 
 /// The objective actually optimized, regressors' and classifiers' alike.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Obj {
+pub(super) enum Obj {
     Squared,
     Quantile(f64),
     Poisson,
@@ -110,7 +112,7 @@ impl Obj {
     /// Gradient and Hessian of the loss at raw score `f` for target `y`.
     /// `lse` is the row's log-sum-exp of scores (softmax only).
     #[inline]
-    fn grad(self, f: f64, y: f64, class: usize, lse: f64) -> (f64, f64) {
+    pub fn grad(self, f: f64, y: f64, class: usize, lse: f64) -> (f64, f64) {
         match self {
             Self::Squared => (f - y, 1.0),
             Self::Quantile(a) => (if y > f { -a } else { 1.0 - a }, 1.0),
@@ -178,7 +180,7 @@ fn sigmoid(z: f64) -> f64 {
 }
 
 #[inline]
-fn log_sum_exp(v: &[f64]) -> f64 {
+pub(super) fn log_sum_exp(v: &[f64]) -> f64 {
     let m = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     m + v.iter().map(|x| (x - m).exp()).sum::<f64>().ln()
 }
@@ -223,6 +225,12 @@ impl Criterion for BoostCrit<'_> {
     fn monotone(&self, f: usize) -> i8 {
         self.monotone.get(f).copied().unwrap_or(0)
     }
+    fn ridge(&self) -> Option<Ridge> {
+        (self.alpha == 0.0 && self.max_delta == 0.0).then_some(Ridge {
+            lambda: self.lambda,
+            least: self.min_child_weight,
+        })
+    }
     /// Gradient over smoothed Hessian, as LightGBM orders categories.
     fn cat_key(&self, s: &[f64], _o: usize) -> f64 {
         s[1] / (s[0] + CAT_SMOOTH)
@@ -262,6 +270,13 @@ struct MultiCrit {
 }
 
 impl MultiCrit {
+    /// Each class's leaf value from its Hessian and gradient sums.
+    fn leaf_pairs(&self, s: &[f64], out: &mut [f64]) {
+        for (o, hg) in out.iter_mut().zip(s.as_chunks::<2>().0) {
+            *o = self.class_weight(hg[0], hg[1]);
+        }
+    }
+
     #[inline]
     fn class_weight(&self, h: f64, g: f64) -> f64 {
         let den = h + self.lambda;
@@ -314,6 +329,12 @@ impl Criterion for MultiCrit {
             *o = self.class_weight(hg[0], hg[1]);
         }
     }
+    fn ridge(&self) -> Option<Ridge> {
+        (self.alpha == 0.0 && self.max_delta == 0.0).then_some(Ridge {
+            lambda: self.lambda,
+            least: self.min_child_weight,
+        })
+    }
     /// One order of the categories per class, each by that class's
     /// gradient over its smoothed Hessian.
     fn orders(&self) -> usize {
@@ -323,6 +344,16 @@ impl Criterion for MultiCrit {
         s[2 + 2 * o] / (s[1 + 2 * o] + CAT_SMOOTH)
     }
 }
+
+/// The rows up to which every sum is taken in `f64`s.
+const EXACT_ROWS: usize = 1 << 14;
+
+/// Targets further than this from the first prediction need `f64`s.
+const MOST: f64 = 1e15;
+
+/// The rows that choose a tree's splits, unless set otherwise. Squared error
+/// takes all: where targets have little noise, rows left out cost accuracy.
+const SPLIT_ROWS: usize = 1 << 17;
 
 /// Settings shared by both boosters.
 #[derive(Debug, Clone, PartialEq)]
@@ -343,6 +374,7 @@ struct BoostParams {
     max_bins: usize,
     monotone: Vec<i8>,
     early_stopping: Option<usize>,
+    split_rows: Option<usize>,
     cats: Vec<Category>,
     /// One tree per round with a value per class in each leaf, rather
     /// than one tree per class.
@@ -368,6 +400,7 @@ impl BoostParams {
             max_bins: 256,
             monotone: Vec::new(),
             early_stopping: None,
+            split_rows: None,
             cats: Vec::new(),
             multi_output: false,
         }
@@ -417,6 +450,9 @@ impl BoostParams {
                     "monotone constraints must be -1, 0 or 1",
                 ));
             }
+        }
+        if self.split_rows == Some(0) {
+            return Err(StatError::InvalidParameter("split_rows must be at least 1"));
         }
         if self.early_stopping == Some(0) {
             return Err(StatError::InvalidParameter(
@@ -530,6 +566,8 @@ macro_rules! boost_setters {
 
         /// Monotone constraints, one per feature: `1` forces predictions to
         /// rise with the feature, `-1` to fall, `0` leaves it free.
+        /// Quantile and absolute-error losses reset each leaf to a quantile
+        /// of its rows afterwards, which can break the rule.
         pub fn monotone(mut self, constraints: &[i8]) -> Self {
             self.params.monotone = constraints.to_vec();
             self
@@ -539,6 +577,29 @@ macro_rules! boost_setters {
         /// improved for `patience` rounds and keeps the best round's trees.
         pub fn early_stopping(mut self, patience: usize) -> Self {
             self.params.early_stopping = Some(patience);
+            self
+        }
+
+        /// About how many rows choose a tree's splits.
+        ///
+        /// A table with more than twice as many has its splits chosen on a
+        /// fresh sample every round. The rows whose predictions are furthest
+        /// off are the likeliest to be drawn, and those drawn count for the
+        /// ones left out (minimal variance sampling). All rows still set the
+        /// leaves' values. A tree that may have many leaves draws at least
+        /// 1,024 rows for each.
+        ///
+        /// Squared error takes every row by default, the other losses
+        /// 131,072. On tables whose noise outweighs what can be predicted,
+        /// a sample predicts as well as all rows or better, in a third of
+        /// the time on a million rows; with little noise it predicts a
+        /// little worse.
+        ///
+        /// `usize::MAX` always takes every row, as do `subsample` below 1,
+        /// quantile loss, `colsample_bylevel` or `colsample_bynode` below 1,
+        /// more than 32 classes, and training in a group.
+        pub fn split_rows(mut self, rows: usize) -> Self {
+            self.params.split_rows = Some(rows);
             self
         }
     };
@@ -767,6 +828,202 @@ fn sample_sorted(n: usize, k: usize, rng: &mut Rng, out: &mut Vec<u32>) {
     }
 }
 
+/// The `f64` statistics and buffers of the general grower, made when a
+/// round first needs them.
+struct General {
+    stats: Vec<f64>,
+    work: Option<GrowWork>,
+}
+
+/// What the general grower grows a tree on.
+struct GeneralTask<'a> {
+    bins: &'a Bins,
+    crit: &'a BoostCrit<'a>,
+    multi: Option<&'a MultiCrit>,
+    config: GrowConfig,
+    shared: Shared<'a>,
+    rows: &'a [u32],
+    features: &'a [u32],
+}
+
+impl General {
+    /// Grows a tree in `f64`s and returns it with each leaf's range of
+    /// [`rows`](Self::rows). `row` writes a row's `w` statistics, its
+    /// Hessian–gradient pairs.
+    fn grow(
+        &mut self,
+        t: &GeneralTask<'_>,
+        w: usize,
+        row: impl Fn(usize, &mut [f64]) + Sync,
+        rng: &mut Rng,
+        importance: &mut [f64],
+    ) -> Result<(Tree, Vec<(usize, usize)>)> {
+        let n = t.bins.n;
+        // With several classes a tree, their Hessians' sum comes first.
+        let lead = usize::from(t.multi.is_some());
+        let dim = w + lead;
+        if self.stats.is_empty() {
+            let len = n
+                .checked_mul(dim)
+                .ok_or(StatError::InvalidParameter("allocation too large"))?;
+            self.stats = try_vec(len, 0.0)?;
+        }
+        par::rows(&mut self.stats, dim, 2 * dim, |first, block| {
+            for (j, s) in block.chunks_exact_mut(dim).enumerate() {
+                row(first + j, &mut s[lead..]);
+                if lead > 0 {
+                    s[0] = s[1..].iter().step_by(2).sum();
+                }
+            }
+        });
+        let work = match self.work.take() {
+            Some(w) => w,
+            None => GrowWork::new(n, t.bins.d)?,
+        };
+        let work = self.work.insert(work);
+        let grown = match t.multi {
+            Some(crit) => Grower {
+                bins: t.bins,
+                stats: &self.stats,
+                crit,
+                raw: None,
+                config: t.config,
+                shared: t.shared,
+            }
+            .grow(t.rows, t.features, rng, importance, work)?,
+            None => Grower {
+                bins: t.bins,
+                stats: &self.stats,
+                crit: t.crit,
+                raw: None,
+                config: t.config,
+                shared: t.shared,
+            }
+            .grow(t.rows, t.features, rng, importance, work)?,
+        };
+        Ok((grown.tree, grown.leaf_rows))
+    }
+
+    /// The rows of a leaf of the last tree, from its range.
+    fn rows(&self, start: usize, end: usize) -> &[u32] {
+        self.work.as_ref().map_or(&[], |w| &w.idx[start..end])
+    }
+}
+
+/// Adds a tree's values to every row's scores, each row walking the tree
+/// on its bin codes.
+fn add_walking(t: &Tree, bins: &Bins, scores: &mut [f64], k: usize, class: usize) {
+    par::rows(scores, k, 8 * t.width, |first, block| {
+        for (j, row) in block.chunks_exact_mut(k).enumerate() {
+            let v = t.values(t.leaf_binned(bins, first + j));
+            for (o, d) in row[class..].iter_mut().zip(v) {
+                *o += d;
+            }
+        }
+    });
+}
+
+/// Refits leaf `l` to the quantile of its rows' residuals.
+fn refit_leaf(
+    tree: &mut Tree,
+    l: usize,
+    rows: &[u32],
+    y: &[f64],
+    scores: &[f64],
+    a: f64,
+    buf: &mut Vec<f64>,
+) {
+    buf.clear();
+    buf.extend(rows.iter().map(|&i| y[i as usize] - scores[i as usize]));
+    if !buf.is_empty() {
+        tree.values[l] = lower_quantile(buf, a);
+    }
+}
+
+/// The softmax gradients of some rows: `out` gets each row's `k` Hessian–
+/// gradient pairs, from its `k` scores and its class.
+///
+/// Sixty-four rows at a time, class by class, so that every step is a loop
+/// over rows the compiler turns into vector instructions, the exponential
+/// included.
+#[inline(always)]
+pub(super) fn softmax_grads(scores: &[f64], y: &[f64], k: usize, out: &mut [f32]) {
+    const B: usize = 64;
+    // By class, then by row.
+    let mut e = [[0.0f32; B]; super::quant::MAX_CLASSES];
+    if k > e.len() {
+        // Rarer: one row at a time.
+        for (j, o) in out.chunks_exact_mut(2 * k).enumerate() {
+            let f = &scores[j * k..(j + 1) * k];
+            let m = f.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut sum = 0.0;
+            for (o, &f) in o.as_chunks_mut::<2>().0.iter_mut().zip(f) {
+                o[1] = exp_neg((f - m) as f32);
+                sum += o[1];
+            }
+            for (c, o) in o.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let p = o[1] / sum;
+                let t = if y[j] as usize == c { 1.0 } else { 0.0 };
+                *o = [(p * (1.0 - p)).max(1e-16), p - t];
+            }
+        }
+        return;
+    }
+    for (b, out) in out.chunks_mut(B * 2 * k).enumerate() {
+        let m = out.len() / (2 * k);
+        let f = &scores[b * B * k..(b * B + m) * k];
+        let y = &y[b * B..b * B + m];
+        let mut top = [f64::NEG_INFINITY; B];
+        for (t, f) in top.iter_mut().zip(f.chunks_exact(k)) {
+            for &v in f {
+                *t = if v > *t { v } else { *t };
+            }
+        }
+        let mut sum = [0.0f32; B];
+        for (c, e) in e[..k].iter_mut().enumerate() {
+            for ((e, f), t) in e.iter_mut().zip(f.chunks_exact(k)).zip(&top) {
+                *e = (f[c] - t) as f32;
+            }
+            for (e, s) in e.iter_mut().zip(&mut sum) {
+                *e = exp_neg(*e);
+                *s += *e;
+            }
+        }
+        for s in &mut sum {
+            *s = 1.0 / *s;
+        }
+        for (c, e) in e[..k].iter().enumerate() {
+            let c32 = c as f64;
+            for (j, o) in out.chunks_exact_mut(2 * k).enumerate() {
+                let p = e[j] * sum[j];
+                let h = p * (1.0 - p);
+                o[2 * c] = if h > 1e-16 { h } else { 1e-16 };
+                o[2 * c + 1] = p - if y[j] == c32 { 1.0 } else { 0.0 };
+            }
+        }
+    }
+}
+
+/// `e^x` for `x ≤ 0`, to about 1 part in 10⁷, in operations that vectorize:
+/// `2^n · e^r` with `|r| ≤ ln 2 / 2`, `e^r` by its Taylor polynomial.
+#[inline(always)]
+pub(super) fn exp_neg(x: f32) -> f32 {
+    // Below −87 the result leaves the normal range; it is zero to every
+    // sum it enters.
+    let x = if x > -87.0 { x } else { -87.0 };
+    // Adding 1.5 · 2²³ rounds to a whole number, left in the low bits.
+    const SHIFT: f32 = 12_582_912.0;
+    let t = x * std::f32::consts::LOG2_E + SHIFT;
+    let n = t - SHIFT;
+    // ln 2 in two parts, so that n · ln 2 is subtracted exactly.
+    let r = x - n * 0.693_359_4 + n * 2.121_944_4e-4;
+    let p = 1.0
+        + r * (1.0
+            + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r / 720.0)))));
+    let two_n = f32::from_bits((t.to_bits() << 23).wrapping_add(0x3F80_0000));
+    p * two_n
+}
+
 type Validation<'a> = Option<(&'a Matrix, &'a [f64])>;
 
 fn boost(
@@ -858,11 +1115,6 @@ fn boost(
     let nk = n
         .checked_mul(k)
         .ok_or(StatError::InvalidParameter("allocation too large"))?;
-    let mut scores = try_vec(nk, 0.0)?;
-    for row in scores.chunks_exact_mut(k) {
-        row.copy_from_slice(&base);
-    }
-    let mut lse = if k > 1 { try_vec(n, 0.0)? } else { Vec::new() };
     let multi = params.multi_output && k > 1;
     if multi && params.monotone.iter().any(|&m| m != 0) {
         return Err(StatError::InvalidParameter(
@@ -876,12 +1128,61 @@ fn boost(
         max_delta,
         min_child_weight: params.min_child_weight,
     };
-    let stat_width = if multi { multi_dim(k) } else { 2 };
-    let stats_len = n
-        .checked_mul(stat_width)
+    let pairs = if multi { k } else { 1 };
+    // The fast grower takes whole-number statistics; the general one small
+    // tables, whose fits it makes exact, and the settings the fast one
+    // leaves, groups' shared sums among them.
+    let mut quant = if n > EXACT_ROWS
+        && y.iter().all(|y| (y - base[0]).abs() < MOST)
+        && !shared.on()
+        && QuantGrower::<BoostCrit<'_>>::takes(&config, pairs)
+    {
+        Some(QuantWork::new(n, pairs)?)
+    } else {
+        None
+    };
+    let grads_len = n
+        .checked_mul(2 * pairs)
         .ok_or(StatError::InvalidParameter("allocation too large"))?;
-    let mut stats = try_vec(stats_len, 0.0)?;
-    let mut work = GrowWork::new(n, d)?;
+    // Big tables choose their splits on a sample of the rows, enough for
+    // every leaf the tree may have; the leaves' values take all rows.
+    let leaves = params.max_leaves.unwrap_or(usize::MAX).min(
+        1usize
+            .checked_shl(params.max_depth.min(40) as u32)
+            .unwrap_or(usize::MAX),
+    );
+    let usual = if matches!(obj, Obj::Squared) {
+        usize::MAX
+    } else {
+        SPLIT_ROWS
+    };
+    let want = params
+        .split_rows
+        .unwrap_or(usual)
+        .max(leaves.saturating_mul(1024));
+    let sampling = quant.is_some()
+        && sample_rows == n
+        && !matches!(obj, Obj::Quantile(_))
+        && k <= MAX_OUTPUTS
+        && want < n / 2;
+    let mut rounds = if sampling {
+        Some(Rounds::new(n, &base, multi)?)
+    } else {
+        None
+    };
+    // Sampled rounds keep the scores and gradients themselves.
+    let kept = |len: usize| if sampling { 0 } else { len };
+    let floats = if quant.is_some() { grads_len } else { 0 };
+    let mut scores = try_vec(kept(nk), 0.0)?;
+    for row in scores.chunks_exact_mut(k) {
+        row.copy_from_slice(&base);
+    }
+    let mut lse = try_vec(kept(if k > 1 && !multi { n } else { 0 }), 0.0)?;
+    let mut grads = try_vec(kept(floats), 0.0f32)?;
+    let mut general = General {
+        stats: Vec::new(),
+        work: None,
+    };
     let mut rows: Vec<u32> = Vec::new();
     let mut features: Vec<u32> = Vec::new();
     let mut importance = try_vec(d, 0.0)?;
@@ -922,7 +1223,74 @@ fn boost(
             features.clear();
             features.extend_from_slice(allowed);
         }
-        if k > 1 && !multi {
+        round_trees.clear();
+        if let (Some(r), Some(q)) = (rounds.as_mut(), quant.as_mut()) {
+            let seed = (round as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 16;
+            r.start(obj, y, want, seed)?;
+            for g in 0..k / pairs {
+                r.gather(g)?;
+                let seed = seed.wrapping_add((g as u64) << 24);
+                let fit = if q.load(&bins, &features, Some(&r.rows), &r.drawn, seed)? {
+                    q.idx.clear();
+                    q.idx.extend(0..r.rows.len() as u32);
+                    let grown = if multi {
+                        QuantGrower {
+                            bins: &bins,
+                            crit: &multi_crit,
+                            config,
+                            leaf_ranges: false,
+                        }
+                        .grow(q, &mut importance)?
+                    } else {
+                        QuantGrower {
+                            bins: &bins,
+                            crit: &crit,
+                            config,
+                            leaf_ranges: false,
+                        }
+                        .grow(q, &mut importance)?
+                    };
+                    let mut tree = grown.tree;
+                    let sums = r.place(g, &tree, &bins)?;
+                    for ((s, v), &(lo, hi)) in sums
+                        .chunks_exact(2 * pairs)
+                        .zip(tree.values.chunks_exact_mut(pairs))
+                        .zip(&grown.bounds)
+                    {
+                        if multi {
+                            multi_crit.leaf_pairs(s, v);
+                        } else {
+                            crit.leaf(s, lo, hi, v);
+                        }
+                    }
+                    tree
+                } else {
+                    // Too uneven for whole numbers: all rows, in `f64`s.
+                    let (tree, _) = general.grow(
+                        &GeneralTask {
+                            bins: &bins,
+                            crit: &crit,
+                            multi: multi.then_some(&multi_crit),
+                            config,
+                            shared,
+                            rows: &rows,
+                            features: &features,
+                        },
+                        2 * pairs,
+                        |i, out| r.row(obj, y, g, i, out),
+                        rng,
+                        &mut importance,
+                    )?;
+                    r.place(g, &tree, &bins)?;
+                    tree
+                };
+                let mut tree = fit;
+                tree.scale(params.learning_rate);
+                r.keep(g, &tree);
+                round_trees.push(tree);
+            }
+        }
+        if rounds.is_none() && k > 1 && !multi {
             let sc = &scores;
             par::rows(&mut lse, 1, 4 * k, |first, block| {
                 for (j, o) in block.iter_mut().enumerate() {
@@ -931,130 +1299,116 @@ fn boost(
                 }
             });
         }
-        round_trees.clear();
-        if multi {
+        let classes = if rounds.is_some() {
+            0
+        } else if multi {
+            1
+        } else {
+            k
+        };
+        for class in 0..classes {
             let sc = &scores;
-            let dim = multi_dim(k);
-            // One pass: each row's log-sum-exp, then its k gradients.
-            par::rows(&mut stats, dim, 16 * k, |first, block| {
-                for (j, s) in block.chunks_exact_mut(dim).enumerate() {
-                    let i = first + j;
-                    let f = &sc[i * k..(i + 1) * k];
-                    // The softmax with one exponential per class: each
-                    // class's e^(f − max) is parked in its gradient slot,
-                    // then turned into p − [y = class] and p(1 − p).
-                    let m = f.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let mut sum = 0.0;
-                    for (class, &fc) in f.iter().enumerate() {
-                        let e = (fc - m).exp();
-                        s[2 + 2 * class] = e;
-                        sum += e;
-                    }
-                    let inv = 1.0 / sum;
-                    let label = y[i] as usize;
-                    let mut total = 0.0;
-                    for class in 0..k {
-                        let p = s[2 + 2 * class] * inv;
-                        let h = (p * (1.0 - p)).max(1e-16);
-                        s[1 + 2 * class] = h;
-                        s[2 + 2 * class] = p - if class == label { 1.0 } else { 0.0 };
-                        total += h;
-                    }
-                    s[0] = total;
+            // Empty when only the general grower runs.
+            par::rows(&mut grads, 2 * pairs, 16 * pairs, |first, block| {
+                if multi {
+                    super::simd::wide(
+                        #[inline(always)]
+                        || softmax_grads(&sc[first * k..], &y[first..], k, block),
+                    );
+                    return;
                 }
-            });
-            let grower = Grower {
-                bins: &bins,
-                stats: &stats,
-                crit: &multi_crit,
-                raw: None,
-                config,
-                shared,
-            };
-            let cr = match col_rng.as_mut() {
-                Some(r) => r,
-                None => &mut *rng,
-            };
-            let grown = grower.grow(&rows, &features, cr, &mut importance, &mut work)?;
-            let mut tree = grown.tree;
-            tree.scale(params.learning_rate);
-            {
-                // Every row walks the tree on its bin codes, in parallel:
-                // cheaper than scattering k values to each leaf's rows.
-                let (t, b) = (&tree, &bins);
-                par::rows(&mut scores, k, 8 * k, |first, block| {
-                    for (j, row) in block.chunks_exact_mut(k).enumerate() {
-                        let v = t.values(t.leaf_binned(b, first + j));
-                        for (o, d) in row.iter_mut().zip(v) {
-                            *o += d;
-                        }
-                    }
-                });
-            }
-            round_trees.push(tree);
-        }
-        for class in 0..k {
-            if multi {
-                break;
-            }
-            let (sc, ls) = (&scores, &lse);
-            par::rows(&mut stats, 2, 16, |first, block| {
                 for (j, s) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let i = first + j;
-                    let l = if k > 1 { ls[i] } else { 0.0 };
+                    let l = if k > 1 { lse[i] } else { 0.0 };
                     let (g, h) = obj.grad(sc[i * k + class], y[i], class, l);
-                    s[0] = h;
-                    s[1] = g;
+                    *s = [h as f32, g as f32];
                 }
             });
-            let grower = Grower {
-                bins: &bins,
-                stats: &stats,
-                crit: &crit,
-                raw: None,
-                config,
-                shared,
-            };
             let cr = match col_rng.as_mut() {
                 Some(r) => r,
                 None => &mut *rng,
             };
-            let grown = grower.grow(&rows, &features, cr, &mut importance, &mut work)?;
-            let mut tree = grown.tree;
-            if let Obj::Quantile(a) = obj {
-                // Refit each leaf to the quantile of its rows' residuals.
-                for (l, &(s, e)) in grown.leaf_rows.iter().enumerate() {
-                    buf.clear();
-                    buf.extend(
-                        work.idx[s..e]
-                            .iter()
-                            .map(|&i| y[i as usize] - scores[i as usize * k]),
-                    );
-                    if !buf.is_empty() {
-                        tree.values[l] = lower_quantile(&mut buf, a);
+            let refit = matches!(obj, Obj::Quantile(_));
+            let mut quantized = false;
+            if let Some(q) = quant.as_mut() {
+                let seed = ((round * k + class) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 16;
+                quantized = q.load(&bins, &features, None, &grads, seed)?;
+            }
+            let tree = if let (true, Some(q)) = (quantized, quant.as_mut()) {
+                q.idx.clear();
+                q.idx.extend_from_slice(&rows);
+                let mut grown = if multi {
+                    QuantGrower {
+                        bins: &bins,
+                        crit: &multi_crit,
+                        config,
+                        leaf_ranges: false,
+                    }
+                    .grow(q, &mut importance)?
+                } else {
+                    QuantGrower {
+                        bins: &bins,
+                        crit: &crit,
+                        config,
+                        leaf_ranges: refit,
+                    }
+                    .grow(q, &mut importance)?
+                };
+                if let Obj::Quantile(a) = obj {
+                    for s in &grown.spans {
+                        let l = grown.tree.nodes[s.node as usize].left as usize;
+                        let rows = &q.idx[s.start..s.end];
+                        refit_leaf(&mut grown.tree, l, rows, y, &scores, a, &mut buf);
                     }
                 }
-            }
-            tree.scale(params.learning_rate);
-            // Update this class's scores now: the other classes' gradients
+                grown.tree.scale(params.learning_rate);
+                if all_rows {
+                    grown.add_to(&bins, &q.idx, &mut scores, k, class);
+                } else {
+                    add_walking(&grown.tree, &bins, &mut scores, k, class);
+                }
+                grown.tree
+            } else {
+                let (mut tree, leaf_rows) = general.grow(
+                    &GeneralTask {
+                        bins: &bins,
+                        crit: &crit,
+                        multi: multi.then_some(&multi_crit),
+                        config,
+                        shared,
+                        rows: &rows,
+                        features: &features,
+                    },
+                    2 * pairs,
+                    |i, out| {
+                        let f = &scores[i * k..(i + 1) * k];
+                        // One class at a time, the others' scores may have
+                        // moved on since the round began.
+                        let l = if multi {
+                            log_sum_exp(f)
+                        } else {
+                            lse.get(i).copied().unwrap_or(0.0)
+                        };
+                        for (c, o) in (class..).zip(out.as_chunks_mut::<2>().0) {
+                            let (g, h) = obj.grad(f[c], y[i], c, l);
+                            *o = [h, g];
+                        }
+                    },
+                    cr,
+                    &mut importance,
+                )?;
+                if let Obj::Quantile(a) = obj {
+                    for (l, &(s, e)) in leaf_rows.iter().enumerate() {
+                        refit_leaf(&mut tree, l, general.rows(s, e), y, &scores, a, &mut buf);
+                    }
+                }
+                tree.scale(params.learning_rate);
+                add_walking(&tree, &bins, &mut scores, k, class);
+                tree
+            };
+            // This class's scores changed; the other classes' gradients
             // this round read only their own scores and the log-sum-exp
             // taken at the start of the round.
-            if all_rows {
-                // Every row is in a leaf's range: no tree walks needed.
-                for (l, &(s, e)) in grown.leaf_rows.iter().enumerate() {
-                    let v = tree.values[l];
-                    for &i in &work.idx[s..e] {
-                        scores[i as usize * k + class] += v;
-                    }
-                }
-            } else {
-                let (t, b) = (&tree, &bins);
-                par::rows(&mut scores, k, 8, |first, block| {
-                    for (j, row) in block.chunks_exact_mut(k).enumerate() {
-                        row[class] += t.values[t.leaf_binned(b, first + j)];
-                    }
-                });
-            }
             round_trees.push(tree);
         }
         let mut stop = false;
@@ -1256,7 +1610,9 @@ impl GradientBoostingRegressor {
     /// Boosts one model together with the other members of `group`, each
     /// from its own share of the rows, as XGBoost and LightGBM train
     /// across machines (see [`Group`]): every member gets the same model,
-    /// the one boosting all the rows at once would give up to rounding.
+    /// the one boosting all the rows at once, with
+    /// [`split_rows`](Self::split_rows) at `usize::MAX`, would give up to
+    /// rounding.
     /// Every member must use the same settings and an `rng` seeded alike.
     /// `val` is this member's share of a validation set for early
     /// stopping (all or none of the members give one). Quantile and
@@ -1464,8 +1820,9 @@ impl GradientBoostingClassifier {
 
     /// Boosts one model together with the other members of `group`, each
     /// from its own share of the rows (see [`Group`]): every member gets
-    /// the same model, the one boosting all the rows at once would give
-    /// up to rounding. Every member must use the same settings and an
+    /// the same model, the one boosting all the rows at once, with
+    /// [`split_rows`](Self::split_rows) at `usize::MAX`, would give up to
+    /// rounding. Every member must use the same settings and an
     /// `rng` seeded alike. The classes are the group's: labels `0..k`
     /// for the largest label any member holds. `val` is this member's
     /// share of a validation set for early stopping (all or none of the

@@ -1266,3 +1266,152 @@ fn multi_output_trees_split_on_categories_and_missing_values() {
     let acc = ferrostat::metrics::accuracy(&y, &m.predict(&x).unwrap()).unwrap();
     assert!(acc > 0.99, "{acc}");
 }
+
+/// Rows with uneven targets: steps, an interaction, a category's effect and
+/// some values missing.
+fn mixed(n: usize, seed: u64) -> (Matrix, Vec<f64>) {
+    let mut rng = Rng::seed_from_u64(seed);
+    let mut x = Vec::with_capacity(n * 6);
+    let mut y = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut r: Vec<f64> = (0..5).map(|_| rng.standard_normal()).collect();
+        let c = (rng.next_f64() * 12.0).floor();
+        let mut t = r[0] + if r[1] > 0.3 { 2.0 } else { 0.0 } + r[2] * r[3];
+        t += [0.0, 3.0, -1.0, 0.5][c as usize % 4];
+        if rng.next_f64() < 0.1 {
+            r[4] = f64::NAN;
+            t += 1.5;
+        }
+        y.push(t + 0.3 * rng.standard_normal());
+        x.extend(r);
+        x.push(c);
+    }
+    (Matrix::from_vec(n, 6, x).unwrap(), y)
+}
+
+fn mse(p: &[f64], y: &[f64]) -> f64 {
+    p.iter().zip(y).map(|(p, y)| (p - y).powi(2)).sum::<f64>() / y.len() as f64
+}
+
+#[test]
+fn splits_chosen_on_a_sample_predict_like_those_of_all_rows() {
+    let (x, y) = mixed(80_000, 11);
+    let (xt, yt) = mixed(20_000, 12);
+    let cats = [Category::codes(5)];
+    let model = |rows: usize| {
+        GradientBoostingRegressor::new(40)
+            .max_depth(5)
+            .categorical(&cats)
+            .split_rows(rows)
+            .fit(&x, &y, &mut Rng::seed_from_u64(1))
+            .unwrap()
+    };
+    let all = mse(&model(usize::MAX).predict(&xt).unwrap(), &yt);
+    let some = model(1);
+    let sampled = mse(&some.predict(&xt).unwrap(), &yt);
+    let mean = yt.iter().sum::<f64>() / yt.len() as f64;
+    let var = mse(&vec![mean; yt.len()], &yt);
+    assert!(all < 0.12 * var, "{all} of {var}");
+    assert!(sampled < 1.25 * all, "{sampled} against {all}");
+}
+
+#[test]
+fn sampled_classes_do_not_depend_on_the_thread_count() {
+    let (x, t) = mixed(70_000, 13);
+    let y: Vec<usize> = t
+        .iter()
+        .map(|&t| if t < 0.0 { 0 } else { 1 + usize::from(t > 2.0) })
+        .collect();
+    let (xt, tt) = mixed(10_000, 14);
+    for multi in [false, true] {
+        let fit = |rows: usize| {
+            GradientBoostingClassifier::new(25)
+                .max_depth(4)
+                .multi_output_tree(multi)
+                .split_rows(rows)
+                .fit(&x, &y, &mut Rng::seed_from_u64(2))
+                .unwrap()
+        };
+        let right = |m: &FittedGradientBoostingClassifier| {
+            let p = m.predict(&xt).unwrap();
+            p.iter()
+                .zip(&tt)
+                .filter(|&(&p, &t)| p == if t < 0.0 { 0 } else { 1 + usize::from(t > 2.0) })
+                .count() as f64
+                / tt.len() as f64
+        };
+        let (all, sampled) = (fit(usize::MAX), fit(1));
+        assert!(right(&all) > 0.75, "{}", right(&all));
+        assert!(
+            right(&sampled) > right(&all) - 0.012,
+            "{} {}",
+            right(&sampled),
+            right(&all)
+        );
+        for rows in [1, usize::MAX] {
+            let one = looma::with_max_threads(1, || fit(rows));
+            let three = looma::with_max_threads(3, || fit(rows));
+            assert_eq!(
+                one.predict_proba(&xt).unwrap().as_slice(),
+                three.predict_proba(&xt).unwrap().as_slice()
+            );
+        }
+    }
+}
+
+#[test]
+fn sampled_losses_with_a_link_and_monotone_rules_hold() {
+    let (x, t) = mixed(40_000, 15);
+    let y: Vec<f64> = t.iter().map(|t| (0.4 * t).exp()).collect();
+    for loss in [Loss::Poisson, Loss::Gamma, Loss::Tweedie(1.5)] {
+        let fit = |rows: usize| {
+            GradientBoostingRegressor::new(40)
+                .loss(loss)
+                .max_depth(4)
+                .split_rows(rows)
+                .monotone(&[1, 0, 0, 0, 0, 0])
+                .fit(&x, &y, &mut Rng::seed_from_u64(3))
+                .unwrap()
+        };
+        let (all, some) = (fit(usize::MAX), fit(1));
+        let (a, s) = (
+            mse(&all.predict(&x).unwrap(), &y),
+            mse(&some.predict(&x).unwrap(), &y),
+        );
+        assert!(s < 1.15 * a, "{loss:?}: {s} against {a}");
+        // Raising feature 0 never lowers a prediction.
+        let up = |by: f64| {
+            let mut rows = x.as_slice()[..6 * 2000].to_vec();
+            rows.iter_mut().step_by(6).for_each(|v| *v += by);
+            some.predict(&Matrix::from_vec(2000, 6, rows).unwrap())
+                .unwrap()
+        };
+        let (low, high) = (up(0.0), up(0.7));
+        assert!(low.iter().zip(&high).all(|(l, h)| h >= l), "{loss:?}");
+    }
+}
+
+#[test]
+fn targets_too_uneven_for_whole_numbers_still_fit() {
+    // One row a million times the others would round them all to nothing.
+    let n = 30_000;
+    let x = data(n, 4, 16);
+    let mut y: Vec<f64> = (0..n)
+        .map(|i| if x[(i, 0)] > 0.5 { 1.0 } else { 0.0 })
+        .collect();
+    for (top, rows) in [(1e7, 1), (1e7, usize::MAX), (1e200, 1)] {
+        y[17] = top;
+        let m = GradientBoostingRegressor::new(20)
+            .max_depth(4)
+            .split_rows(rows)
+            .fit(&x, &y, &mut Rng::seed_from_u64(4))
+            .unwrap();
+        assert!(m.predict(&x).unwrap().iter().all(|p| p.is_finite()));
+    }
+    assert!(matches!(
+        GradientBoostingRegressor::new(5)
+            .split_rows(0)
+            .fit(&x, &y, &mut Rng::seed_from_u64(4)),
+        Err(StatError::InvalidParameter(_))
+    ));
+}

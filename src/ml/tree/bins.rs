@@ -14,6 +14,11 @@
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{par, try_vec};
+use looma::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Rows binned at a time.
+const ROWS: usize = 512;
 
 /// Rows used to place the cuts; larger tables are sampled evenly.
 const CUT_SAMPLE: usize = 200_000;
@@ -49,23 +54,55 @@ impl Kinds {
             // At least one category, so the feature counts as categorical.
             k.cats[f] = 1;
         }
-        for i in 0..n {
-            for (f, &v) in x.row(i).iter().enumerate() {
+        // Blocks of rows apart, each with its own findings, joined in order
+        // so that the first bad value in the table is the one reported.
+        let blocks = par::block_count(n, 0).min(n.max(1));
+        let mut found: Vec<Result<Self>> = Vec::with_capacity(blocks);
+        for _ in 0..blocks {
+            found.push(Ok(k.clone()));
+        }
+        par::blocks(&mut found, n, d, |rows, out| {
+            let data = &x.as_slice()[rows.start * d..rows.end * d];
+            // Nearly always every value is an ordinary number.
+            let odd = data
+                .iter()
+                .fold(false, |odd, v| odd | !(v.abs() <= f64::MAX));
+            if odd || !cats.is_empty() {
+                let mut mine = k.clone();
+                *out = mine.scan_rows(data, d).map(|()| mine);
+            }
+        });
+        for part in found {
+            let part = part?;
+            for (a, b) in k.cats.iter_mut().zip(&part.cats) {
+                *a = (*a).max(*b);
+            }
+            for (a, b) in k.missing.iter_mut().zip(&part.missing) {
+                *a |= *b;
+            }
+        }
+        Ok(k)
+    }
+
+    /// Adds what the rows of `data`, `d` values each, hold.
+    fn scan_rows(&mut self, data: &[f64], d: usize) -> Result<()> {
+        for row in data.chunks_exact(d) {
+            for (f, &v) in row.iter().enumerate() {
                 if v.is_nan() {
-                    k.missing[f] = true;
+                    self.missing[f] = true;
                 } else if v.is_infinite() {
                     return Err(StatError::InvalidParameter("infinite value in the rows"));
-                } else if k.cats[f] > 0 {
+                } else if self.cats[f] > 0 {
                     if !(v >= 0.0 && v < MAX_CATEGORIES as f64 && v == v.trunc()) {
                         return Err(StatError::InvalidParameter(
                             "category codes must be whole numbers from 0 to 254",
                         ));
                     }
-                    k.cats[f] = k.cats[f].max(v as u16 + 1);
+                    self.cats[f] = self.cats[f].max(v as u16 + 1);
                 }
             }
         }
-        Ok(k)
+        Ok(())
     }
 
     /// Whether feature `f` holds categories.
@@ -147,39 +184,69 @@ impl Bins {
         {
             return Err(StatError::InvalidParameter("invalid bin cuts"));
         }
-        for i in 0..n {
-            for (&v, &m) in x.row(i).iter().zip(&kinds.missing) {
-                if v.is_nan() && !m {
-                    return Err(StatError::NaNInput);
-                }
-            }
-        }
         let len = n
             .checked_mul(d)
             .ok_or(StatError::InvalidParameter("allocation too large"))?;
         let mut codes = try_vec(len, 0u8)?;
-        let cuts_ref = &cuts;
-        par::rows(&mut codes, d, d * 8, |first, block| {
-            for (j, row) in block.chunks_exact_mut(d).enumerate() {
-                for (f, (code, &v)) in row.iter_mut().zip(x.row(first + j)).enumerate() {
-                    *code = if v.is_nan() {
-                        // One past the last bin.
-                        cuts_ref[f].len() as u8 + 1
-                    } else {
-                        bin_of(&cuts_ref[f], v)
-                    };
-                }
-            }
-        });
         let mut cols = try_vec(len, 0u8)?;
-        let codes_ref = &codes;
-        par::rows(&mut cols, n, n, |first, block| {
-            for (j, col) in block.chunks_exact_mut(n).enumerate() {
-                for (i, c) in col.iter_mut().enumerate() {
-                    *c = codes_ref[i * d + first + j];
-                }
+        // Each feature's cuts in a table of one size, filled up with +∞.
+        let mut tables = try_vec(d, [f64::INFINITY; 256])?;
+        for (t, c) in tables.iter_mut().zip(&cuts) {
+            for (t, c) in t.iter_mut().zip(c) {
+                *t = *c;
             }
-        });
+        }
+        // Some rows at a time: into their part of every column, then from
+        // those parts, still in cache, into the rows.
+        let unknown = AtomicBool::new(false);
+        {
+            let mut by_col: Vec<_> = cols
+                .chunks_mut(n.max(1))
+                .map(|c| c.chunks_mut(ROWS))
+                .collect();
+            let mut parts = Vec::with_capacity(n.div_ceil(ROWS));
+            for rows in codes.chunks_mut(ROWS * d.max(1)) {
+                let c: Vec<&mut [u8]> = by_col.iter_mut().filter_map(Iterator::next).collect();
+                parts.push((rows, c));
+            }
+            let one = |(b, (rows, cols)): (usize, &mut (&mut [u8], Vec<&mut [u8]>))| {
+                let data = &x.as_slice()[b * ROWS * d..][..rows.len()];
+                super::simd::wide(
+                    #[inline(always)]
+                    || {
+                        for (f, col) in cols.iter_mut().enumerate() {
+                            let (table, miss) = (&tables[f], (cuts[f].len() as u8).wrapping_add(1));
+                            let mut nan = false;
+                            for (col, data) in col.chunks_mut(SIDE).zip(data.chunks(SIDE * d)) {
+                                let mut v = [0.0; SIDE];
+                                for (v, row) in v.iter_mut().zip(data.chunks_exact(d)) {
+                                    *v = row[f];
+                                }
+                                let at = place(table, &v);
+                                for ((c, v), at) in col.iter_mut().zip(&v).zip(&at) {
+                                    *c = if v.is_nan() { miss } else { *at as u8 };
+                                    nan |= v.is_nan();
+                                }
+                            }
+                            if nan && !kinds.missing[f] {
+                                unknown.store(true, Ordering::Relaxed);
+                            }
+                            for (row, &c) in rows.chunks_exact_mut(d).zip(&**col) {
+                                row[f] = c;
+                            }
+                        }
+                    },
+                );
+            };
+            if len * 8 < par::MIN_PARALLEL_WORK {
+                parts.iter_mut().enumerate().for_each(one);
+            } else {
+                parts.par_iter_mut().enumerate().for_each(one);
+            }
+        }
+        if unknown.into_inner() {
+            return Err(StatError::NaNInput);
+        }
         let max_bins = cuts
             .iter()
             .zip(&kinds.missing)
@@ -213,11 +280,24 @@ impl Bins {
     }
 }
 
-/// The bin of value `v`: the number of cuts below it.
-#[inline]
-pub(crate) fn bin_of(cuts: &[f64], v: f64) -> u8 {
-    // At most 255 cuts, so the count fits in a byte.
-    cuts.partition_point(|c| *c < v) as u8
+/// Values binned side by side.
+const SIDE: usize = 32;
+
+/// The bins of some values: for each the number of cuts below it, in a table
+/// filled up with +∞, by eight halvings without a branch to guess, each of
+/// them taken for all the values at once.
+#[inline(always)]
+fn place(cuts: &[f64; 256], v: &[f64; SIDE]) -> [u32; SIDE] {
+    let mut at = [0u32; SIDE];
+    for half in [128u32, 64, 32, 16, 8, 4, 2, 1] {
+        for (at, v) in at.iter_mut().zip(v) {
+            // `at` holds higher bits only, so this stays below 256.
+            let next = *at + half;
+            let below = cuts[(next as usize - 1) & 255] < *v;
+            *at = if below { next } else { *at };
+        }
+    }
+    at
 }
 
 /// Cut points for one feature: midpoints between consecutive distinct
