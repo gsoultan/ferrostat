@@ -1072,18 +1072,7 @@ pub(super) fn partition(
         .enumerate()
         .for_each(|(c, out)| {
             let part = &src[c * len..c * len + out.len()];
-            // Lefts from the front, rights from the back; the next free
-            // places at both ends take the row, and one of them advances.
-            let (mut l, mut r) = (0, out.len());
-            for &i in part {
-                let go = left(i);
-                out[l] = i;
-                out[r - 1] = i;
-                l += usize::from(go);
-                r -= usize::from(!go);
-            }
-            // Rights were written back to front; restore their order.
-            out[l..].reverse();
+            let l = deal(part, out, &left);
             lefts[c].store(l, Ordering::Relaxed);
         });
     let mut left_at = 0;
@@ -1097,6 +1086,26 @@ pub(super) fn partition(
         right_at += out.len() - l;
     }
     total
+}
+
+/// Writes the rows of `part` that `left` picks to the front of `out`, which
+/// is as long, and the others after them, both in order; returns how many
+/// went left.
+#[inline(always)]
+pub(super) fn deal(part: &[u32], out: &mut [u32], left: &impl Fn(u32) -> bool) -> usize {
+    // Lefts from the front, rights from the back; the next free places at
+    // both ends take the row, and one of them advances.
+    let (mut l, mut r) = (0, out.len());
+    for &i in part {
+        let go = left(i);
+        out[l] = i;
+        out[r - 1] = i;
+        l += usize::from(go);
+        r -= usize::from(!go);
+    }
+    // Rights were written back to front; restore their order.
+    out[l..].reverse();
+    l
 }
 
 /// The split `code` stands for (from [`SearchCtx`]) on feature `f`, whose
