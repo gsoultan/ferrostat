@@ -91,8 +91,12 @@ fn a_product_and_its_gradient_match_the_definition() {
     let at = |v: &[f32], n: usize, i: usize, j: usize| f64::from(v[i * n + j]);
     for i in 0..33 {
         for j in 0..33 {
-            let s: f64 = (0..65).map(|k| at(x, 65, i, k) * at(x, 65, j, k)).sum();
-            assert!((at(&y, 33, i, j) - s).abs() < 2e-5, "{i},{j}");
+            // Relative to the terms, whose sums round more on CPUs without
+            // vectors.
+            let terms = (0..65).map(|k| at(x, 65, i, k) * at(x, 65, j, k));
+            let (s, all) = terms.fold((0.0, 0.0), |(s, t), v| (s + v, t + v.abs()));
+            let off = (at(&y, 33, i, j) - s).abs();
+            assert!(off < 5e-7 * all, "{i},{j}: {off} of {all}");
         }
         // d Σ w ∘ x·xᵀ = (w + wᵀ)·x
         for k in 0..65 {

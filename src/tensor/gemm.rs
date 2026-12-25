@@ -231,6 +231,63 @@ macro_rules! tile_kernel {
 }
 pub(super) use tile_kernel;
 
+/// A kernel that takes the rows of one operand from where they lie.
+#[cfg(target_arch = "x86_64")]
+macro_rules! stream_kernel {
+    ($name:ident, $feat:literal, $mr:literal of $lanes:literal,
+     $zero:expr, $load:path, $splat:path, $fma:expr, $store:path, $soon:path) => {
+        /// The products of rows of `w`, `rs` elements apart, with a panel
+        /// `x` of `kc` steps, each into a row of `r`. Asks for the rows after
+        /// those if `next`.
+        ///
+        /// # Safety
+        ///
+        /// The CPU must have the features, `w` must hold the rows, `kc`
+        /// elements each, `x` its steps of `V` vectors and `r` as many rows
+        /// of them.
+        #[target_feature(enable = $feat)]
+        pub(super) unsafe fn $name<const V: usize>(
+            kc: usize,
+            w: *const f32,
+            rs: usize,
+            x: *const f32,
+            r: *mut f32,
+            next: bool,
+        ) {
+            let mut t = [[$zero; V]; $mr];
+            for p0 in (0..kc).step_by(16) {
+                if next {
+                    for i in 0..$mr {
+                        $soon(w.wrapping_add(i * rs + p0), $mr * rs);
+                    }
+                }
+                for p in p0..kc.min(p0 + 16) {
+                    // SAFETY: the caller's contract covers every access: each
+                    // is below `kc` steps, and in the rows there are.
+                    unsafe {
+                        let mut y = [$zero; V];
+                        for (j, y) in y.iter_mut().enumerate() {
+                            *y = $load(x.add((p * V + j) * $lanes));
+                        }
+                        for (i, t) in t.iter_mut().enumerate() {
+                            let x = $splat(*w.add(i * rs + p));
+                            for (t, &y) in t.iter_mut().zip(&y) {
+                                *t = $fma(*t, x, y);
+                            }
+                        }
+                    }
+                }
+            }
+            for (i, t) in t.iter().enumerate() {
+                for (j, &t) in t.iter().enumerate() {
+                    // SAFETY: as above.
+                    unsafe { $store(r.add((i * V + j) * $lanes), t) };
+                }
+            }
+        }
+    };
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
@@ -267,31 +324,7 @@ mod x86 {
                     // SAFETY: columns `16b..16b + 16` of a row of `a`.
                     *r = unsafe { _mm512_loadu_ps(a.data.as_ptr().add(o)) };
                 }
-                let mut t = r;
-                for i in 0..8 {
-                    t[2 * i] = _mm512_unpacklo_ps(r[2 * i], r[2 * i + 1]);
-                    t[2 * i + 1] = _mm512_unpackhi_ps(r[2 * i], r[2 * i + 1]);
-                }
-                for i in 0..4 {
-                    let q = [t[4 * i], t[4 * i + 1], t[4 * i + 2], t[4 * i + 3]]
-                        .map(|v| _mm512_castps_pd(v));
-                    r[4 * i] = _mm512_castpd_ps(_mm512_unpacklo_pd(q[0], q[2]));
-                    r[4 * i + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(q[0], q[2]));
-                    r[4 * i + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(q[1], q[3]));
-                    r[4 * i + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(q[1], q[3]));
-                }
-                for i in 0..4 {
-                    t[i] = _mm512_shuffle_f32x4::<0x88>(r[i], r[4 + i]);
-                    t[4 + i] = _mm512_shuffle_f32x4::<0xdd>(r[i], r[4 + i]);
-                    t[8 + i] = _mm512_shuffle_f32x4::<0x88>(r[8 + i], r[12 + i]);
-                    t[12 + i] = _mm512_shuffle_f32x4::<0xdd>(r[8 + i], r[12 + i]);
-                }
-                for i in 0..4 {
-                    r[i] = _mm512_shuffle_f32x4::<0x88>(t[i], t[8 + i]);
-                    r[4 + i] = _mm512_shuffle_f32x4::<0x88>(t[4 + i], t[12 + i]);
-                    r[8 + i] = _mm512_shuffle_f32x4::<0xdd>(t[i], t[8 + i]);
-                    r[12 + i] = _mm512_shuffle_f32x4::<0xdd>(t[4 + i], t[12 + i]);
-                }
+                let r = turned(r);
                 for (i, &r) in r.iter().enumerate() {
                     // SAFETY: lanes `r0..r0 + lanes`, below `mr`, of step
                     // `16b + i`; the mask leaves out the rest.
@@ -359,6 +392,81 @@ mod x86 {
         blocks * 8
     }
 
+    /// The columns of the matrix whose rows are `r`.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn turned(mut r: [__m512; 16]) -> [__m512; 16] {
+        let mut t = r;
+        for i in 0..8 {
+            t[2 * i] = _mm512_unpacklo_ps(r[2 * i], r[2 * i + 1]);
+            t[2 * i + 1] = _mm512_unpackhi_ps(r[2 * i], r[2 * i + 1]);
+        }
+        for i in 0..4 {
+            let q =
+                [t[4 * i], t[4 * i + 1], t[4 * i + 2], t[4 * i + 3]].map(|v| _mm512_castps_pd(v));
+            r[4 * i] = _mm512_castpd_ps(_mm512_unpacklo_pd(q[0], q[2]));
+            r[4 * i + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(q[0], q[2]));
+            r[4 * i + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(q[1], q[3]));
+            r[4 * i + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(q[1], q[3]));
+        }
+        for i in 0..4 {
+            t[i] = _mm512_shuffle_f32x4::<0x88>(r[i], r[4 + i]);
+            t[4 + i] = _mm512_shuffle_f32x4::<0xdd>(r[i], r[4 + i]);
+            t[8 + i] = _mm512_shuffle_f32x4::<0x88>(r[8 + i], r[12 + i]);
+            t[12 + i] = _mm512_shuffle_f32x4::<0xdd>(r[8 + i], r[12 + i]);
+        }
+        for i in 0..4 {
+            r[i] = _mm512_shuffle_f32x4::<0x88>(t[i], t[8 + i]);
+            r[4 + i] = _mm512_shuffle_f32x4::<0x88>(t[4 + i], t[12 + i]);
+            r[8 + i] = _mm512_shuffle_f32x4::<0xdd>(t[i], t[8 + i]);
+            r[12 + i] = _mm512_shuffle_f32x4::<0xdd>(t[4 + i], t[12 + i]);
+        }
+        r
+    }
+
+    stream_kernel!(stream_avx512, "avx512f", 14 of 16, _mm512_setzero_ps(), _mm512_loadu_ps, _mm512_set1_ps,
+        |r, x, y| _mm512_fmadd_ps(x, y, r), _mm512_storeu_ps, soon);
+    stream_kernel!(stream_avx2, "avx2,fma", 6 of 8, _mm256_setzero_ps(), _mm256_loadu_ps, _mm256_set1_ps,
+        |r, x, y| _mm256_fmadd_ps(x, y, r), _mm256_storeu_ps, soon);
+
+    /// Writes the first `cols` of 14 rows `r` of 16 as columns to `rows`
+    /// rows at `c`, `ldc` apart, or adds them.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have the feature, `r` must hold those rows, `step`
+    /// elements apart, and `c` be valid for the rows; at most 16 rows and 14
+    /// columns.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn put16(
+        r: *const f32,
+        step: usize,
+        c: *mut f32,
+        ldc: usize,
+        [rows, cols]: [usize; 2],
+        acc: bool,
+    ) {
+        let mut v = [_mm512_setzero_ps(); 16];
+        for (i, v) in v.iter_mut().enumerate().take(cols) {
+            // SAFETY: the caller's contract.
+            *v = unsafe { _mm512_loadu_ps(r.add(i * step)) };
+        }
+        let keep: __mmask16 = (1 << cols) - 1;
+        for (i, &v) in turned(v).iter().enumerate().take(rows) {
+            // SAFETY: the caller's contract; the mask leaves out columns past
+            // the last.
+            unsafe {
+                let o = c.add(i * ldc);
+                let v = if acc {
+                    _mm512_add_ps(_mm512_maskz_loadu_ps(keep, o), v)
+                } else {
+                    v
+                };
+                _mm512_mask_storeu_ps(o, keep, v);
+            }
+        }
+    }
+
     /// The sums of the lanes of each, the high half onto the low one until
     /// one is left.
     #[inline]
@@ -391,10 +499,18 @@ mod x86 {
         sums8(h)
     }
 
+    /// Asks for the memory `ahead` elements after `p`, which need not be any.
+    #[inline(always)]
+    fn soon(p: *const f32, ahead: usize) {
+        // SAFETY: a prefetch reads nothing and never faults.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(ahead).cast()) };
+    }
+
     /// The products of each `y`, in turn, with each `x`, over the length
-    /// of the first `x`, which all have.
+    /// of the first `x`, which all have. Asks for what lies `ahead` elements
+    /// after the `y`, unless that is 0.
     #[target_feature(enable = "avx512f,avx2,fma")]
-    pub(super) fn dots16(x: [&[f32]; 4], y: [&[f32]; 4]) -> [[f32; 4]; 4] {
+    pub(super) fn dots16(x: [&[f32]; 4], y: [&[f32]; 4], ahead: usize) -> [[f32; 4]; 4] {
         let n = x[0].len();
         let (x, y) = (x.map(|x| &x[..n]), y.map(|y| &y[..n]));
         let mut r = [[_mm512_setzero_ps(); 4]; 4];
@@ -408,6 +524,9 @@ mod x86 {
         // SAFETY: `at + 16` is at most the length of every slice.
         let load = |s: &[f32], at: usize| unsafe { _mm512_loadu_ps(s.as_ptr().add(at)) };
         for p in 0..n / 16 {
+            if ahead > 0 {
+                y.iter().for_each(|y| soon(y[16 * p..].as_ptr(), ahead));
+            }
             step(x.map(|x| load(x, 16 * p)), y.map(|y| load(y, 16 * p)));
         }
         let at = n / 16 * 16;
@@ -425,14 +544,19 @@ mod x86 {
     macro_rules! dots {
         ($name:ident, $feat:literal, $lanes:literal, $zero:expr, $load:path, $fma:path, $add:path, $sum:path) => {
             /// `x` times each `y`, over `x`'s length, which every `y` has.
+            /// Asks for what lies `ahead` elements after the `y`, unless
+            /// that is 0.
             #[target_feature(enable = $feat)]
-            pub(super) fn $name(x: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
+            pub(super) fn $name(x: &[f32], y: [&[f32]; 4], ahead: usize) -> [f32; 4] {
                 let y = y.map(|y| &y[..x.len()]);
                 let mut r = [[$zero; 2]; 4];
                 let steps = x.len() / (2 * $lanes);
                 for p in 0..steps {
                     for h in 0..2 {
                         let at = (2 * p + h) * $lanes;
+                        if ahead > 0 {
+                            y.iter().for_each(|y| soon(y[at..].as_ptr(), ahead));
+                        }
                         // SAFETY: `at + lanes` is at most the length of `x`
                         // and of every `y`.
                         unsafe {
@@ -501,7 +625,7 @@ mod x86 {
     );
 }
 #[cfg(target_arch = "x86_64")]
-use x86::{dots_avx2, dots_avx512, tile_avx2, tile_avx512};
+use x86::{dots_avx2, dots_avx512, stream_avx2, stream_avx512, tile_avx2, tile_avx512};
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
@@ -631,8 +755,17 @@ impl Out {
 const TASK: usize = 1 << 18;
 /// The most rows computed one by one.
 const FEW: usize = 4;
-/// The most rows, or columns, computed as dot products.
-const DOTS: usize = 8;
+/// The most rows computed as dot products, and the most, past those, for
+/// which it takes less time to read the other matrix where it lies than to
+/// pack it.
+const DOTS: usize = 10;
+#[cfg(target_arch = "x86_64")]
+const LOW: usize = 160;
+/// Multiply-adds worth a task where a matrix streams from memory once for
+/// few rows, so that each takes longer.
+const STREAM: usize = 1 << 16;
+/// The steps of dot products between which rows stay in the first cache.
+const DEEP: usize = 1024;
 /// The most multiply-adds computed without packing.
 const SMALL: usize = 1 << 12;
 
@@ -681,32 +814,18 @@ pub(crate) fn gemm(
         looma::current_num_threads().min(work / TASK).max(1)
     };
     if m <= DOTS && a.cs == 1 && b.rs == 1 && k >= 16 {
-        let out = Out(c.as_mut_ptr());
-        // Groups of four columns stream together, and stay in cache for
-        // every row of `a`.
-        let groups = n.div_ceil(4);
-        let tasks = if threads > 1 {
-            groups.min(threads * 4)
-        } else {
+        let threads = if serial {
             1
+        } else {
+            looma::current_num_threads().min(work / STREAM).max(1)
         };
-        return each(0, tasks, &|t| {
-            for g in crate::ml::par::block_range(t, groups, tasks) {
-                let cols = 4.min(n - 4 * g);
-                let y: [&[f32]; 4] =
-                    std::array::from_fn(|j| &b.data[b.from(0, 4 * g + j.min(cols - 1)).off..][..k]);
-                for i in 0..m {
-                    let d = dots(&a.data[a.from(i, 0).off..][..k], y);
-                    for (j, &d) in d.iter().enumerate().take(cols) {
-                        let o = out.at(i * ldc + 4 * g + j);
-                        // SAFETY: `gemm` checked that the output holds row
-                        // `i` and this column, which no other task has.
-                        unsafe { *o = if acc { *o + d } else { d } };
-                    }
-                }
-            }
-            Ok(())
-        });
+        return by_dots(a, b, Out(c.as_mut_ptr()), ldc, [m, k, n], acc, threads);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if m <= LOW && b.rs == 1 && b.cs > 0 && k >= 16 && streams() {
+        let wide = std::arch::is_x86_feature_detected!("avx512f");
+        let out = Out(c.as_mut_ptr());
+        return by_rows(wide, a, b, out, ldc, [m, k, n], acc, threads);
     }
     if m <= FEW || work <= SMALL {
         // Too few rows to pay for packing `b`.
@@ -773,6 +892,297 @@ pub(crate) fn gemm(
         }
     }
     Ok(())
+}
+
+/// [`gemm`] of rows of `a` with columns of `b` whose elements are adjacent,
+/// by dot products, without packing: `b` streams from memory once.
+fn by_dots(
+    a: Mat<'_>,
+    b: Mat<'_>,
+    out: Out,
+    ldc: usize,
+    [m, k, n]: [usize; 3],
+    acc: bool,
+    threads: usize,
+) -> Result<()> {
+    // Groups of four columns stream together, and stay in cache for every
+    // row of `a`.
+    let groups = n.div_ceil(4);
+    let tasks = if threads > 1 {
+        groups.min(threads * 4)
+    } else {
+        1
+    };
+    each(0, tasks, &|t| {
+        for g in crate::ml::par::block_range(t, groups, tasks) {
+            let cols = 4.min(n - 4 * g);
+            for p in (0..k).step_by(DEEP) {
+                let len = DEEP.min(k - p);
+                let x = |i: usize| &a.data[a.from(i, p).off..][..len];
+                let y: [&[f32]; 4] = std::array::from_fn(|j| {
+                    &b.data[b.from(p, 4 * g + j.min(cols - 1)).off..][..len]
+                });
+                let put = |i: usize, j: usize, d: f32| {
+                    let o = out.at(i * ldc + 4 * g + j);
+                    // SAFETY: `gemm` checked that the output holds row `i`
+                    // and this column, which no other task has.
+                    unsafe { *o = if acc || p > 0 { *o + d } else { d } };
+                };
+                // The first rows ask for the next group on their way.
+                let next = 4 * b.cs.unsigned_abs();
+                let mut i = 0;
+                while i + 4 <= m {
+                    let ahead = if i == 0 { next } else { 0 };
+                    let d = dots4([x(i), x(i + 1), x(i + 2), x(i + 3)], y, ahead);
+                    for (j, d) in d.iter().enumerate().take(cols) {
+                        for (r, &d) in d.iter().enumerate() {
+                            put(i + r, j, d);
+                        }
+                    }
+                    i += 4;
+                }
+                for i in i..m {
+                    let ahead = if i == 0 { next } else { 0 };
+                    let d = dots(x(i), y, ahead);
+                    for (j, &d) in d.iter().enumerate().take(cols) {
+                        put(i, j, d);
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Whether [`by_rows`] can run.
+#[cfg(target_arch = "x86_64")]
+fn streams() -> bool {
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+}
+
+/// The steps that [`by_rows`] takes at once.
+#[cfg(target_arch = "x86_64")]
+const LONG: usize = 384;
+
+/// Rows packed for the kernels of [`by_rows`]: panels of two vectors a step,
+/// the last one of one if that holds the rest.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct Panels {
+    wide: bool,
+    m: usize,
+    /// Elements in a step of all.
+    size: usize,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Panels {
+    fn new(wide: bool, m: usize) -> Self {
+        let half = if wide { 16 } else { 8 };
+        let size = m.next_multiple_of(half);
+        Self { wide, m, size }
+    }
+
+    /// Rows of the other operand in a group, and rows in a panel.
+    fn tile(self) -> (usize, usize) {
+        if self.wide {
+            (14, 32)
+        } else {
+            (6, 16)
+        }
+    }
+
+    /// Packs `kc` steps of the rows of `a`.
+    fn fill(self, dst: &mut [f32], a: Mat<'_>, kc: usize, parallel: bool) {
+        let nr = self.tile().1;
+        let one = |(q, p): (usize, &mut [f32])| {
+            let rows = nr.min(self.m - q * nr);
+            pack(p, a.from(q * nr, 0), rows, kc, p.len() / kc);
+        };
+        if parallel && dst.len() >= 1 << 15 {
+            dst.par_chunks_mut(nr * kc).enumerate().for_each(one);
+        } else {
+            dst.chunks_mut(nr * kc).enumerate().for_each(one);
+        }
+    }
+}
+
+/// [`gemm`] where the elements of each column of `b` are adjacent, as those
+/// of a layer's weights are: packs `a` alone, which is much smaller, and
+/// reads `b` where it lies.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn by_rows(
+    wide: bool,
+    a: Mat<'_>,
+    b: Mat<'_>,
+    out: Out,
+    ldc: usize,
+    [m, k, n]: [usize; 3],
+    acc: bool,
+    threads: usize,
+) -> Result<()> {
+    let panels = Panels::new(wide, m);
+    let (mr, rs) = (panels.tile().0, b.cs.unsigned_abs());
+    let groups = n.div_ceil(mr);
+    let tasks = if threads > 1 {
+        groups.min(threads * 4)
+    } else {
+        1
+    };
+    for k0 in (0..k).step_by(LONG) {
+        let kc = LONG.min(k - k0);
+        let acc = acc || k0 > 0;
+        with_scratch(&PACK_A, panels.size * kc, |ap| {
+            panels.fill(ap, a.from(0, k0), kc, threads > 1);
+            let ap: &[f32] = ap;
+            each(0, tasks, &|t| {
+                for g in crate::ml::par::block_range(t, groups, tasks) {
+                    let j = g * mr;
+                    let cols = mr.min(n - j);
+                    let at = out.at(j);
+                    let w = b.from(k0, j).off;
+                    if cols == mr {
+                        let w = &b.data[w..w + (mr - 1) * rs + kc];
+                        // SAFETY: `gemm` checked that the output holds these
+                        // columns of every row, which no other task has.
+                        unsafe { group(panels, w, rs, ap, kc, at, ldc, cols, acc) };
+                        continue;
+                    }
+                    // Fewer rows than the kernel takes, and nothing after.
+                    with_scratch(&PACK_B, mr * kc, |s| {
+                        s.fill(0.0);
+                        for (r, s) in s.chunks_exact_mut(kc).enumerate().take(cols) {
+                            s.copy_from_slice(&b.data[w + r * rs..][..kc]);
+                        }
+                        // SAFETY: as above.
+                        unsafe { group(panels, s, kc, ap, kc, at, ldc, cols, acc) };
+                    })?;
+                }
+                Ok(())
+            })
+        })??;
+    }
+    Ok(())
+}
+
+/// `out = x · Wᵀ`, `[m, k] · [n, k]ᵀ`, of weights that `decode` writes from
+/// the row given on: a few rows at a time, which stay in the cache. Returns
+/// false, having done nothing, where another way takes less time.
+///
+/// # Errors
+///
+/// [`StatError::InvalidParameter`] without memory for the panels.
+pub(super) fn decoded(
+    x: &[f32],
+    [m, k, n]: [usize; 3],
+    decode: &(impl Fn(usize, &mut [f32]) + Sync),
+    out: &mut [f32],
+) -> Result<bool> {
+    #[cfg(target_arch = "x86_64")]
+    if m > DOTS && k >= 16 && streams() {
+        if x.len() < m * k || out.len() < m * n {
+            return Err(StatError::InvalidParameter(
+                "a matrix does not lie in its memory",
+            ));
+        }
+        let panels = Panels::new(std::arch::is_x86_feature_detected!("avx512f"), m);
+        let mr = panels.tile().0;
+        let (groups, threads) = (n.div_ceil(mr), looma::current_num_threads());
+        let tasks = if threads > 1 && m * k * n > STREAM {
+            groups.min(threads * 4)
+        } else {
+            1
+        };
+        let to = Out(out.as_mut_ptr());
+        with_scratch(&PACK_A, panels.size * k, |ap| {
+            for k0 in (0..k).step_by(LONG) {
+                let kc = LONG.min(k - k0);
+                let part = &mut ap[panels.size * k0..panels.size * (k0 + kc)];
+                panels.fill(part, Mat::rows(x, k).from(0, k0), kc, tasks > 1);
+            }
+            let ap: &[f32] = ap;
+            each(0, tasks, &|t| {
+                for g in crate::ml::par::block_range(t, groups, tasks) {
+                    let j = g * mr;
+                    let cols = mr.min(n - j);
+                    with_scratch(&PACK_B, mr * k, |w| {
+                        decode(j, &mut w[..cols * k]);
+                        w[cols * k..].fill(0.0);
+                        for k0 in (0..k).step_by(LONG) {
+                            let kc = LONG.min(k - k0);
+                            let part = &ap[panels.size * k0..panels.size * (k0 + kc)];
+                            // SAFETY: the output holds these columns of every
+                            // row, which no other task has.
+                            unsafe {
+                                group(panels, &w[k0..], k, part, kc, to.at(j), n, cols, k0 > 0);
+                            }
+                        }
+                    })?;
+                }
+                Ok(())
+            })
+        })??;
+        return Ok(true);
+    }
+    let _ = (x, m, k, n, decode, out);
+    Ok(false)
+}
+
+/// The products of a group of rows of `w`, `rs` elements apart, with every
+/// panel of `ap`, `kc` steps of each, as `cols` columns of the output at `c`.
+///
+/// # Safety
+///
+/// `c` must be valid for as many rows as are packed, `ldc` elements apart,
+/// of `cols` elements each, which no other thread touches.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn group(
+    panels: Panels,
+    w: &[f32],
+    rs: usize,
+    ap: &[f32],
+    kc: usize,
+    c: *mut f32,
+    ldc: usize,
+    cols: usize,
+    acc: bool,
+) {
+    let ((mr, nr), wide) = (panels.tile(), panels.wide);
+    let mut tmp = [Line([0.0; 16]); 28];
+    let r = tmp.as_mut_ptr().cast::<f32>();
+    let w = &w[..(mr - 1) * rs + kc];
+    for (q, x) in ap[..panels.size * kc].chunks(nr * kc).enumerate() {
+        let (i, step, next) = (q * nr, x.len() / kc, q == 0);
+        let rows = step.min(panels.m - i);
+        let (w, x) = (w.as_ptr(), x.as_ptr());
+        // SAFETY: `streams` found the CPU's features, and who made `panels`
+        // those of AVX-512. `w` holds the kernel's rows and `x` a panel of
+        // one or two vectors a step, by the slices above; `tmp` holds the
+        // largest tile. The rows and columns of `c` are the caller's.
+        unsafe {
+            match (wide, step == nr) {
+                (true, true) => stream_avx512::<2>(kc, w, rs, x, r, next),
+                (true, false) => stream_avx512::<1>(kc, w, rs, x, r, next),
+                (false, true) => stream_avx2::<2>(kc, w, rs, x, r, next),
+                (false, false) => stream_avx2::<1>(kc, w, rs, x, r, next),
+            }
+            if wide {
+                for v in (0..rows).step_by(16) {
+                    let at = c.wrapping_add((i + v) * ldc);
+                    x86::put16(r.add(v), step, at, ldc, [16.min(rows - v), cols], acc);
+                }
+                continue;
+            }
+            for h in 0..rows {
+                for j in 0..cols {
+                    let (o, d) = (c.wrapping_add((i + h) * ldc + j), *r.add(j * step + h));
+                    *o = if acc { *o + d } else { d };
+                }
+            }
+        }
+    }
 }
 
 /// Runs tasks `lo..hi` on the pool.
@@ -862,36 +1272,38 @@ pub(super) fn tile(
     }
 }
 
-/// `x` times each `y`.
+/// `x` times each `y`. What lies `ahead` elements after those, unless that
+/// is 0, comes next.
 #[inline]
-pub(super) fn dots(x: &[f32], y: [&[f32]; 4]) -> [f32; 4] {
+pub(super) fn dots(x: &[f32], y: [&[f32]; 4], ahead: usize) -> [f32; 4] {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
             // SAFETY: the CPU has the features.
-            return unsafe { dots_avx512(x, y) };
+            return unsafe { dots_avx512(x, y, ahead) };
         }
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: the CPU has the features.
-            return unsafe { dots_avx2(x, y) };
+            return unsafe { dots_avx2(x, y, ahead) };
         }
     }
+    let _ = ahead;
     y.map(|y| super::kernels::dot(x, y))
 }
 
-/// The products of each `y`, in turn, with each `x`.
+/// The products of each `y`, in turn, with each `x`: see [`dots`].
 #[inline]
-pub(super) fn dots4(x: [&[f32]; 4], y: [&[f32]; 4]) -> [[f32; 4]; 4] {
+pub(super) fn dots4(x: [&[f32]; 4], y: [&[f32]; 4], ahead: usize) -> [[f32; 4]; 4] {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx512f")
         && std::arch::is_x86_feature_detected!("avx2")
         && std::arch::is_x86_feature_detected!("fma")
     {
         // SAFETY: the CPU has the features.
-        return unsafe { x86::dots16(x, y) };
+        return unsafe { x86::dots16(x, y, ahead) };
     }
-    let d = x.map(|x| dots(x, y));
+    let d = x.map(|x| dots(x, y, ahead));
     std::array::from_fn(|r| std::array::from_fn(|i| d[i][r]))
 }
 
@@ -1112,6 +1524,73 @@ mod tests {
                             assert_eq!(c[i * ldc + j], want);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Every way to multiply by columns of adjacent elements.
+    #[test]
+    fn weights_are_read_where_they_lie() {
+        let mut rng = Rng::seed_from_u64(3);
+        let mut draw = |n: usize| -> Vec<f32> {
+            // Whole numbers, whose sums are exact in any order.
+            (0..n)
+                .map(|_| (rng.next_f64() * 17.0).floor() as f32 - 8.0)
+                .collect()
+        };
+        for (k, n) in [(16, 1), (17, 5), (400, 29), (1100, 30), (64, 100)] {
+            let gap = k + 3;
+            let w = draw(gap * n + 7);
+            for m in [1, 3, 5, 11, 16, 17, 33, 50, 65] {
+                let x = draw(m * k);
+                let b = Mat {
+                    data: &w,
+                    off: 7,
+                    rs: 1,
+                    cs: gap.cast_signed(),
+                };
+                let ldc = n + 2;
+                for acc in [false, true] {
+                    let start = vec![2.0f32; m * ldc];
+                    let mut want = start.clone();
+                    for i in 0..m {
+                        for j in 0..n {
+                            let y = &w[7 + j * gap..][..k];
+                            let s: f32 = x[i * k..][..k].iter().zip(y).map(|(a, b)| a * b).sum();
+                            want[i * ldc + j] = if acc { 2.0 + s } else { s };
+                        }
+                    }
+                    let a = Mat::rows(&x, k);
+                    let mut c = start.clone();
+                    gemm(a, b, &mut c, ldc, [m, k, n], acc, false).unwrap();
+                    assert!(c == want, "{m} {k} {n}");
+                    let mut c = start.clone();
+                    by_dots(a, b, Out(c.as_mut_ptr()), ldc, [m, k, n], acc, 4).unwrap();
+                    assert!(c == want, "dots {m} {k} {n}");
+                    #[cfg(target_arch = "x86_64")]
+                    for wide in [false, true] {
+                        if streams() && (!wide || std::arch::is_x86_feature_detected!("avx512f")) {
+                            for threads in [1, 4] {
+                                let mut c = start.clone();
+                                let out = Out(c.as_mut_ptr());
+                                by_rows(wide, a, b, out, ldc, [m, k, n], acc, threads).unwrap();
+                                assert!(c == want, "{wide} {m} {k} {n}");
+                            }
+                        }
+                    }
+                }
+                let tight: Vec<f32> = (0..n)
+                    .flat_map(|j| w[7 + j * gap..][..k].to_vec())
+                    .collect();
+                let decode =
+                    |r: usize, y: &mut [f32]| y.copy_from_slice(&tight[r * k..][..y.len()]);
+                let mut c = vec![0.0f32; m * n];
+                if decoded(&x, [m, k, n], &decode, &mut c).unwrap() {
+                    let mut want = vec![0.0f32; m * n];
+                    let b = Mat::rows(&tight, k).t();
+                    gemm(Mat::rows(&x, k), b, &mut want, n, [m, k, n], false, true).unwrap();
+                    assert!(c == want, "decoded {m} {k} {n}");
                 }
             }
         }

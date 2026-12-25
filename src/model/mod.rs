@@ -29,6 +29,7 @@
 //! Results of narrower integers wrap at their own width.
 
 mod load;
+pub(crate) mod parts;
 mod run;
 mod stdlib;
 mod weights;

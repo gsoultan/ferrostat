@@ -2,7 +2,8 @@
 //! ResNet-18/34/50, MobileNetV2, the Vision Transformer and U-Net, with
 //! torchvision's shapes and parameter counts; boxes, IoU, non-maximum
 //! suppression, GIoU loss and mean average precision; a CenterNet-style
-//! object detector; and mean IoU for segmentation.
+//! object detector; mean IoU for segmentation; and, read from files, CLIP and
+//! a vision-language model that answers questions about pictures.
 //!
 //! Pictures are `[n, channels, height, width]` tensors. Every model is a
 //! [`Module`] whose output is `[n, classes]` logits, and a [`Model`] whose
@@ -10,10 +11,18 @@
 //! learning.
 
 pub mod boxes;
+mod clip;
 pub mod detect;
+mod image;
+mod vlm;
 
 pub use boxes::{average_precision, giou_loss, iou, mean_iou, nms, BBox, Detection};
+pub use clip::{Clip, ClipConfig, Tower};
 pub use detect::{Backbone, DetectionTargets, Detector, ResNetMaps, TinyBackbone, DETECTOR_STRIDE};
+pub use image::Image;
+pub use vlm::{
+    field_examples, field_question, Example, Lesson, TextCodec, Vlm, VlmConfig, VlmTraining,
+};
 
 use crate::error::{Result, StatError};
 use crate::nn::{

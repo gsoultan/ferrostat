@@ -738,7 +738,7 @@ fn convolve(cv: &Conv, x: &[f32], w: &[f32], flip: bool, out: &mut [f32]) -> Res
         return Ok(());
     }
     if cv.winograd() {
-        return winograd::forward(cv, x, w, flip, out);
+        return winograd::forward(kern(), cv, x, w, flip, out);
     }
     let g = kern();
     let (taps, oo) = (cv.taps(), cv.positions());
@@ -935,7 +935,7 @@ pub(crate) fn weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> 
         return Ok(());
     }
     if cv.winograd() {
-        return winograd::weight_grad(cv, x, dy, out);
+        return winograd::weight_grad(kern(), cv, x, dy, out);
     }
     let g = kern();
     let (oo, ck, img) = (cv.positions(), cv.c * cv.taps(), cv.c * cv.image());
@@ -1038,7 +1038,7 @@ fn narrow_weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> Resu
                                         let r = 4 * q + i.min(row.len() - 1);
                                         &t[r * len..][..len]
                                     });
-                                    for (o, v) in row.iter_mut().zip(dots(d, y)) {
+                                    for (o, v) in row.iter_mut().zip(dots(d, y, 0)) {
                                         *o += v;
                                     }
                                 }
@@ -1159,6 +1159,21 @@ mod tests {
         assert!(y0 == y1, "forward {cv:?}");
         assert!(x0 == x1, "image {cv:?}");
         assert!(w0 == w1, "weights {cv:?}");
+        // The kernel of CPUs without vectors, whose panels are narrower.
+        let g = &super::super::gemm::PORTABLE;
+        if cv.winograd() {
+            y1.fill(f32::NAN);
+            w1.fill(f32::NAN);
+            winograd::forward(g, cv, &x, &w, false, &mut y1).unwrap();
+            winograd::weight_grad(g, cv, &x, &dy, &mut w1).unwrap();
+            assert!(y0 == y1, "portable forward {cv:?}");
+            assert!(w0 == w1, "portable weights {cv:?}");
+        }
+        if let Some(r) = cv.reversed().filter(Conv::winograd) {
+            x1.fill(f32::NAN);
+            winograd::forward(g, &r, &dy, &w, true, &mut x1).unwrap();
+            assert!(x0 == x1, "portable image {cv:?}");
+        }
     }
 
     #[test]
@@ -1195,9 +1210,10 @@ mod tests {
                 let span = cv.dil[d] * (cv.k[d] - 1) + 1;
                 let most = if dims == 3 { 7 } else { 24 };
                 cv.i[d] = span.saturating_sub(2 * cv.pad[d]).max(1) + r(most);
-                // Padding after the image need not equal that before it.
-                let after = if case % 3 == 1 { r(3) } else { cv.pad[d] };
-                cv.o[d] = (cv.i[d] + cv.pad[d] + after).saturating_sub(span) / cv.stride[d] + 1;
+                // The padding after the image need not be that before it.
+                let after = if r(2) == 0 { cv.pad[d] } else { 2 * r(3) };
+                let room = (cv.i[d] + cv.pad[d] + after).max(span) - span;
+                cv.o[d] = room / cv.stride[d] + 1;
             }
             check(&cv, &mut rng);
         }
@@ -1288,9 +1304,8 @@ mod tests {
                 cv.pad[d] = r(cv.k[d] / 2 + 1);
                 let span = cv.dil[d] * (cv.k[d] - 1) + 1;
                 cv.i[d] = span + r(9);
-                // Padding after the image need not equal that before it.
-                let after = if case % 3 == 1 { r(3) } else { cv.pad[d] };
-                cv.o[d] = (cv.i[d] + cv.pad[d] + after).saturating_sub(span) / cv.stride[d] + 1;
+                let after = if r(2) == 0 { cv.pad[d] } else { r(span) };
+                cv.o[d] = (cv.i[d] + cv.pad[d] + after - span) / cv.stride[d] + 1;
             }
             // The squares side by side have kernels of their own.
             let square = case % 3 == 0;

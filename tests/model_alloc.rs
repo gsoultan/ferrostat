@@ -137,3 +137,76 @@ fn settles(name: &str, mut f: impl FnMut()) {
     }
     assert_eq!(last, 0, "{name}");
 }
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(format!("{name}.mim"))
+}
+
+#[test]
+fn encoders_allocate_nothing_once_warm() {
+    use ferrostat::text::Encoder;
+    let texts = [
+        "Where is my order?",
+        "the package",
+        "ships in 2 days, naïve café",
+    ];
+    for name in ["bert", "nomic", "xlmr"] {
+        let mut m = Encoder::open(fixture(&format!("embed/{name}"))).unwrap();
+        let mut out = Vec::new();
+        settles(name, || m.embed_into(&texts, "", &mut out).unwrap());
+    }
+}
+
+#[test]
+fn seeing_and_hearing_allocate_nothing_once_warm() {
+    use ferrostat::audio::Whisper;
+    use ferrostat::vision::{Clip, Image};
+    let mut m = Clip::open(fixture("vision/clip")).unwrap();
+    let rgb: Vec<u8> = (0..3 * 90 * 70).map(|i| (i * 7 % 256) as u8).collect();
+    let img = Image::new(&rgb, 90, 70).unwrap();
+    let (mut a, mut b, mut p) = (Vec::new(), Vec::new(), Vec::new());
+    settles("clip", || {
+        m.embed_images_into(&[img, img], &mut a).unwrap();
+        m.embed_texts_into(&["cat a", "dog"], &mut b).unwrap();
+        m.scores_into(&a, &b, &mut p).unwrap();
+    });
+    let mut m = Whisper::open(fixture("speech/whisper")).unwrap();
+    let sound: Vec<f32> = (0..16000).map(|i| ((i * i % 911) as f32).sin()).collect();
+    settles("whisper", || {
+        m.hear(&sound).unwrap();
+        m.feed(&[1, 2, 3]).unwrap();
+        for _ in 0..4 {
+            m.feed(&[5]).unwrap();
+        }
+    });
+}
+
+#[test]
+fn asking_about_a_picture_allocates_nothing_once_warm() {
+    use ferrostat::llm::Pretrained;
+    use ferrostat::vision::{Clip, Image, TextCodec, Vlm};
+    struct Bytes;
+    impl TextCodec for Bytes {
+        fn encode_into(&self, text: &str, out: &mut Vec<u32>) {
+            out.extend(text.bytes().map(|b| u32::from(b) + 1));
+        }
+        fn decode_into(&self, ids: &[u32], out: &mut String) {
+            out.extend(ids.iter().map(|&i| char::from((i % 128) as u8)));
+        }
+    }
+    let clip = Clip::open(fixture("vision/clip")).unwrap();
+    let lm = Pretrained::open(fixture("llm/llama-exact")).unwrap();
+    let mut m = Vlm::open(fixture("vlm/projector"), clip, lm, Bytes).unwrap();
+    let rgb: Vec<u8> = (0..3 * 90 * 70).map(|i| (i * 7 % 256) as u8).collect();
+    let img = Image::new(&rgb, 90, 70).unwrap();
+    let (mut seen, mut said) = (Vec::new(), String::new());
+    settles("vlm", || {
+        m.see_into(&img, &mut seen).unwrap();
+        said.clear();
+        for question in ["What is it?", "Who sent the invoice?"] {
+            m.ask_into(&seen, question, &mut said).unwrap();
+        }
+    });
+}

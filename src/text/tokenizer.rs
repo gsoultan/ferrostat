@@ -21,7 +21,7 @@ pub const MASK: &str = "[MASK]";
 /// The prefix of a word piece that continues a word.
 const PIECE: &str = "##";
 
-fn in_ranges(table: &[(u32, u32)], c: char) -> bool {
+pub(super) fn in_ranges(table: &[(u32, u32)], c: char) -> bool {
     let c = c as u32;
     table
         .binary_search_by(|&(a, b)| {
@@ -443,6 +443,36 @@ impl Tokenizer {
         Ok(())
     }
 
+    /// Calls `emit` with the first `most` ids of `s`'s tokens.
+    pub(crate) fn each_id(&self, s: &str, most: usize, emit: &mut impl FnMut(u32)) {
+        if most == 0 {
+            return;
+        }
+        SCRATCH.with(|sc| {
+            let mut guard = sc.try_borrow_mut();
+            let mut local = Scratch::default();
+            let sc: &mut Scratch = match guard.as_deref_mut() {
+                Ok(g) => g,
+                Err(_) => &mut local,
+            };
+            let Scratch {
+                word,
+                norm,
+                piece,
+                ids,
+            } = sc;
+            let mut left = most;
+            self.scan(s, word, norm, &mut |x| {
+                self.pieces(x, piece, ids);
+                for &i in ids.iter().take(left) {
+                    emit(i);
+                }
+                left -= ids.len().min(left);
+                left > 0
+            });
+        });
+    }
+
     /// Writes one encoded row (`[CLS]`, ids, `[SEP]`, padding) to `row`.
     fn fill(&self, s: &str, row: &mut [u32]) {
         let length = row.len();
@@ -452,33 +482,10 @@ impl Tokenizer {
         row.fill(self.pad);
         row[0] = self.cls;
         let mut n = 1;
-        if length > 2 {
-            SCRATCH.with(|sc| {
-                let mut guard = sc.try_borrow_mut();
-                let mut local = Scratch::default();
-                let sc: &mut Scratch = match guard.as_deref_mut() {
-                    Ok(g) => g,
-                    Err(_) => &mut local,
-                };
-                let Scratch {
-                    word,
-                    norm,
-                    piece,
-                    ids,
-                } = sc;
-                self.scan(s, word, norm, &mut |x| {
-                    self.pieces(x, piece, ids);
-                    for &i in ids.iter() {
-                        if n + 1 >= length {
-                            return false;
-                        }
-                        row[n] = i;
-                        n += 1;
-                    }
-                    n + 1 < length
-                });
-            });
-        }
+        self.each_id(s, length.saturating_sub(2), &mut |i| {
+            row[n] = i;
+            n += 1;
+        });
         if let Some(e) = row.get_mut(n) {
             *e = self.sep;
         }

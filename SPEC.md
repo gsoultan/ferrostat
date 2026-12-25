@@ -168,6 +168,7 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Text: BERT's WordPiece tokenizer (matches Hugging Face), vocabulary building, BERT encoder and classifier with padding masks.
 - [x] Training loop with checkpoints, replicas and memory budgets, and data streams from memory, CSV, Parquet and IDX files, compressed or not (mimir's `nn.Fit` and `data`).
 - [x] Model files: every operation and composite of `.mim`, weights by name, and language models (Llama, Qwen 2/3, Gemma 2/3, Phi 3) that generate, score, fine-tune with LoRA, merge, quantize and save.
+- [x] Networks of `.mim` files: encoders for search and re-rankers (BERT, Nomic BERT, XLM-RoBERTa), CLIP, Whisper, and a vision-language model of CLIP and a language model, with training of its projector and of LoRA pairs.
 - [ ] Engine, later (mimir engine port): GGUF import, GPU backends.
 - [x] AutoML: search over boosted trees, forests, linear models, SVMs, k-NN and naive Bayes by cross-validated log loss or RMSE (held-out fifth past 20 000 rows), with greedy ensemble selection (Caruana et al. 2004).
 - [x] Multi-core fitting and prediction on looma.

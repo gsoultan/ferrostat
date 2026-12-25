@@ -12,7 +12,7 @@
 //! ```
 
 use super::{
-    add_parts, block_range, each, kern, pack, parts, split_parts, tasks, tile, with_scratch, Conv,
+    add_parts, block_range, each, pack, parts, split_parts, tasks, tile, with_scratch, Conv,
     Failed, Kern, Mat, Out, Result, PACK_A, PACK_B,
 };
 use looma::prelude::*;
@@ -283,13 +283,18 @@ fn halves_of<S: Simd>(x: &[f32], rs: usize, at: usize) -> [S::V; 4] {
 
 /// Where transformed tiles go: element `(ch, s)` of matrix `ξ` at
 /// `ξ·xs + s/nr·pan + ch·nr + s%nr`. Rows may be overwritten past their
-/// end by a vector, so channels are written in order, and panels are a
-/// channel longer than they need to be.
+/// end by a vector, so channels are written in order, and panels are
+/// [`spare`] channels longer than they need to be.
 #[derive(Clone, Copy)]
 struct Lay {
     xs: usize,
     nr: usize,
     pan: usize,
+}
+
+/// Channels of `nr` elements that hold what a vector writes past the last.
+fn spare(nr: usize) -> usize {
+    (L - 1).div_ceil(nr)
 }
 
 simd! {
@@ -489,8 +494,14 @@ impl Blocks {
 
 /// The convolution, or with `flip` one of weights stored `[g, c, m, k]`,
 /// their windows reversed.
-pub(super) fn forward(cv: &Conv, x: &[f32], w: &[f32], flip: bool, out: &mut [f32]) -> Result<()> {
-    let g = kern();
+pub(super) fn forward(
+    g: &Kern,
+    cv: &Conv,
+    x: &[f32],
+    w: &[f32],
+    flip: bool,
+    out: &mut [f32],
+) -> Result<()> {
     let panels = cv.m.div_ceil(g.mr);
     // Matrix ξ of a group, as panels of `mr` output channels.
     let us = panels * cv.c * g.mr + SKEW;
@@ -512,7 +523,7 @@ pub(super) fn forward(cv: &Conv, x: &[f32], w: &[f32], flip: bool, out: &mut [f3
             let (blk, grp, q) = (t / across / cv.g, t / across % cv.g, t % across);
             let p = block_range(q, panels, across);
             let slots = (b.most() * b.tw).next_multiple_of(g.nr);
-            let xs = slots / g.nr * (g.kc.min(cv.c) + 1) * g.nr + SKEW;
+            let xs = slots / g.nr * (g.kc.min(cv.c) + spare(g.nr)) * g.nr + SKEW;
             let chans = p.len() * g.mr;
             let ms = chans * slots + SKEW;
             let nt = temporary(b.most(), b.tw);
@@ -595,7 +606,7 @@ fn block(
         let lay = Lay {
             xs,
             nr: g.nr,
-            pan: (kc + 1) * g.nr,
+            pan: (kc + spare(g.nr)) * g.nr,
         };
         // Channel by channel, as `Lay` asks.
         for c in 0..kc {
@@ -733,8 +744,13 @@ impl Planes<'_> {
     }
 }
 
-pub(super) fn weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> Result<()> {
-    let g = kern();
+pub(super) fn weight_grad(
+    g: &Kern,
+    cv: &Conv,
+    x: &[f32],
+    dy: &[f32],
+    out: &mut [f32],
+) -> Result<()> {
     let (mp, cp) = (cv.m.div_ceil(g.mr), cv.c.div_ceil(g.nr));
     let (cell, line) = (g.mr * g.nr, 16 * mp * g.mr * g.nr);
     // The transformed sums, by group, panel of image channels, matrix and
