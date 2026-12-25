@@ -516,13 +516,9 @@ impl<C: Criterion> Grower<'_, C> {
             } else {
                 match self.raw {
                     Some(x) => {
-                        let below = work.idx[c.start..mid].iter().map(|&i| x[(i as usize, f)]);
-                        let above = work.idx[mid..c.end].iter().map(|&i| x[(i as usize, f)]);
-                        // NaN is neither: max and min skip it.
-                        midpoint(
-                            below.fold(f64::NEG_INFINITY, f64::max),
-                            above.fold(f64::INFINITY, f64::min),
-                        )
+                        let (below, above) =
+                            self.bounds(x, f, &work.idx[c.start..mid], &work.idx[mid..c.end]);
+                        midpoint(below, above)
                     }
                     None => self.bins.cuts[f][split.bin],
                 }
@@ -752,6 +748,37 @@ impl<C: Criterion> Grower<'_, C> {
         work.sampled = sampled;
         c.split = found?;
         Ok(())
+    }
+
+    /// The largest raw value of feature `f` among the `left` rows and the
+    /// smallest among the `right` rows, skipping missing values.
+    ///
+    /// Bin codes rise with the value, so the largest left value lies in
+    /// the highest bin a left row has, and the smallest right value in the
+    /// lowest bin a right row has. One pass over the node's codes (a byte
+    /// each, column-major) finds those two bins, and only the rows in them
+    /// read their raw value, rather than every row of the node.
+    fn bounds(&self, x: &Matrix, f: usize, left: &[u32], right: &[u32]) -> (f64, f64) {
+        let n = self.bins.n;
+        let col = &self.bins.cols[f * n..(f + 1) * n];
+        let miss = self.bins.miss_code(f);
+        let code = |i: u32| col[i as usize] as usize;
+        let lb = left.iter().map(|&i| code(i)).filter(|&c| c != miss).max();
+        let rb = right.iter().map(|&i| code(i)).filter(|&c| c != miss).min();
+        let below = lb.map_or(f64::NEG_INFINITY, |b| {
+            left.iter()
+                .filter(|&&i| code(i) == b)
+                .map(|&i| x[(i as usize, f)])
+                .fold(f64::NEG_INFINITY, f64::max)
+        });
+        let above = rb.map_or(f64::INFINITY, |b| {
+            right
+                .iter()
+                .filter(|&&i| code(i) == b)
+                .map(|&i| x[(i as usize, f)])
+                .fold(f64::INFINITY, f64::min)
+        });
+        (below, above)
     }
 
     /// The best split over `feats`, whose histograms are in `hist`.

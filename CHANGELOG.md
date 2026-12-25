@@ -11,6 +11,11 @@
   held-out accuracy. Categories, missing values, subsampling, early
   stopping and merging work as before; monotone rules still need one tree
   per class.
+- Exact CART thresholds (decision trees and random forests) read raw
+  values only for the rows in the two bins either side of a split, found
+  from the node's bin codes, instead of every row of the node. The trees
+  are the same; a 50-tree forest of depth 12 on 1,000,000 rows of 20
+  columns trains in 3.35 s instead of 5.5 s on 4 cores.
 - Histogram building starts loading each row's statistics and bin codes 16
   rows ahead, and adds blocks of 8, 12 or 16 statistics with AVX2 or
   AVX-512 when the CPU has them.
