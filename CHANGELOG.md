@@ -22,6 +22,15 @@
   rows ahead, and adds blocks of 5 to 16 statistics with AVX2 or
   AVX-512 when the CPU has them.
 
+## Unreleased: convolutions padded only after the image
+
+- A convolution, or an unfolding into windows, whose padding was all after
+  the image (ONNX's `SAME_UPPER` with an even stride) could read numbers
+  left over from an earlier step instead of zeros. Which sizes it hit
+  depended on the CPU: with AVX2 or NEON vectors it changed the output of
+  small image models by a few percent. Both now clear their windows
+  whenever one reaches past the image on any side.
+
 ## Unreleased: model files (mimir engine port, step E5)
 
 - `model` runs `.mim` files, the format of mimir-model: all 33 operations
