@@ -9,8 +9,8 @@ import subprocess
 import modal
 
 image = (
-    modal.Image.from_registry("rust:1-bookworm")
-    .apt_install("git", "curl", "python3", "python3-pip")
+    modal.Image.from_registry("rust:1-bookworm", add_python="3.12")
+    .apt_install("git", "curl")
     .run_commands(
         "curl -fsSL https://go.dev/dl/go1.27.4.linux-amd64.tar.gz | tar -C /usr/local -xz"
     )
