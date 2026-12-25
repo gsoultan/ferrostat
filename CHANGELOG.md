@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased: faster boosted trees for several classes
+
+- `GradientBoostingClassifier::multi_output_tree(true)`: one tree per round
+  whose leaves hold a value for every class (XGBoost's
+  `multi_strategy = "multi_output_tree"`, and how mimir grows them), instead
+  of one tree per class. Each round reads the rows once rather than once per
+  class. On 1,000,000 rows of 20 columns with 3 classes, 100 rounds of
+  depth 6 train in about 6.9 s instead of 12.1 s on 4 cores, at the same
+  held-out accuracy. Categories, missing values, subsampling, early
+  stopping and merging work as before; monotone rules still need one tree
+  per class.
+- Exact CART thresholds (decision trees and random forests) read raw
+  values only for the rows in the two bins either side of a split, found
+  from the node's bin codes, instead of every row of the node. The trees
+  are the same; a 50-tree forest of depth 12 on 1,000,000 rows of 20
+  columns trains in 3.35 s instead of 5.5 s on 4 cores.
+- Multi-output rounds take each row's softmax with one exponential per
+  class, and keep 1 + 2k statistics per row unpadded.
+- Histogram building starts loading each row's statistics and bin codes 16
+  rows ahead, and adds blocks of 5 to 16 statistics with AVX2 or
+  AVX-512 when the CPU has them.
+
+## Unreleased: convolutions padded only after the image
+
+- A convolution, or an unfolding into windows, whose padding was all after
+  the image (ONNX's `SAME_UPPER` with an even stride) could read numbers
+  left over from an earlier step instead of zeros. Which sizes it hit
+  depended on the CPU: with AVX2 or NEON vectors it changed the output of
+  small image models by a few percent. Both now clear their windows
+  whenever one reaches past the image on any side.
+
 ## Unreleased: model files (mimir engine port, step E5)
 
 - `model` runs `.mim` files, the format of mimir-model: all 33 operations

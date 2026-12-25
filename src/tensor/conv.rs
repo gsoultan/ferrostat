@@ -123,6 +123,16 @@ fn product(d: &[usize]) -> Result<usize> {
 }
 
 impl Conv {
+    /// Whether a window reaches past the image on any side: before it, or
+    /// only after it, as an even stride over an odd window can.
+    fn padded(&self) -> bool {
+        (0..3).any(|d| {
+            let last = self.o[d].saturating_sub(1).saturating_mul(self.stride[d]);
+            let reach = (self.k[d].saturating_sub(1)).saturating_mul(self.dil[d]);
+            self.pad[d] > 0 || last.saturating_add(reach) >= self.i[d]
+        })
+    }
+
     /// The sizes of the image, the weights and the output.
     fn check(&self, x: usize, w: usize, y: usize) -> Result<()> {
         let Self { n, g, c, m, .. } = *self;
@@ -280,7 +290,7 @@ pub(crate) fn unfold(cv: &Conv, x: &[f32], fill: f32, out: &mut [f32]) -> Result
     }
     let oo = cv.positions();
     let one = |(u, dst): (usize, &mut [f32])| {
-        if cv.pad != [0; 3] {
+        if cv.padded() {
             dst.fill(fill);
         }
         let x = &x[u * plane..][..plane];
@@ -626,7 +636,7 @@ fn windows(
     width: usize,
     dst: &mut [f32],
 ) {
-    if n < width || cv.pad != [0; 3] {
+    if n < width || cv.padded() {
         dst[..rows.len() * width].fill(0.0);
     }
     visit(cv, rows, j0, n, |r, at, src, len, step| {
@@ -1185,7 +1195,9 @@ mod tests {
                 let span = cv.dil[d] * (cv.k[d] - 1) + 1;
                 let most = if dims == 3 { 7 } else { 24 };
                 cv.i[d] = span.saturating_sub(2 * cv.pad[d]).max(1) + r(most);
-                cv.o[d] = (cv.i[d] + 2 * cv.pad[d] - span) / cv.stride[d] + 1;
+                // Padding after the image need not equal that before it.
+                let after = if case % 3 == 1 { r(3) } else { cv.pad[d] };
+                cv.o[d] = (cv.i[d] + cv.pad[d] + after).saturating_sub(span) / cv.stride[d] + 1;
             }
             check(&cv, &mut rng);
         }
@@ -1204,6 +1216,18 @@ mod tests {
         };
         for cv in [
             base,
+            // Padding only after the image, as ONNX's SAME_UPPER gives.
+            Conv {
+                n: 4,
+                g: 4,
+                c: 2,
+                m: 2,
+                stride: [1, 2, 2],
+                pad: [0; 3],
+                i: [1, 16, 16],
+                o: [1, 8, 8],
+                ..base
+            },
             Conv { n: 9, ..base },
             Conv {
                 n: 2,
@@ -1264,7 +1288,9 @@ mod tests {
                 cv.pad[d] = r(cv.k[d] / 2 + 1);
                 let span = cv.dil[d] * (cv.k[d] - 1) + 1;
                 cv.i[d] = span + r(9);
-                cv.o[d] = (cv.i[d] + 2 * cv.pad[d] - span) / cv.stride[d] + 1;
+                // Padding after the image need not equal that before it.
+                let after = if case % 3 == 1 { r(3) } else { cv.pad[d] };
+                cv.o[d] = (cv.i[d] + cv.pad[d] + after).saturating_sub(span) / cv.stride[d] + 1;
             }
             // The squares side by side have kernels of their own.
             let square = case % 3 == 0;

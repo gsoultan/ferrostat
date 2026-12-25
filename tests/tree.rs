@@ -1153,3 +1153,116 @@ fn a_group_shares_missing_values_and_categories() {
         assert!((g - w).abs() < 1e-9, "{g} vs {w}");
     }
 }
+
+#[test]
+fn multi_output_trees_classify_like_one_tree_per_class() {
+    let x = data(4_000, 6, 20);
+    let y = classes(&x, 3);
+    let xt = data(1_000, 6, 21);
+    let yt = classes(&xt, 3);
+    let per_class = GradientBoostingClassifier::new(80)
+        .learning_rate(0.2)
+        .max_depth(4)
+        .fit(&x, &y, &mut Rng::seed_from_u64(5))
+        .unwrap();
+    let vector = GradientBoostingClassifier::new(80)
+        .learning_rate(0.2)
+        .max_depth(4)
+        .multi_output_tree(true)
+        .fit(&x, &y, &mut Rng::seed_from_u64(5))
+        .unwrap();
+    let a = ferrostat::metrics::accuracy(&yt, &per_class.predict(&xt).unwrap()).unwrap();
+    let b = ferrostat::metrics::accuracy(&yt, &vector.predict(&xt).unwrap()).unwrap();
+    assert!(b > 0.85 && (a - b).abs() < 0.03, "{a} {b}");
+    assert_eq!(vector.n_rounds(), 80);
+
+    // Probabilities sum to 1, and a row alone answers as in a batch.
+    let p = vector.predict_proba(&xt).unwrap();
+    let labels = vector.predict(&xt).unwrap();
+    let mut one = [0.0; 3];
+    for i in 0..xt.rows() {
+        assert!((p.row(i).iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        vector.predict_proba_one(xt.row(i), &mut one).unwrap();
+        assert_eq!(one.as_slice(), p.row(i));
+        let top = (0..3).max_by(|&j, &k| one[j].total_cmp(&one[k])).unwrap();
+        assert_eq!(labels[i], top);
+    }
+
+    // The same seed grows the same model.
+    let again = GradientBoostingClassifier::new(80)
+        .learning_rate(0.2)
+        .max_depth(4)
+        .multi_output_tree(true)
+        .fit(&x, &y, &mut Rng::seed_from_u64(5))
+        .unwrap();
+    assert_eq!(again.predict_proba(&xt).unwrap(), p);
+
+    // Subsampled rows and columns, and early stopping, work as before.
+    let es = GradientBoostingClassifier::new(400)
+        .learning_rate(0.3)
+        .subsample(0.7)
+        .colsample_bynode(0.8)
+        .multi_output_tree(true)
+        .early_stopping(5)
+        .fit_with_validation(&x, &y, &xt, &yt, &mut Rng::seed_from_u64(6))
+        .unwrap();
+    assert!(es.n_rounds() < 400, "{}", es.n_rounds());
+    let c = ferrostat::metrics::accuracy(&yt, &es.predict(&xt).unwrap()).unwrap();
+    assert!(c > 0.85, "{c}");
+
+    // Merging the two strategies is refused; merging two vector models is
+    // their mean.
+    assert!(FittedGradientBoostingClassifier::merge(&[&per_class, &vector], None).is_err());
+    let m = FittedGradientBoostingClassifier::merge(&[&vector, &again], None).unwrap();
+    let pm = m.predict_proba(&xt).unwrap();
+    for i in 0..xt.rows() {
+        for j in 0..3 {
+            assert!((pm[(i, j)] - p[(i, j)]).abs() < 1e-9);
+        }
+    }
+
+    // Monotone rules need one tree per class.
+    assert!(GradientBoostingClassifier::new(5)
+        .monotone(&[1, 0, 0, 0, 0, 0])
+        .multi_output_tree(true)
+        .fit(&x, &y, &mut Rng::seed_from_u64(7))
+        .is_err());
+
+    // Two classes grow one tree per round either way: the setting changes
+    // nothing.
+    let y2 = classes(&x, 2);
+    let two = |on: bool| {
+        GradientBoostingClassifier::new(20)
+            .multi_output_tree(on)
+            .fit(&x, &y2, &mut Rng::seed_from_u64(8))
+            .unwrap()
+            .predict_proba(&xt)
+            .unwrap()
+    };
+    assert_eq!(two(true), two(false));
+}
+
+#[test]
+fn multi_output_trees_split_on_categories_and_missing_values() {
+    let mut x = data(3_000, 4, 30);
+    for i in 0..x.rows() {
+        x[(i, 3)] = ((x[(i, 3)] * 5.0).abs() as usize % 6) as f64;
+        if i % 9 == 0 {
+            x[(i, 1)] = f64::NAN;
+        }
+    }
+    let y: Vec<usize> = (0..x.rows())
+        .map(|i| match x[(i, 3)] as usize {
+            0 | 1 => 0,
+            2 | 3 => 1,
+            _ => 2,
+        })
+        .collect();
+    let m = GradientBoostingClassifier::new(30)
+        .categorical(&[Category::codes(3)])
+        .multi_output_tree(true)
+        .fit(&x, &y, &mut Rng::seed_from_u64(9))
+        .unwrap();
+    let acc = ferrostat::metrics::accuracy(&y, &m.predict(&x).unwrap()).unwrap();
+    assert!(acc > 0.99, "{acc}");
+}

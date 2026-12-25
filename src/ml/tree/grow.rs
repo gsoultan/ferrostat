@@ -516,13 +516,9 @@ impl<C: Criterion> Grower<'_, C> {
             } else {
                 match self.raw {
                     Some(x) => {
-                        let below = work.idx[c.start..mid].iter().map(|&i| x[(i as usize, f)]);
-                        let above = work.idx[mid..c.end].iter().map(|&i| x[(i as usize, f)]);
-                        // NaN is neither: max and min skip it.
-                        midpoint(
-                            below.fold(f64::NEG_INFINITY, f64::max),
-                            above.fold(f64::INFINITY, f64::min),
-                        )
+                        let (below, above) =
+                            self.bounds(x, f, &work.idx[c.start..mid], &work.idx[mid..c.end]);
+                        midpoint(below, above)
                     }
                     None => self.bins.cuts[f][split.bin],
                 }
@@ -754,6 +750,37 @@ impl<C: Criterion> Grower<'_, C> {
         Ok(())
     }
 
+    /// The largest raw value of feature `f` among the `left` rows and the
+    /// smallest among the `right` rows, skipping missing values.
+    ///
+    /// Bin codes rise with the value, so the largest left value lies in
+    /// the highest bin a left row has, and the smallest right value in the
+    /// lowest bin a right row has. One pass over the node's codes (a byte
+    /// each, column-major) finds those two bins, and only the rows in them
+    /// read their raw value, rather than every row of the node.
+    fn bounds(&self, x: &Matrix, f: usize, left: &[u32], right: &[u32]) -> (f64, f64) {
+        let n = self.bins.n;
+        let col = &self.bins.cols[f * n..(f + 1) * n];
+        let miss = self.bins.miss_code(f);
+        let code = |i: u32| col[i as usize] as usize;
+        let lb = left.iter().map(|&i| code(i)).filter(|&c| c != miss).max();
+        let rb = right.iter().map(|&i| code(i)).filter(|&c| c != miss).min();
+        let below = lb.map_or(f64::NEG_INFINITY, |b| {
+            left.iter()
+                .filter(|&&i| code(i) == b)
+                .map(|&i| x[(i as usize, f)])
+                .fold(f64::NEG_INFINITY, f64::max)
+        });
+        let above = rb.map_or(f64::INFINITY, |b| {
+            right
+                .iter()
+                .filter(|&&i| code(i) == b)
+                .map(|&i| x[(i as usize, f)])
+                .fold(f64::INFINITY, f64::min)
+        });
+        (below, above)
+    }
+
     /// The best split over `feats`, whose histograms are in `hist`.
     fn search(
         &self,
@@ -921,6 +948,13 @@ impl<C: Criterion> Grower<'_, C> {
             2 => self.fill_dim::<2>(rows, features, all, hist),
             3 => self.fill_dim::<3>(rows, features, all, hist),
             4 => self.fill_dim::<4>(rows, features, all, hist),
+            // Wide blocks (several classes at once) add as vectors.
+            5 => super::simd::wide(|| self.fill_dim::<5>(rows, features, all, hist)),
+            7 => super::simd::wide(|| self.fill_dim::<7>(rows, features, all, hist)),
+            8 => super::simd::wide(|| self.fill_dim::<8>(rows, features, all, hist)),
+            9 => super::simd::wide(|| self.fill_dim::<9>(rows, features, all, hist)),
+            12 => super::simd::wide(|| self.fill_dim::<12>(rows, features, all, hist)),
+            16 => super::simd::wide(|| self.fill_dim::<16>(rows, features, all, hist)),
             dim => {
                 let (b, d) = (self.bins.max_bins, self.bins.d);
                 for &i in rows {
@@ -938,7 +972,7 @@ impl<C: Criterion> Grower<'_, C> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn fill_dim<const D: usize>(
         &self,
         rows: &[u32],
@@ -949,7 +983,16 @@ impl<C: Criterion> Grower<'_, C> {
         let (b, d) = (self.bins.max_bins, self.bins.d);
         let (h, _) = hist.as_chunks_mut::<D>();
         let (stats, _) = self.stats.as_chunks::<D>();
-        for &i in rows {
+        // How many rows ahead to start loading a row's statistics and codes.
+        const AHEAD: usize = 16;
+        for (j, &i) in rows.iter().enumerate() {
+            if let Some(&n) = rows.get(j + AHEAD) {
+                let n = n as usize;
+                if let (Some(sn), Some(cn)) = (stats.get(n), self.bins.codes.get(n * d)) {
+                    super::simd::prefetch(sn);
+                    super::simd::prefetch(cn);
+                }
+            }
             let i = i as usize;
             let s = stats[i];
             let codes = &self.bins.codes[i * d..(i + 1) * d];

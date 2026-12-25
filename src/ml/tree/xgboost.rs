@@ -705,6 +705,7 @@ pub fn load_xgboost(bytes: &[u8]) -> Result<XgboostModel> {
         importances: gain,
         best_round: rounds.max(1) - 1,
         groups: (!plain).then_some(groups),
+        vector: false,
     };
     Ok(match kind {
         Kind::Identity | Kind::Log => XgboostModel::Regressor(FittedGradientBoostingRegressor {

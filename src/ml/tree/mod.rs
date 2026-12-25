@@ -27,6 +27,7 @@ mod decision;
 mod group;
 mod grow;
 mod isolation;
+mod simd;
 mod xgboost;
 
 use crate::error::{Result, StatError};
