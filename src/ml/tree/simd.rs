@@ -11,7 +11,7 @@
 
 /// Calls `f`, compiled for AVX-512 or AVX2 when the CPU has them.
 #[inline]
-pub(super) fn wide<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn wide<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(target_arch = "x86_64")]
     {
         #[target_feature(enable = "avx2,avx512f,avx512vl")]

@@ -1,0 +1,4 @@
+github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=
+github.com/ebitengine/purego v0.11.3/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
+github.com/gsoultan/mimir-model v0.5.3 h1:lXVQNTeRyGBT1cU60jmBiM0p/O/u/Y3K6QzGNrCAYSg=
+github.com/gsoultan/mimir-model v0.5.3/go.mod h1:VpI+gj4GV7T7E6MXyWIwp8X+a1RAfDW4ldNYracFp4M=
