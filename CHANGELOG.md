@@ -35,7 +35,7 @@
   gradients are recorded for whole tensors, and the mesh works out what each
   device computes and what they exchange. So a model trains data-parallel,
   tensor-parallel, or fully sharded as FSDP and ZeRO-3 do, by where its
-  weights lie. The devices are parts of the CPU for now.
+  weights lie. The devices are GPUs, or parts of the CPU.
 - Results and gradients of 55 graphs agree with one engine within 2e-5
   of their largest element in thousands of random layouts, and so do weights
   after training. A step moves what the strategies are known for: fully
