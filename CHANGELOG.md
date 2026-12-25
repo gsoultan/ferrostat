@@ -14,6 +14,64 @@
 - Histogram building starts loading each row's statistics and bin codes 16
   rows ahead, and adds blocks of 8, 12 or 16 statistics with AVX2 or
   AVX-512 when the CPU has them.
+## Unreleased: training and data (mimir engine port, step E4)
+
+- `train::Trainer`, the port of mimir's `nn.Fit`: epochs, evaluation and
+  metrics, learning-rate schedules, early stopping, micro-batches (fixed or
+  chosen to fit a memory budget), fixed and dynamic loss scales, precise
+  batch-norm statistics, callbacks, and replicas of a network that share a
+  batch on several threads. Losses follow mimir's within 2e-6 in every one
+  of these set-ups; replicas give the same result in any number of threads.
+- Checkpoints hold everything that training changes (parameters, optimizer,
+  batch-norm averages, dropout generators, loss scale), so a resumed run
+  repeats the uninterrupted one bit for bit. Files are checksummed, replaced
+  in one step, and checked in full before anything is loaded.
+- `data`: batches from memory, CSV, Parquet and IDX files (plain, gzip,
+  Snappy or Zstandard), and synthetic sets, with shuffling, normalization
+  and shards read ahead on other threads. The order of rows is mimir's, bit
+  for bit, with any number of threads. `read_csv` reads whole tables and
+  `Stats` a source's means and deviations.
+- `parquet` reads flat Parquet files, all types but INT96 and all of the
+  encodings that writers use, and `codec` decodes gzip, Snappy and
+  Zstandard. Neither
+  has `unsafe` code. Compared with pyarrow on 1,500 files and with the
+  reference decoders on 7,500 streams: no difference. About 120,000 damaged
+  inputs: an error or a value each, no panic.
+- There is no download of MNIST as mimir has: it needs TLS, and ferrostat
+  has no dependency for that. `data::mnist` reads the files from a folder.
+- The tape uses the vector kernels of the engine for convolutions,
+  transposed convolutions and max pooling, elementwise loops use AVX2 and
+  AVX-512, and layers hand memory they no longer need to the next one.
+  A CNN training step takes a tenth of the time it did.
+- `exp`, `tanh`, `erf`, sigmoid, SiLU, GELU and softmax of `f32` are vector
+  code that computes in `f64` and rounds once: within 0.501 units in the
+  last place, closer than the C library's functions, and 2 to 9 times as
+  fast.
+- `Tape::set_memory_budget` limits what a tape allocates. New error kinds:
+  `Io`, `BadData` (with the shard, row and column) and `MemoryBudget`.
+- Reading batches and training steps allocate nothing after the first few.
+- On 4 cores (Xeon, 2.1 GHz, AVX-512) against mimir, means of runs taken in
+  turns on a machine that other programs share, so a difference below a
+  fifth means little:
+
+  | training step | ferrostat | mimir |
+  |---|---|---|
+  | 4-16-2, batch 32 | 22 µs | 274 µs |
+  | the same, 4 replicas | 21 µs | 1560 µs |
+  | 20-128-128-3, batch 256 | 0.54 ms | 1.15 ms |
+  | the same, 4 replicas | 0.37 ms | 1.98 ms |
+  | 784-256-10, batch 128 | 0.76 ms | 1.23 ms |
+  | the same, 4 replicas | 1.0 ms | 3.2 ms |
+  | six layers up to 1024 wide, batch 512 | 28 ms | 41 ms |
+  | CNN, 2 convolutions, batch 128 | 15.2 ms | 13.4 ms |
+
+  | reading | ferrostat | mimir |
+  |---|---|---|
+  | batches from memory, in order, 1 and 4 threads | 11.8, 7.4 ms | 33.4, 22.5 ms |
+  | the same, shuffled | 12.4 ms | 28.8 ms |
+  | 4 CSV files of 48 MB, plain and gzip | 0.60, 1.33 s | 1.84, 3.54 s |
+  | Parquet, plain, Snappy, Zstandard | 52, 84, 199 ms | 93, 152, 203 ms |
+  | `read_csv` | 211 ms | 592 ms |
 
 ## Unreleased: the CPU backend (mimir engine port, step E3)
 

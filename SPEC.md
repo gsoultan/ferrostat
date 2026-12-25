@@ -70,6 +70,10 @@ ferrostat/
 ├── forecast       Holt–Winters, Croston, global boosted forecaster, events, hierarchical reconciliation
 ├── tensor         tensors and reverse-mode autograd (tape, broadcasting, matmul, conv)
 ├── engine         lazy tensor graph with fusion, memory planning and autograd (mimir's engine)
+├── train          training loop, metrics, checkpoints (mimir's nn.Fit)
+├── data           batches from memory, CSV, Parquet and IDX files
+├── parquet        Parquet reader
+├── codec          gzip, Snappy and Zstandard decoders
 ├── automl         model search over every family, greedy ensemble blends
 ├── preprocessing  scalers, encoders, splitting
 ├── model_selection  cross-validation, grid search
@@ -161,7 +165,8 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Reinforcement learning: PPO, DQN (double Q, target network), CartPole and Chain environments, fitted Q-iteration and doubly robust off-policy evaluation from logs.
 - [x] Large language models: Llama/Qwen/Gemma-style decoders (GQA, RoPE, sliding windows, soft caps), training loss with learn masks, KV-cache decoding, top-k/top-p sampling, LoRA fine-tuning, save and merge.
 - [x] Text: BERT's WordPiece tokenizer (matches Hugging Face), vocabulary building, BERT encoder and classifier with padding masks.
-- [ ] Engine, later (mimir engine port): fit loop, checkpoints and streaming data, model files, GPU backends.
+- [x] Training loop with checkpoints, replicas and memory budgets, and data streams from memory, CSV, Parquet and IDX files, compressed or not (mimir's `nn.Fit` and `data`).
+- [ ] Engine, later (mimir engine port): model files, GPU backends.
 - [x] AutoML: search over boosted trees, forests, linear models, SVMs, k-NN and naive Bayes by cross-validated log loss or RMSE (held-out fifth past 20 000 rows), with greedy ensemble selection (Caruana et al. 2004).
 - [x] Multi-core fitting and prediction on looma.
 - [x] Fitting on shares of the rows: gradient boosting across processes from shared histogram sums (a `Group` trait), and merging forests, boosted ensembles and linear models fit apart.

@@ -70,10 +70,13 @@ fn conv_fan(inp: usize, out: usize, groups: usize, kernel: usize) -> Result<usiz
 }
 
 impl<T: Float> Module<T> for Conv1dLayer {
+    fn lets_go(&self) -> bool {
+        true
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let y = tape.conv1d(x, self.weight, self.spec)?;
         match self.bias {
-            Some(b) => tape.add(y, b),
+            Some(b) => tape.add_own(y, b),
             None => Ok(y),
         }
     }
@@ -121,10 +124,13 @@ impl ConvTranspose1dLayer {
 }
 
 impl<T: Float> Module<T> for ConvTranspose1dLayer {
+    fn lets_go(&self) -> bool {
+        true
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let y = tape.conv_transpose1d(x, self.weight, self.spec, self.extra)?;
         match self.bias {
-            Some(b) => tape.add(y, b),
+            Some(b) => tape.add_own(y, b),
             None => Ok(y),
         }
     }
@@ -185,10 +191,13 @@ impl Conv3dLayer {
 }
 
 impl<T: Float> Module<T> for Conv3dLayer {
+    fn lets_go(&self) -> bool {
+        true
+    }
     fn forward(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         let y = tape.conv3d(x, self.weight, self.spec)?;
         match self.bias {
-            Some(b) => tape.add(y, b),
+            Some(b) => tape.add_own(y, b),
             None => Ok(y),
         }
     }

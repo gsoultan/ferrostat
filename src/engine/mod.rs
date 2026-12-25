@@ -27,6 +27,7 @@ mod view;
 mod whole;
 mod window;
 
+pub(crate) use eval::{simd, wide, Job};
 pub use extra::{Attention, Pattern};
 pub use graph::{DType, Engine, Lazy, Mark};
 pub use view::{Dims, MAX_RANK};

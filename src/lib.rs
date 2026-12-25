@@ -100,6 +100,8 @@ pub mod audio;
 pub mod automl;
 #[cfg(feature = "bigfloat")]
 pub mod bigfloat;
+pub mod codec;
+pub mod data;
 pub mod density;
 pub mod descriptive;
 pub mod distributions;
@@ -115,6 +117,7 @@ pub mod metrics;
 pub mod ml;
 pub mod nn;
 pub mod numeric;
+pub mod parquet;
 pub mod preprocessing;
 pub mod random;
 pub mod recommend;
@@ -125,6 +128,7 @@ pub mod special;
 pub mod survival;
 pub mod tensor;
 pub mod text;
+pub mod train;
 pub mod vision;
 
 pub use alternative::Alternative;

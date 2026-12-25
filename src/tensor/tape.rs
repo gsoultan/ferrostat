@@ -11,6 +11,8 @@ mod transform;
 pub use conv::{Conv1d, Conv3d};
 pub use transform::CheckpointFn;
 
+use super::conv::{Conv, Pass};
+use super::kernels::vectors;
 use super::kernels::{self as k, ConvGeom};
 use super::{Float, Shape, Tensor, MAX_DIMS};
 use crate::error::{Result, StatError};
@@ -247,7 +249,10 @@ enum Op<T: Float> {
     },
     Conv2d(usize, usize, Conv2d),
     ConvT(usize, usize, Conv2d),
+    /// With the places of the largest elements in `ids`.
     MaxPool(usize, usize),
+    /// By [`Float::slide`], which finds the places again.
+    MaxPoolBy(usize, Pool2d),
     AvgPool(usize, Pool2d),
     /// Element `o` is element `ids[at + o]` of `a`.
     Gather {
@@ -368,6 +373,11 @@ pub struct Tape<T: Float = f32> {
     batch: Vec<Var>,
     /// The tape checkpointed functions run on.
     sub: Option<Box<Tape<T>>>,
+    /// The most bytes that buffers may take, `usize::MAX` for any.
+    budget: usize,
+    /// The values that all buffers had room for at the last reset, and
+    /// those of the buffers made since, while there is a budget.
+    held: usize,
 }
 
 impl<T: Float> Default for Tape<T> {
@@ -395,15 +405,6 @@ fn mismatch(expected: usize, found: usize) -> StatError {
     StatError::DimensionMismatch { expected, found }
 }
 
-fn sigmoid<T: Float>(x: T) -> T {
-    if x >= T::ZERO {
-        T::ONE / (T::ONE + (-x).exp())
-    } else {
-        let e = x.exp();
-        e / (T::ONE + e)
-    }
-}
-
 /// ψ(x) with mimir's (and PyTorch's) values at the poles: −∞ at +0, +∞
 /// at −0, NaN at the negative integers.
 fn digamma(x: f64) -> f64 {
@@ -428,12 +429,9 @@ fn erfinv(x: f64) -> f64 {
     crate::special::erf_inv(x).unwrap_or(f64::NAN)
 }
 
-/// `1/√(2π)`.
-const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
-
 impl<T: Float> Unary<T> {
+    #[inline(always)]
     fn apply(self, x: T) -> T {
-        let half = T::from_f64(0.5);
         match self {
             Unary::Neg => -x,
             Unary::Abs => x.abs(),
@@ -446,7 +444,7 @@ impl<T: Float> Unary<T> {
             Unary::Sin => x.sin(),
             Unary::Cos => x.cos(),
             Unary::Tanh => x.tanh(),
-            Unary::Sigmoid => sigmoid(x),
+            Unary::Sigmoid => x.sigmoid(),
             Unary::Relu => {
                 if x > T::ZERO {
                     x
@@ -454,10 +452,8 @@ impl<T: Float> Unary<T> {
                     T::ZERO
                 }
             }
-            Unary::Gelu => {
-                half * x * (T::ONE + (x * T::from_f64(std::f64::consts::FRAC_1_SQRT_2)).erf())
-            }
-            Unary::Silu => x * sigmoid(x),
+            Unary::Gelu => x.gelu(),
+            Unary::Silu => x.silu(),
             Unary::Erf => x.erf(),
             Unary::Square => x * x,
             Unary::Softplus => x.max(T::ZERO) + (-x.abs()).exp().ln_1p(),
@@ -483,6 +479,7 @@ impl<T: Float> Unary<T> {
     }
 
     /// `dy · f′(x)` given `x` and `y = f(x)`.
+    #[inline(always)]
     fn back(self, x: T, y: T, dy: T) -> T {
         let one = T::ONE;
         let two = T::from_f64(2.0);
@@ -508,24 +505,20 @@ impl<T: Float> Unary<T> {
             Unary::Tanh => one - y * y,
             Unary::Sigmoid => y * (one - y),
             Unary::Relu => {
-                if x > T::ZERO {
+                if y > T::ZERO {
                     one
                 } else {
                     T::ZERO
                 }
             }
-            Unary::Gelu => {
-                let cdf = T::from_f64(0.5)
-                    * (one + (x * T::from_f64(std::f64::consts::FRAC_1_SQRT_2)).erf());
-                cdf + x * T::from_f64(INV_SQRT_2PI) * (-(x * x) / two).exp()
-            }
+            Unary::Gelu => x.gelu_slope(),
             Unary::Silu => {
-                let s = sigmoid(x);
+                let s = x.sigmoid();
                 s + x * s * (one - s)
             }
             Unary::Erf => T::from_f64(std::f64::consts::FRAC_2_SQRT_PI) * (-(x * x)).exp(),
             Unary::Square => two * x,
-            Unary::Softplus => sigmoid(x),
+            Unary::Softplus => x.sigmoid(),
             Unary::Pow(p) => p * x.powf(p - one),
             Unary::Scale(c) => c,
             Unary::Shift(_) => one,
@@ -548,7 +541,54 @@ impl<T: Float> Unary<T> {
     }
 }
 
+vectors! {
+    /// `out = u(x)`.
+    fn unary_to<'a, T>(u: Unary<T>, x: &'a [T], out: &'a mut [T]) {
+        macro_rules! each {
+            ($v:expr) => {
+                for (o, &x) in out.iter_mut().zip(x) {
+                    *o = ($v).apply(x);
+                }
+            };
+        }
+        each_unary!(u, each);
+    }
+
+    /// `x = u(x)`.
+    fn unary_in<'a, T>(u: Unary<T>, x: &'a mut [T]) {
+        macro_rules! each {
+            ($v:expr) => {
+                for x in x.iter_mut() {
+                    *x = ($v).apply(*x);
+                }
+            };
+        }
+        each_unary!(u, each);
+    }
+
+    /// `d = d · u′`, given what the derivative is a function of: the
+    /// argument, the value or, if `from` is empty, neither.
+    fn unary_back<'a, T>(u: Unary<T>, from: &'a [T], d: &'a mut [T]) {
+        macro_rules! each {
+            ($v:expr) => {
+                for (d, &v) in d.iter_mut().zip(from) {
+                    *d = ($v).back(v, v, *d);
+                }
+            };
+        }
+        match u {
+            Unary::Neg | Unary::Scale(_) | Unary::Shift(_) => {
+                for d in d {
+                    *d = u.back(T::ZERO, T::ZERO, *d);
+                }
+            }
+            _ => each_unary!(u, each),
+        }
+    }
+}
+
 impl Binary {
+    #[inline(always)]
     fn apply<T: Float>(self, a: T, b: T) -> T {
         match self {
             Binary::Add => a + b,
@@ -589,6 +629,22 @@ fn flag<T: Float>(on: bool) -> T {
 }
 
 /// The geometry of a convolution or pooling window over `c × h × w`.
+/// The convolution of `n` images of `g` groups into `m` channels each.
+fn slide(q: &ConvGeom, [n, g, m]: [usize; 3]) -> Conv {
+    Conv {
+        n,
+        g,
+        c: q.c,
+        m,
+        k: [1, q.kh, q.kw],
+        stride: [1, q.stride.0, q.stride.1],
+        dil: [1, q.dilation.0, q.dilation.1],
+        pad: [0, q.pad.0, q.pad.1],
+        i: [1, q.h, q.w],
+        o: [1, q.oh, q.ow],
+    }
+}
+
 fn geom(
     c: usize,
     h: usize,
@@ -725,6 +781,8 @@ impl<T: Float> Tape<T> {
             wide: Vec::new(),
             batch: Vec::new(),
             sub: None,
+            budget: usize::MAX,
+            held: 0,
         }
     }
 
@@ -740,6 +798,9 @@ impl<T: Float> Tape<T> {
         let mut v = match best {
             Some((i, _)) => self.pool.swap_remove(i),
             None => {
+                if self.budget != usize::MAX {
+                    self.make_room(n)?;
+                }
                 let mut v = Vec::new();
                 v.try_reserve_exact(n)
                     .map_err(|_| bad("allocation too large"))?;
@@ -749,6 +810,54 @@ impl<T: Float> Tape<T> {
         v.clear();
         v.resize(n, T::ZERO);
         Ok(v)
+    }
+
+    /// Frees buffers of the pool, all too small for `n` values, until
+    /// another of that size is within the budget.
+    fn make_room(&mut self, n: usize) -> Result<()> {
+        let limit = self.budget / std::mem::size_of::<T>();
+        while self.held.saturating_add(n) > limit {
+            let Some(b) = self.pool.pop() else {
+                return Err(StatError::MemoryBudget);
+            };
+            self.held = self.held.saturating_sub(b.capacity());
+        }
+        self.held += n;
+        Ok(())
+    }
+
+    /// The number of values there is room for in all buffers.
+    fn count(&self) -> usize {
+        let node = |n: &Node<T>| n.value.capacity() + n.grad.as_ref().map_or(0, Vec::capacity);
+        self.pool.iter().map(Vec::capacity).sum::<usize>()
+            + self.nodes.iter().map(node).sum::<usize>()
+    }
+
+    /// The bytes that the values and gradients on the tape and the buffers
+    /// it keeps for others take.
+    pub fn memory(&self) -> usize {
+        self.count() * std::mem::size_of::<T>()
+    }
+
+    /// Limits [`memory`](Self::memory) to `bytes`, or not. What needs more
+    /// is a [`StatError::MemoryBudget`], after which
+    /// [`reset`](Self::reset) makes the tape usable again. The tapes of
+    /// checkpointed functions do not count, nor do values that are put on
+    /// this one before the next reset.
+    pub fn set_memory_budget(&mut self, bytes: Option<usize>) {
+        self.budget = bytes.unwrap_or(usize::MAX);
+        self.held = self.count();
+    }
+
+    /// The limit that [`set_memory_budget`](Self::set_memory_budget) set.
+    pub fn memory_budget(&self) -> Option<usize> {
+        (self.budget != usize::MAX).then_some(self.budget)
+    }
+
+    /// Frees the buffers that are kept for later values.
+    pub fn trim(&mut self) {
+        self.pool = Vec::new();
+        self.held = self.count();
     }
 
     /// A buffer of `n` values whose contents are left as they were (for
@@ -947,6 +1056,23 @@ impl<T: Float> Tape<T> {
         }
     }
 
+    /// Adds `g` to the gradient of parameter `p`.
+    pub(crate) fn add_grad(&mut self, p: Var, g: &[T]) -> Result<()> {
+        if !self.is_trainable(p) || g.len() != self.data(p.0).len() {
+            return Err(bad("a gradient that is not of this parameter"));
+        }
+        if let Some(cur) = &mut self.nodes[p.0].grad {
+            for (c, v) in cur.iter_mut().zip(g) {
+                *c += *v;
+            }
+            return Ok(());
+        }
+        let mut buf = self.take_dirty(g.len())?;
+        buf.copy_from_slice(g);
+        self.nodes[p.0].grad = Some(buf);
+        Ok(())
+    }
+
     /// Drops every gradient, parameters' too, keeping the buffers (before
     /// another `backward_with` on the same values).
     pub fn clear_grads(&mut self) {
@@ -976,7 +1102,9 @@ impl<T: Float> Tape<T> {
         let pool = &mut self.pool;
         for n in self.nodes.drain(self.n_params..) {
             let (_, data) = n.value.into_parts();
-            pool.push(data);
+            if data.capacity() > 0 {
+                pool.push(data);
+            }
             if let Some(g) = n.grad {
                 pool.push(g);
             }
@@ -985,6 +1113,9 @@ impl<T: Float> Tape<T> {
         self.ids.clear();
         self.consts.clear();
         self.store.clear();
+        if self.budget != usize::MAX {
+            self.held = self.count();
+        }
     }
 
     /// The number of values on the tape.
@@ -1003,12 +1134,9 @@ impl<T: Float> Tape<T> {
         let shape = self.shape_of(a)?;
         let mut out = self.take_dirty(shape.numel())?;
         let x = self.data(a.0);
-        macro_rules! fwd {
-            ($v:expr) => {
-                k::map(x, &mut out, move |x| ($v).apply(x))
-            };
-        }
-        each_unary!(u, fwd);
+        crate::ml::par::rows(&mut out, 1, 4, |first, block| {
+            unary_to(u, &x[first..], block);
+        });
         let ng = self.nodes[a.0].needs_grad;
         Ok(self.push(shape, out, Op::Unary(u, a.0), ng))
     }
@@ -1342,9 +1470,81 @@ impl<T: Float> Tape<T> {
             return Err(mismatch(s.numel(), so.numel()));
         }
         let mut out = self.take_dirty(s.numel())?;
-        out.copy_from_slice(self.data(a.0));
+        k::map(self.data(a.0), &mut out, |v| v);
         let ng = self.nodes[a.0].needs_grad;
         Ok(self.push(so, out, Op::Copy(a.0), ng))
+    }
+
+    // The operations that follow reuse the memory of their first argument
+    // when its gradient can do without the values. Its value is gone then:
+    // they are for results that nobody else has seen.
+
+    /// The values of `a`, unless it has to keep them.
+    fn spend(&mut self, a: Var) -> Option<Vec<T>> {
+        let node = self.nodes.get_mut(a.0).filter(|_| a.0 >= self.n_params)?;
+        matches!(
+            node.op,
+            Op::Binary(Binary::Add | Binary::Sub, ..)
+                | Op::Copy(_)
+                | Op::MatMul(..)
+                | Op::Conv2d(..)
+                | Op::ConvT(..)
+                | Op::Conv3d(..)
+                | Op::MaxPool(..)
+                | Op::MaxPoolBy(..)
+                | Op::AvgPool(..)
+        )
+        .then(|| std::mem::take(&mut node.value.data))
+    }
+
+    /// [`reshape`](Self::reshape) of a value that nobody else has seen.
+    pub(crate) fn reshape_own(&mut self, a: Var, dims: &[usize]) -> Result<Var> {
+        let (s, so) = (self.shape_of(a)?, Shape::new(dims)?);
+        if so.numel() == s.numel() {
+            if let Some(v) = self.spend(a) {
+                let ng = self.ng(a.0);
+                return Ok(self.push(so, v, Op::Copy(a.0), ng));
+            }
+        }
+        self.reshape(a, dims)
+    }
+
+    /// [`add`](Self::add) to a value that nobody else has seen.
+    pub(crate) fn add_own(&mut self, a: Var, b: Var) -> Result<Var> {
+        let (s, sb) = (self.shape_of(a)?, self.shape_of(b)?);
+        if a.0 != b.0 && s.broadcast(&sb)? == s {
+            if let Some(mut v) = self.spend(a) {
+                k::add_to(&mut v, &s, self.data(b.0), &sb);
+                let ng = self.ng(a.0) || self.ng(b.0);
+                return Ok(self.push(s, v, Op::Binary(Binary::Add, a.0, b.0), ng));
+            }
+        }
+        self.add(a, b)
+    }
+
+    fn unary_own(&mut self, a: Var, u: Unary<T>) -> Result<Var> {
+        let s = self.shape_of(a)?;
+        let Some(mut v) = self.spend(a) else {
+            return self.unary(a, u);
+        };
+        crate::ml::par::rows(&mut v, 1, 4, |_, block| unary_in(u, block));
+        let ng = self.ng(a.0);
+        Ok(self.push(s, v, Op::Unary(u, a.0), ng))
+    }
+
+    /// [`relu`](Self::relu) of a value that nobody else has seen.
+    pub(crate) fn relu_own(&mut self, a: Var) -> Result<Var> {
+        self.unary_own(a, Unary::Relu)
+    }
+
+    /// [`tanh`](Self::tanh) of a value that nobody else has seen.
+    pub(crate) fn tanh_own(&mut self, a: Var) -> Result<Var> {
+        self.unary_own(a, Unary::Tanh)
+    }
+
+    /// [`sigmoid`](Self::sigmoid) of a value that nobody else has seen.
+    pub(crate) fn sigmoid_own(&mut self, a: Var) -> Result<Var> {
+        self.unary_own(a, Unary::Sigmoid)
     }
 
     /// Reorders the dimensions: dimension `i` of the result is dimension
@@ -1532,14 +1732,17 @@ impl<T: Float> Tape<T> {
         if targets.iter().any(|&t| t >= c) {
             return Err(bad("target class out of range"));
         }
+        let mut each = self.take_dirty(n)?;
         let x = self.data(logits.0);
+        crate::ml::par::rows(&mut each, 1, 4 * c, |first, block| {
+            for (r, o) in block.iter_mut().enumerate() {
+                let row = &x[(first + r) * c..][..c];
+                *o = k::log_sum_exp(row) - row[targets[first + r]];
+            }
+        });
         let mut loss = T::ZERO;
-        for (row, &t) in x.chunks_exact(c).zip(targets) {
-            let m = row.iter().copied().fold(T::NEG_INFINITY, T::max);
-            let shift = if m.is_finite() { m } else { T::ZERO };
-            let s: T = row.iter().map(|&v| (v - shift).exp()).sum();
-            loss += s.ln() + shift - row[t];
-        }
+        each.iter().for_each(|&v| loss += v);
+        self.give(each);
         let mut out = self.take_dirty(1)?;
         out[0] = loss / T::from_f64(n as f64);
         let at = self.ids.len();
@@ -1724,6 +1927,11 @@ impl<T: Float> Tape<T> {
         let (ckk, ohw, ghw) = (cg * kh * kw, g.oh * g.ow, cg * h * wd);
         let so = Shape::new(&[n, o, g.oh, g.ow])?;
         let mut out = self.take_dirty(so.numel())?;
+        let ng = self.nodes[x.0].needs_grad || self.nodes[w.0].needs_grad;
+        let cv = slide(&g, [n, gr, og]);
+        if T::slide(Pass::Forward, &cv, self.data(x.0), self.data(w.0), &mut out) {
+            return Ok(self.push(so, out, Op::Conv2d(x.0, w.0, p), ng));
+        }
         let mut cols = self.take_dirty(ckk * ohw)?;
         let (xd, wdat) = (self.data(x.0), self.data(w.0));
         for b in 0..n {
@@ -1742,7 +1950,6 @@ impl<T: Float> Tape<T> {
             }
         }
         self.give(cols);
-        let ng = self.nodes[x.0].needs_grad || self.nodes[w.0].needs_grad;
         Ok(self.push(so, out, Op::Conv2d(x.0, w.0, p), ng))
     }
 
@@ -1786,7 +1993,13 @@ impl<T: Float> Tape<T> {
         }
         let (okk, hw, ohw) = (o * kh * kw, h * wd, oh * ow);
         let so = Shape::new(&[n, o, oh, ow])?;
-        let mut out = self.take(so.numel())?;
+        let mut out = self.take_dirty(so.numel())?;
+        let ng = self.nodes[x.0].needs_grad || self.nodes[w.0].needs_grad;
+        let cv = slide(&g, [n, 1, c]);
+        if T::slide(Pass::Image, &cv, self.data(x.0), self.data(w.0), &mut out) {
+            return Ok(self.push(so, out, Op::ConvT(x.0, w.0, p), ng));
+        }
+        out.fill(T::ZERO);
         let mut cols = self.take_dirty(okk * hw)?;
         let (xd, wdat) = (self.data(x.0), self.data(w.0));
         for b in 0..n {
@@ -1805,7 +2018,6 @@ impl<T: Float> Tape<T> {
             k::col2im(&cols, &g, &mut out[b * o * ohw..(b + 1) * o * ohw]);
         }
         self.give(cols);
-        let ng = self.nodes[x.0].needs_grad || self.nodes[w.0].needs_grad;
         Ok(self.push(so, out, Op::ConvT(x.0, w.0, p), ng))
     }
 
@@ -1824,20 +2036,30 @@ impl<T: Float> Tape<T> {
         let g = geom(c, h, w, p.kernel, p.stride, p.padding, (1, 1))?;
         let so = Shape::new(&[n, c, g.oh, g.ow])?;
         let mut out = self.take_dirty(so.numel())?;
-        let at = self.ids.len();
-        if max {
-            self.ids.resize(at + so.numel(), usize::MAX);
-        }
-        let (ids, nodes) = (&mut self.ids, &self.nodes);
-        let arg: &mut [usize] = if max { &mut ids[at..] } else { &mut [] };
-        k::pool(nodes[x.0].value.data(), n * c, &g, &mut out, arg, max);
         let ng = self.nodes[x.0].needs_grad;
-        let op = if max {
-            Op::MaxPool(x.0, at)
-        } else {
-            Op::AvgPool(x.0, p)
-        };
-        Ok(self.push(so, out, op, ng))
+        if !max {
+            k::avg_pool(self.data(x.0), &g, &mut out);
+            return Ok(self.push(so, out, Op::AvgPool(x.0, p), ng));
+        }
+        // A window that holds only padding has no largest element.
+        if p.padding.0 < p.kernel.0
+            && p.padding.1 < p.kernel.1
+            && h * w <= i32::MAX as usize
+            && T::slide(
+                Pass::Largest,
+                &slide(&g, [n, 1, 1]),
+                self.data(x.0),
+                &[],
+                &mut out,
+            )
+        {
+            return Ok(self.push(so, out, Op::MaxPoolBy(x.0, p), ng));
+        }
+        let at = self.ids.len();
+        self.ids.resize(at + so.numel(), usize::MAX);
+        let (ids, nodes) = (&mut self.ids, &self.nodes);
+        k::max_pool(nodes[x.0].value.data(), n * c, &g, &mut out, &mut ids[at..]);
+        Ok(self.push(so, out, Op::MaxPool(x.0, at), ng))
     }
 
     // ----- backward ------------------------------------------------------
@@ -1891,10 +2113,10 @@ impl<T: Float> Tape<T> {
             if !self.nodes[i].needs_grad || matches!(self.nodes[i].op, Op::Leaf) {
                 continue;
             }
-            let Some(dy) = self.nodes[i].grad.take() else {
+            let Some(mut dy) = self.nodes[i].grad.take() else {
                 continue;
             };
-            let r = self.back(i, &dy);
+            let r = self.back(i, &mut dy);
             self.give(dy);
             r?;
         }
@@ -1909,43 +2131,58 @@ impl<T: Float> Tape<T> {
         self.nodes[i].value.shape()
     }
 
-    /// The gradients of node `i`'s inputs, given its gradient `dy`.
-    fn back(&mut self, i: usize, dy: &[T]) -> Result<()> {
+    /// The gradients of node `i`'s inputs, given its gradient `own`, whose
+    /// memory may become one of theirs.
+    fn back(&mut self, i: usize, own: &mut Vec<T>) -> Result<()> {
         let so = self.shape(i);
+        let dy = own.as_slice();
         match self.nodes[i].op {
             Op::Leaf => {}
             Op::Unary(u, a) => {
-                let mut g = self.take_dirty(dy.len())?;
-                // Most derivatives need only x or only y: one stream less.
-                let (x, y) = (self.data(a), self.data(i));
-                macro_rules! from_y {
-                    ($v:expr) => {
-                        k::zip_map(y, dy, &mut g, move |y, d| ($v).back(T::ZERO, y, d))
-                    };
-                }
-                macro_rules! from_d {
-                    ($v:expr) => {
-                        k::map(dy, &mut g, move |d| ($v).back(T::ZERO, T::ZERO, d))
-                    };
-                }
-                macro_rules! from_x {
-                    ($v:expr) => {
-                        k::zip_map(x, dy, &mut g, move |x, d| ($v).back(x, T::ZERO, d))
-                    };
-                }
-                match u {
+                let mut g = std::mem::take(own);
+                // Every derivative needs only x or only y, or neither: one
+                // stream less.
+                let from = match u {
                     Unary::Exp
                     | Unary::Expm1
                     | Unary::Sqrt
                     | Unary::Recip
                     | Unary::Tanh
                     | Unary::Sigmoid
+                    | Unary::Relu
                     | Unary::Exp2
-                    | Unary::Erfinv => each_unary!(u, from_y),
-                    Unary::Neg | Unary::Scale(_) | Unary::Shift(_) => each_unary!(u, from_d),
-                    _ => each_unary!(u, from_x),
-                }
+                    | Unary::Erfinv => self.data(i),
+                    Unary::Neg | Unary::Scale(_) | Unary::Shift(_) => &[],
+                    _ => self.data(a),
+                };
+                crate::ml::par::rows(&mut g, 1, 4, |first, block| {
+                    unary_back(u, from.get(first..).unwrap_or(&[]), block);
+                });
                 self.acc(a, g);
+            }
+            Op::Binary(op @ (Binary::Add | Binary::Sub), a, b) => {
+                let minus = matches!(op, Binary::Sub);
+                // The side of the output's shape goes last: it gets `own`.
+                let (left, right) = ((a, false), (b, minus));
+                let sides = if self.shape(a) == so {
+                    [right, left]
+                } else {
+                    [left, right]
+                };
+                for (nth, (t, neg)) in sides.into_iter().enumerate() {
+                    if !self.ng(t) {
+                        continue;
+                    }
+                    let mut g = if nth == 1 && self.shape(t) == so {
+                        std::mem::take(own)
+                    } else {
+                        self.reduced(own, &so, t)?
+                    };
+                    if neg {
+                        k::update_all(&mut g, |d| -d);
+                    }
+                    self.acc(t, g);
+                }
             }
             Op::Binary(op, a, b) => self.back_binary(op, a, b, i, so, dy)?,
             Op::MatMul(a, b) => self.back_matmul(a, b, dy)?,
@@ -1997,30 +2234,13 @@ impl<T: Float> Tape<T> {
             }
             Op::Softmax(a, axis) | Op::LogSoftmax(a, axis) => {
                 let log = matches!(self.nodes[i].op, Op::LogSoftmax(..));
-                let (outer, n, inner) = so.split_at_axis(axis);
+                let (_, n, inner) = so.split_at_axis(axis);
                 let mut g = self.take_dirty(so.numel())?;
-                let y = self.data(i);
-                for o in 0..outer {
-                    for j in 0..inner {
-                        let at = |t: usize| (o * n + t) * inner + j;
-                        if log {
-                            let s: T = (0..n).map(|t| dy[at(t)]).sum();
-                            for t in 0..n {
-                                g[at(t)] = dy[at(t)] - y[at(t)].exp() * s;
-                            }
-                        } else {
-                            let s: T = (0..n).map(|t| dy[at(t)] * y[at(t)]).sum();
-                            for t in 0..n {
-                                g[at(t)] = y[at(t)] * (dy[at(t)] - s);
-                            }
-                        }
-                    }
-                }
+                k::softmax_back(self.data(i), dy, n, inner, &mut g, log);
                 self.acc(a, g);
             }
             Op::Copy(a) => {
-                let mut g = self.take_dirty(dy.len())?;
-                g.copy_from_slice(dy);
+                let g = std::mem::take(own);
                 self.acc(a, g);
             }
             Op::Permute(a, p) => {
@@ -2092,16 +2312,14 @@ impl<T: Float> Tape<T> {
                 let mut g = self.take_dirty(sl.numel())?;
                 let scale = dy[0] / T::from_f64(n as f64);
                 let x = self.data(logits);
-                for (r, (gr, row)) in g.chunks_exact_mut(c).zip(x.chunks_exact(c)).enumerate() {
-                    let m = row.iter().copied().fold(T::NEG_INFINITY, T::max);
-                    let shift = if m.is_finite() { m } else { T::ZERO };
-                    let s: T = row.iter().map(|&v| (v - shift).exp()).sum();
-                    for (o, &v) in gr.iter_mut().zip(row) {
-                        *o = (v - shift).exp() / s * scale;
+                let targets = &self.ids[ids + 1..][..n];
+                k::softmax(x, c, 1, &mut g, false);
+                crate::ml::par::rows(&mut g, c, c, |first, block| {
+                    for (r, gr) in block.chunks_exact_mut(c).enumerate() {
+                        gr.iter_mut().for_each(|v| *v *= scale);
+                        gr[targets[first + r]] -= scale;
                     }
-                    let t = self.ids[ids + 1 + r];
-                    gr[t] -= scale;
-                }
+                });
                 self.acc(logits, g);
             }
             Op::LayerNorm(a, eps) => {
@@ -2216,17 +2434,36 @@ impl<T: Float> Tape<T> {
                 }
                 self.acc(x, g);
             }
-            Op::AvgPool(x, p) => {
+            Op::MaxPoolBy(x, p) => {
                 let sx = self.shape(x);
                 let (n, c, h, w) = nchw(&sx)?;
                 let geo = geom(c, h, w, p.kernel, p.stride, p.padding, (1, 1))?;
+                let mut g = self.take_dirty(sx.numel())?;
+                let cv = slide(&geo, [n, 1, 1]);
+                if !T::slide(Pass::LargestImage, &cv, self.data(x), dy, &mut g) {
+                    return Err(StatError::InvalidParameter("no memory to pool with"));
+                }
+                self.acc(x, g);
+            }
+            Op::AvgPool(x, p) => {
+                let sx = self.shape(x);
+                let (_, c, h, w) = nchw(&sx)?;
+                let geo = geom(c, h, w, p.kernel, p.stride, p.padding, (1, 1))?;
                 let mut g = self.take(sx.numel())?;
-                k::avg_pool_back(dy, n * c, &geo, &mut g);
+                k::avg_pool_back(dy, &geo, &mut g);
                 self.acc(x, g);
             }
             op => self.back_more(op, i, so, dy)?,
         }
         Ok(())
+    }
+
+    /// `dy`, shaped `so`, summed down to the shape of node `i`.
+    fn reduced(&mut self, dy: &[T], so: &Shape, i: usize) -> Result<Vec<T>> {
+        let st = self.shape(i);
+        let mut g = self.take_dirty(st.numel())?;
+        k::reduce_to(dy, so, &mut g, &st);
+        Ok(g)
     }
 
     fn back_binary(
@@ -2249,8 +2486,6 @@ impl<T: Float> Tape<T> {
             {
                 let (xa, xb, y) = (self.data(a), self.data(b), self.data(i));
                 match (op, side) {
-                    (Binary::Add, _) | (Binary::Sub, 0) => full.copy_from_slice(dy),
-                    (Binary::Sub, _) => k::map(dy, &mut full, |d| -d),
                     (Binary::Mul, 0) => {
                         k::broadcast(dy, &so, xb, &sb, &mut full, &so, |d, v| d * v)
                     }
@@ -2300,7 +2535,11 @@ impl<T: Float> Tape<T> {
                         });
                         k::zip_map(dy, &tmp, &mut full, |d, m| d * m);
                     }
-                    (Binary::Equal | Binary::Less | Binary::Greater, _) => {
+                    // `back` handles sums and differences itself.
+                    (
+                        Binary::Add | Binary::Sub | Binary::Equal | Binary::Less | Binary::Greater,
+                        _,
+                    ) => {
                         full.iter_mut().for_each(|v| *v = T::ZERO);
                     }
                 }
@@ -2416,6 +2655,45 @@ impl<T: Float> Tape<T> {
         Ok(())
     }
 
+    /// The gradients of a convolution, `turned` for a transposed one, by
+    /// [`Float::slide`]. Says whether it computed them.
+    fn back_slide(
+        &mut self,
+        cv: &Conv,
+        x: usize,
+        w: usize,
+        dy: &[T],
+        turned: bool,
+    ) -> Result<bool> {
+        let mut gw = None;
+        if self.ng(w) {
+            let mut g = self.take_dirty(self.shape(w).numel())?;
+            let xd = self.data(x);
+            let (image, out) = if turned { (dy, xd) } else { (xd, dy) };
+            if !T::slide(Pass::Weights, cv, image, out, &mut g) {
+                self.give(g);
+                return Ok(false);
+            }
+            gw = Some(g);
+        }
+        if self.ng(x) {
+            let mut g = self.take_dirty(self.shape(x).numel())?;
+            let pass = if turned { Pass::Forward } else { Pass::Image };
+            if !T::slide(pass, cv, dy, self.data(w), &mut g) {
+                self.give(g);
+                if let Some(g) = gw {
+                    self.give(g);
+                }
+                return Ok(false);
+            }
+            self.acc(x, g);
+        }
+        if let Some(g) = gw {
+            self.acc(w, g);
+        }
+        Ok(true)
+    }
+
     fn back_conv(&mut self, x: usize, w: usize, p: Conv2d, so: Shape, dy: &[T]) -> Result<()> {
         let (n, c, h, wd) = nchw(&self.shape(x))?;
         let (o, cg, kh, kw) = nchw(&self.shape(w))?;
@@ -2425,6 +2703,9 @@ impl<T: Float> Tape<T> {
         let (ckk, ohw, ghw) = (cg * kh * kw, g.oh * g.ow, cg * h * wd);
         debug_assert_eq!(so.numel(), n * o * ohw);
         debug_assert_eq!(c, cg * gr);
+        if T::FAST && self.back_slide(&slide(&g, [n, gr, og]), x, w, dy, false)? {
+            return Ok(());
+        }
         let mut cols = self.take_dirty(ckk * ohw)?;
         let mut gw = if self.ng(w) {
             Some(self.take(o * ckk)?)
@@ -2500,6 +2781,9 @@ impl<T: Float> Tape<T> {
         };
         let g = geom(o, oh, ow, (kh, kw), p.stride, p.padding, p.dilation)?;
         let (okk, hw, ohw) = (o * kh * kw, h * wd, oh * ow);
+        if T::FAST && self.back_slide(&slide(&g, [n, 1, c]), x, w, dy, true)? {
+            return Ok(());
+        }
         let mut cols = self.take_dirty(okk * hw)?;
         let mut gw = if self.ng(w) {
             Some(self.take(c * okk)?)
