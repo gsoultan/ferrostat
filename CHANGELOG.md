@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased: import of GGUF, safetensors and ONNX models
+
+- `model::import` converts a model to a `.mim` file: llama.cpp's GGUF, a
+  Hugging Face safetensors checkpoint in one file or several, or an ONNX
+  model made of the operators of convolutional networks.
+  Quantized weights are copied as they are, so nothing is rounded. A
+  language model of a family that ferrostat runs gets a graph too, so that
+  both `llm::Pretrained` and `model::Model` read the file.
+  `model::import_maps` takes mapped files, for ones larger than memory.
+- Logits of six small Q4_K_M models (Llama, Qwen 2 and 3, Gemma 2 and 3,
+  Phi 3) converted from GGUF are those of the files mimir-model's Go tool
+  converted, to the bit.
+- The `mim` crate is at the commit with its importers. It still has no
+  dependencies.
+
 ## Unreleased: GPUs (mimir engine port, step E6)
 
 - `engine::Engine::on` computes on a GPU: `Device::Cuda` and `Device::Rocm`

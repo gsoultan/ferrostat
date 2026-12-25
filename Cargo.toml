@@ -17,7 +17,7 @@ categories = ["mathematics", "science", "algorithms"]
 looma = "0.4"
 # The reader and writer of `.mim` model files (no dependencies either). It
 # is not on crates.io, so a commit is pinned.
-mim = { git = "https://github.com/gsoultan/mimir-model", rev = "bf89d58bbec5bb278ad6fb8d9707b5575b838439" }
+mim = { git = "https://github.com/gsoultan/mimir-model", rev = "cd6ce982bf247a7908655b3f866304393728c862" }
 
 [package.metadata.docs.rs]
 all-features = true
