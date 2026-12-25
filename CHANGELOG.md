@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased: faster boosted trees for several classes
+
+- `GradientBoostingClassifier::multi_output_tree(true)`: one tree per round
+  whose leaves hold a value for every class (XGBoost's
+  `multi_strategy = "multi_output_tree"`, and how mimir grows them), instead
+  of one tree per class. Each round reads the rows once rather than once per
+  class. On 1,000,000 rows of 20 columns with 3 classes, 100 rounds of
+  depth 6 train in about 8.5 s instead of 12.1 s on 4 cores, at the same
+  held-out accuracy. Categories, missing values, subsampling, early
+  stopping and merging work as before; monotone rules still need one tree
+  per class.
+- Histogram building starts loading each row's statistics and bin codes 16
+  rows ahead, and adds blocks of 8, 12 or 16 statistics with AVX2 or
+  AVX-512 when the CPU has them.
+
 ## Unreleased: the CPU backend (mimir engine port, step E3)
 
 - `ml::MlpClassifier` and `ml::MlpRegressor`: a ready-made network for

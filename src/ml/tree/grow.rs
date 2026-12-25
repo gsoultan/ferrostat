@@ -921,6 +921,10 @@ impl<C: Criterion> Grower<'_, C> {
             2 => self.fill_dim::<2>(rows, features, all, hist),
             3 => self.fill_dim::<3>(rows, features, all, hist),
             4 => self.fill_dim::<4>(rows, features, all, hist),
+            // Wide blocks (several classes at once) add as whole vectors.
+            8 => super::simd::wide(|| self.fill_dim::<8>(rows, features, all, hist)),
+            12 => super::simd::wide(|| self.fill_dim::<12>(rows, features, all, hist)),
+            16 => super::simd::wide(|| self.fill_dim::<16>(rows, features, all, hist)),
             dim => {
                 let (b, d) = (self.bins.max_bins, self.bins.d);
                 for &i in rows {
@@ -938,7 +942,7 @@ impl<C: Criterion> Grower<'_, C> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn fill_dim<const D: usize>(
         &self,
         rows: &[u32],
@@ -949,7 +953,16 @@ impl<C: Criterion> Grower<'_, C> {
         let (b, d) = (self.bins.max_bins, self.bins.d);
         let (h, _) = hist.as_chunks_mut::<D>();
         let (stats, _) = self.stats.as_chunks::<D>();
-        for &i in rows {
+        // How many rows ahead to start loading a row's statistics and codes.
+        const AHEAD: usize = 16;
+        for (j, &i) in rows.iter().enumerate() {
+            if let Some(&n) = rows.get(j + AHEAD) {
+                let n = n as usize;
+                if let (Some(sn), Some(cn)) = (stats.get(n), self.bins.codes.get(n * d)) {
+                    super::simd::prefetch(sn);
+                    super::simd::prefetch(cn);
+                }
+            }
             let i = i as usize;
             let s = stats[i];
             let codes = &self.bins.codes[i * d..(i + 1) * d];
