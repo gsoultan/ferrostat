@@ -249,6 +249,81 @@ impl Criterion for BoostCrit<'_> {
     }
 }
 
+/// Row statistics `[Σh, h₀, g₀, h₁, g₁, …]` for a tree whose leaves hold
+/// one value per class (XGBoost's `multi_output_tree`): a split's score is
+/// the sum of each class's second-order score, and `min_child_weight`
+/// bounds the Hessian summed over the classes.
+struct MultiCrit {
+    k: usize,
+    lambda: f64,
+    alpha: f64,
+    max_delta: f64,
+    min_child_weight: f64,
+}
+
+impl MultiCrit {
+    #[inline]
+    fn class_weight(&self, h: f64, g: f64) -> f64 {
+        let den = h + self.lambda;
+        if den <= 0.0 {
+            return 0.0;
+        }
+        let t = if g > self.alpha {
+            g - self.alpha
+        } else if g < -self.alpha {
+            g + self.alpha
+        } else {
+            0.0
+        };
+        let w = -t / den;
+        if self.max_delta > 0.0 {
+            w.clamp(-self.max_delta, self.max_delta)
+        } else {
+            w
+        }
+    }
+}
+
+/// The statistics per row for `k` classes: the Hessian summed over the
+/// classes, then each class's Hessian and gradient.
+fn multi_dim(k: usize) -> usize {
+    1 + 2 * k
+}
+
+impl Criterion for MultiCrit {
+    fn dim(&self) -> usize {
+        multi_dim(self.k)
+    }
+    fn leaf_width(&self) -> usize {
+        self.k
+    }
+    fn score(&self, s: &[f64], _lo: f64, _hi: f64) -> f64 {
+        let mut total = 0.0;
+        for hg in s[1..1 + 2 * self.k].as_chunks::<2>().0 {
+            let (h, g) = (hg[0], hg[1]);
+            let w = self.class_weight(h, g);
+            total -= 2.0 * (g * w + self.alpha * w.abs()) + (h + self.lambda) * w * w;
+        }
+        total
+    }
+    fn valid(&self, s: &[f64]) -> bool {
+        s[0] >= self.min_child_weight
+    }
+    fn leaf(&self, s: &[f64], _lo: f64, _hi: f64, out: &mut [f64]) {
+        for (o, hg) in out.iter_mut().zip(s[1..].as_chunks::<2>().0) {
+            *o = self.class_weight(hg[0], hg[1]);
+        }
+    }
+    /// One order of the categories per class, each by that class's
+    /// gradient over its smoothed Hessian.
+    fn orders(&self) -> usize {
+        self.k
+    }
+    fn cat_key(&self, s: &[f64], o: usize) -> f64 {
+        s[2 + 2 * o] / (s[1 + 2 * o] + CAT_SMOOTH)
+    }
+}
+
 /// Settings shared by both boosters.
 #[derive(Debug, Clone, PartialEq)]
 struct BoostParams {
@@ -269,6 +344,9 @@ struct BoostParams {
     monotone: Vec<i8>,
     early_stopping: Option<usize>,
     cats: Vec<Category>,
+    /// One tree per round with a value per class in each leaf, rather
+    /// than one tree per class.
+    multi_output: bool,
 }
 
 impl BoostParams {
@@ -291,6 +369,7 @@ impl BoostParams {
             monotone: Vec::new(),
             early_stopping: None,
             cats: Vec::new(),
+            multi_output: false,
         }
     }
 
@@ -476,6 +555,8 @@ pub(super) struct Booster {
     pub importances: Vec<f64>,
     pub best_round: usize,
     pub groups: Option<Vec<u32>>,
+    /// Each tree's leaves hold `outputs` values (one tree per round).
+    pub vector: bool,
 }
 
 impl Booster {
@@ -483,6 +564,14 @@ impl Booster {
     #[inline]
     fn raw_row(&self, row: &[f64], out: &mut [f64]) {
         out.copy_from_slice(&self.base);
+        if self.vector {
+            for t in &self.trees {
+                for (o, v) in out.iter_mut().zip(t.predict(row)) {
+                    *o += v;
+                }
+            }
+            return;
+        }
         if let Some(g) = &self.groups {
             for (t, &o) in self.trees.iter().zip(g) {
                 out[o as usize] += t.predict(row)[0];
@@ -517,7 +606,13 @@ impl Booster {
             check_len(first.n_features, b.n_features)?;
             check_len(first.outputs, b.outputs)?;
         }
-        let grouped = bs.iter().any(|b| b.groups.is_some());
+        let vector = first.vector && first.outputs > 1;
+        if bs.iter().any(|b| (b.vector && b.outputs > 1) != vector) {
+            return Err(StatError::InvalidParameter(
+                "models with one tree per class and with a value per class in each leaf can't be merged",
+            ));
+        }
+        let grouped = !vector && bs.iter().any(|b| b.groups.is_some());
         let total: usize = bs.iter().map(|b| b.trees.len()).sum();
         let mut trees = Vec::new();
         trees
@@ -546,7 +641,11 @@ impl Booster {
                 trees.push(t);
             }
         }
-        let rounds = total / first.outputs.max(1);
+        let rounds = if vector {
+            total
+        } else {
+            total / first.outputs.max(1)
+        };
         Ok(Booster {
             trees,
             base,
@@ -559,6 +658,7 @@ impl Booster {
             ),
             best_round: rounds.saturating_sub(1),
             groups: grouped.then_some(groups),
+            vector,
         })
     }
 }
@@ -763,7 +863,24 @@ fn boost(
         row.copy_from_slice(&base);
     }
     let mut lse = if k > 1 { try_vec(n, 0.0)? } else { Vec::new() };
-    let mut stats = try_vec(2 * n, 0.0)?;
+    let multi = params.multi_output && k > 1;
+    if multi && params.monotone.iter().any(|&m| m != 0) {
+        return Err(StatError::InvalidParameter(
+            "monotone constraints need one tree per class",
+        ));
+    }
+    let multi_crit = MultiCrit {
+        k,
+        lambda: params.lambda,
+        alpha: params.alpha,
+        max_delta,
+        min_child_weight: params.min_child_weight,
+    };
+    let stat_width = if multi { multi_dim(k) } else { 2 };
+    let stats_len = n
+        .checked_mul(stat_width)
+        .ok_or(StatError::InvalidParameter("allocation too large"))?;
+    let mut stats = try_vec(stats_len, 0.0)?;
     let mut work = GrowWork::new(n, d)?;
     let mut rows: Vec<u32> = Vec::new();
     let mut features: Vec<u32> = Vec::new();
@@ -805,7 +922,7 @@ fn boost(
             features.clear();
             features.extend_from_slice(allowed);
         }
-        if k > 1 {
+        if k > 1 && !multi {
             let sc = &scores;
             par::rows(&mut lse, 1, 4 * k, |first, block| {
                 for (j, o) in block.iter_mut().enumerate() {
@@ -815,7 +932,71 @@ fn boost(
             });
         }
         round_trees.clear();
+        if multi {
+            let sc = &scores;
+            let dim = multi_dim(k);
+            // One pass: each row's log-sum-exp, then its k gradients.
+            par::rows(&mut stats, dim, 16 * k, |first, block| {
+                for (j, s) in block.chunks_exact_mut(dim).enumerate() {
+                    let i = first + j;
+                    let f = &sc[i * k..(i + 1) * k];
+                    // The softmax with one exponential per class: each
+                    // class's e^(f − max) is parked in its gradient slot,
+                    // then turned into p − [y = class] and p(1 − p).
+                    let m = f.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let mut sum = 0.0;
+                    for (class, &fc) in f.iter().enumerate() {
+                        let e = (fc - m).exp();
+                        s[2 + 2 * class] = e;
+                        sum += e;
+                    }
+                    let inv = 1.0 / sum;
+                    let label = y[i] as usize;
+                    let mut total = 0.0;
+                    for class in 0..k {
+                        let p = s[2 + 2 * class] * inv;
+                        let h = (p * (1.0 - p)).max(1e-16);
+                        s[1 + 2 * class] = h;
+                        s[2 + 2 * class] = p - if class == label { 1.0 } else { 0.0 };
+                        total += h;
+                    }
+                    s[0] = total;
+                }
+            });
+            let grower = Grower {
+                bins: &bins,
+                stats: &stats,
+                crit: &multi_crit,
+                raw: None,
+                config,
+                shared,
+            };
+            let cr = match col_rng.as_mut() {
+                Some(r) => r,
+                None => &mut *rng,
+            };
+            let grown = grower.grow(&rows, &features, cr, &mut importance, &mut work)?;
+            let mut tree = grown.tree;
+            tree.scale(params.learning_rate);
+            {
+                // Every row walks the tree on its bin codes, in parallel:
+                // cheaper than scattering k values to each leaf's rows.
+                let (t, b) = (&tree, &bins);
+                par::rows(&mut scores, k, 8 * k, |first, block| {
+                    for (j, row) in block.chunks_exact_mut(k).enumerate() {
+                        let v = t.values(t.leaf_binned(b, first + j));
+                        for (o, d) in row.iter_mut().zip(v) {
+                            *o += d;
+                        }
+                    }
+                });
+            }
+            round_trees.push(tree);
+        }
         for class in 0..k {
+            if multi {
+                break;
+            }
             let (sc, ls) = (&scores, &lse);
             par::rows(&mut stats, 2, 16, |first, block| {
                 for (j, s) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
@@ -882,8 +1063,16 @@ fn boost(
             par::rows(&mut val_scores, k, 8 * k, |first, block| {
                 for (j, row) in block.chunks_exact_mut(k).enumerate() {
                     let xr = xv.row(first + j);
-                    for (s, t) in row.iter_mut().zip(rt) {
-                        *s += t.predict(xr)[0];
+                    if multi {
+                        for t in rt {
+                            for (s, v) in row.iter_mut().zip(t.predict(xr)) {
+                                *s += v;
+                            }
+                        }
+                    } else {
+                        for (s, t) in row.iter_mut().zip(rt) {
+                            *s += t.predict(xr)[0];
+                        }
                     }
                 }
             });
@@ -909,14 +1098,14 @@ fn boost(
             best_round = round;
         }
         trees
-            .try_reserve(k)
+            .try_reserve(round_trees.len())
             .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
         trees.append(&mut round_trees);
         if stop {
             break;
         }
     }
-    trees.truncate((best_round + 1) * k);
+    trees.truncate((best_round + 1) * if multi { 1 } else { k });
     for t in &mut trees {
         tag_widths(t, &params.cats);
     }
@@ -932,6 +1121,7 @@ fn boost(
         importances: importance,
         best_round,
         groups: None,
+        vector: multi,
     })
 }
 
@@ -1176,6 +1366,17 @@ impl GradientBoostingClassifier {
     /// `scale_pos_weight`, default 1).
     pub fn pos_weight(mut self, w: f64) -> Self {
         self.pos_weight = w;
+        self
+    }
+
+    /// Grows one tree per round whose leaves hold a value for every class
+    /// (XGBoost's `multi_strategy = "multi_output_tree"`), instead of one
+    /// tree per class. With three or more classes it trains several times
+    /// faster, as each round reads the rows once rather than once per
+    /// class; it can't be used with monotone constraints. Two classes
+    /// grow one tree per round either way.
+    pub fn multi_output_tree(mut self, on: bool) -> Self {
+        self.params.multi_output = on;
         self
     }
 

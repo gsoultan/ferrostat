@@ -123,6 +123,16 @@ fn product(d: &[usize]) -> Result<usize> {
 }
 
 impl Conv {
+    /// Whether a window reaches past the image on any side: before it, or
+    /// only after it, as an even stride over an odd window can.
+    fn padded(&self) -> bool {
+        (0..3).any(|d| {
+            let last = self.o[d].saturating_sub(1).saturating_mul(self.stride[d]);
+            let reach = (self.k[d].saturating_sub(1)).saturating_mul(self.dil[d]);
+            self.pad[d] > 0 || last.saturating_add(reach) >= self.i[d]
+        })
+    }
+
     /// The sizes of the image, the weights and the output.
     fn check(&self, x: usize, w: usize, y: usize) -> Result<()> {
         let Self { n, g, c, m, .. } = *self;
@@ -176,14 +186,6 @@ impl Conv {
             o: self.i,
             pad,
             ..*self
-        })
-    }
-
-    /// Whether a window reaches past the image, before it or after it.
-    fn padded(&self) -> bool {
-        (0..3).any(|d| {
-            let last = (self.o[d].max(1) - 1) * self.stride[d] + self.dil[d] * (self.k[d] - 1);
-            self.pad[d] > 0 || last >= self.pad[d] + self.i[d]
         })
     }
 
@@ -1230,6 +1232,18 @@ mod tests {
         };
         for cv in [
             base,
+            // Padding only after the image, as ONNX's SAME_UPPER gives.
+            Conv {
+                n: 4,
+                g: 4,
+                c: 2,
+                m: 2,
+                stride: [1, 2, 2],
+                pad: [0; 3],
+                i: [1, 16, 16],
+                o: [1, 8, 8],
+                ..base
+            },
             Conv { n: 9, ..base },
             Conv {
                 n: 2,
