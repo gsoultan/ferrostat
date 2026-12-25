@@ -14,7 +14,8 @@
   operations of Metal 4 where they are. Decompositions, gamma and Poisson
   samples, and a few very long lines are computed by the CPU, on copies.
 - Results are within about 1e-6 of a tensor's largest element of the CPU's,
-  and uniform random numbers are the same to the bit. A product by quantized
+  and uniform random numbers are the same to the bit. On a Mac, a power below
+  1.2e-38, the smallest normal number, may come out as 0. A product by quantized
   weights is nearer to the definition than the CPU's, which rounds the other
   operand to 8 bits. An index out of range or an integer division by zero is
   an error, and leaves every tensor as it was.

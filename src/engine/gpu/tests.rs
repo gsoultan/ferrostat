@@ -147,6 +147,12 @@ fn check_with(what: &str, near: Near, host: bool, f: impl Fn(&mut Engine) -> Res
     for (name, d) in devices() {
         let mut g = on(d);
         ON_CPU.set(0);
+        // Metal's functions may give 0 for a number below the normal ones.
+        let tiny = if *name == "a real Metal" {
+            f64::from(f32::MIN_POSITIVE)
+        } else {
+            0.0
+        };
         let ts = f(&mut g).unwrap();
         let got = values(&mut g, &ts).unwrap_or_else(|e| panic!("{what} on {name}: {e}"));
         let left = ON_CPU.get();
@@ -160,8 +166,10 @@ fn check_with(what: &str, near: Near, host: bool, f: impl Fn(&mut Engine) -> Res
             assert_eq!(a.len(), b.len());
             for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
                 let far = (a - b).abs();
-                let ok =
-                    a == b || a.is_nan() && b.is_nan() || far <= near.0 * b.abs() + near.1 * top;
+                let ok = a == b
+                    || a.is_nan() && b.is_nan()
+                    || far <= near.0 * b.abs() + near.1 * top
+                    || far < tiny;
                 assert!(
                     ok,
                     "{what} on {name}: output {o} has {a:e} at {i}, not {b:e}"
