@@ -468,44 +468,6 @@ pub fn percentile_rank(data: &[f64], score: f64, kind: PercentileKind) -> Result
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_is_linear() {
-        let d = [1.0, 2.0, 3.0, 4.0, 5.0];
-        assert_eq!(quantile(&d, 0.25).unwrap(), 2.0);
-        assert_eq!(quantile(&d, 0.0).unwrap(), 1.0);
-        assert_eq!(quantile(&d, 1.0).unwrap(), 5.0);
-        assert!(quantile(&d, 1.5).is_err());
-        assert_eq!(QuantileMethod::from_r_type(7), Some(QuantileMethod::Linear));
-        assert_eq!(QuantileMethod::from_r_type(0), None);
-    }
-
-    #[test]
-    fn percentile_ranks() {
-        // SciPy docs: percentileofscore([1, 2, 3, 3, 4], 3, kind=...)
-        let d = [1.0, 2.0, 3.0, 3.0, 4.0];
-        assert_eq!(
-            percentile_rank(&d, 3.0, PercentileKind::Rank).unwrap(),
-            70.0
-        );
-        assert_eq!(
-            percentile_rank(&d, 3.0, PercentileKind::Weak).unwrap(),
-            80.0
-        );
-        assert_eq!(
-            percentile_rank(&d, 3.0, PercentileKind::Strict).unwrap(),
-            40.0
-        );
-        assert_eq!(
-            percentile_rank(&d, 3.0, PercentileKind::Mean).unwrap(),
-            60.0
-        );
-    }
-}
-
 /// How [`quantile_cuts`] places its cut points, matching the `method`
 /// argument of Python's `statistics.quantiles`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -575,4 +537,42 @@ pub fn quantile_cuts(data: &[f64], n: usize, method: CutMethod) -> Result<Vec<f6
         Ok(())
     })?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_is_linear() {
+        let d = [1.0, 2.0, 3.0, 4.0, 5.0];
+        assert_eq!(quantile(&d, 0.25).unwrap(), 2.0);
+        assert_eq!(quantile(&d, 0.0).unwrap(), 1.0);
+        assert_eq!(quantile(&d, 1.0).unwrap(), 5.0);
+        assert!(quantile(&d, 1.5).is_err());
+        assert_eq!(QuantileMethod::from_r_type(7), Some(QuantileMethod::Linear));
+        assert_eq!(QuantileMethod::from_r_type(0), None);
+    }
+
+    #[test]
+    fn percentile_ranks() {
+        // SciPy docs: percentileofscore([1, 2, 3, 3, 4], 3, kind=...)
+        let d = [1.0, 2.0, 3.0, 3.0, 4.0];
+        assert_eq!(
+            percentile_rank(&d, 3.0, PercentileKind::Rank).unwrap(),
+            70.0
+        );
+        assert_eq!(
+            percentile_rank(&d, 3.0, PercentileKind::Weak).unwrap(),
+            80.0
+        );
+        assert_eq!(
+            percentile_rank(&d, 3.0, PercentileKind::Strict).unwrap(),
+            40.0
+        );
+        assert_eq!(
+            percentile_rank(&d, 3.0, PercentileKind::Mean).unwrap(),
+            60.0
+        );
+    }
 }

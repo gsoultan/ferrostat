@@ -245,6 +245,60 @@ pub fn correlation_matrix(data: &Matrix) -> Result<Matrix> {
     Ok(r)
 }
 
+/// Slope and intercept of a simple linear regression, as returned by
+/// [`linear_regression`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinearFit {
+    /// The slope.
+    pub slope: f64,
+    /// The intercept (0 for [`linear_regression_through_origin`]).
+    pub intercept: f64,
+}
+
+impl LinearFit {
+    /// The fitted value `intercept + slope · x`.
+    pub fn predict(&self, x: f64) -> f64 {
+        self.intercept + self.slope * x
+    }
+}
+
+/// Ordinary least-squares line `y ≈ slope · x + intercept`, like Python's
+/// `statistics.linear_regression`. Needs at least two points and `x`
+/// values that are not all equal.
+pub fn linear_regression(x: &[f64], y: &[f64]) -> Result<LinearFit> {
+    check_pair(x, y)?;
+    // Accurate means (NaN detected in-pass), then one fused pass for the
+    // centered cross products. No allocation.
+    let cx = kernels::checked_center(x)?;
+    let cy = kernels::checked_center(y)?;
+    let [sxx, _, sxy] = kernels::cross_sums(x, y, cx, cy);
+    if sxx == 0.0 {
+        return Err(invalid("x values are all equal"));
+    }
+    let slope = sxy / sxx;
+    Ok(LinearFit {
+        slope,
+        intercept: cy.hi - slope * cx.hi,
+    })
+}
+
+/// Least-squares line through the origin, `y ≈ slope · x`, like Python's
+/// `statistics.linear_regression(x, y, proportional=True)`.
+pub fn linear_regression_through_origin(x: &[f64], y: &[f64]) -> Result<LinearFit> {
+    check_same_len(x, y)?;
+    check_data(x)?;
+    check_data(y)?;
+    let zero = kernels::Center { hi: 0.0, lo: 0.0 };
+    let [sxx, _, sxy] = kernels::cross_sums(x, y, zero, zero);
+    if sxx == 0.0 {
+        return Err(invalid("x values are all zero"));
+    }
+    Ok(LinearFit {
+        slope: sxy / sxx,
+        intercept: 0.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,58 +368,4 @@ mod tests {
         assert!(pearson(&x, &[1.0, 1.0, 1.0, 1.0]).is_err());
         assert!(pearson(&x, &[1.0]).is_err());
     }
-}
-
-/// Slope and intercept of a simple linear regression, as returned by
-/// [`linear_regression`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LinearFit {
-    /// The slope.
-    pub slope: f64,
-    /// The intercept (0 for [`linear_regression_through_origin`]).
-    pub intercept: f64,
-}
-
-impl LinearFit {
-    /// The fitted value `intercept + slope · x`.
-    pub fn predict(&self, x: f64) -> f64 {
-        self.intercept + self.slope * x
-    }
-}
-
-/// Ordinary least-squares line `y ≈ slope · x + intercept`, like Python's
-/// `statistics.linear_regression`. Needs at least two points and `x`
-/// values that are not all equal.
-pub fn linear_regression(x: &[f64], y: &[f64]) -> Result<LinearFit> {
-    check_pair(x, y)?;
-    // Accurate means (NaN detected in-pass), then one fused pass for the
-    // centered cross products. No allocation.
-    let cx = kernels::checked_center(x)?;
-    let cy = kernels::checked_center(y)?;
-    let [sxx, _, sxy] = kernels::cross_sums(x, y, cx, cy);
-    if sxx == 0.0 {
-        return Err(invalid("x values are all equal"));
-    }
-    let slope = sxy / sxx;
-    Ok(LinearFit {
-        slope,
-        intercept: cy.hi - slope * cx.hi,
-    })
-}
-
-/// Least-squares line through the origin, `y ≈ slope · x`, like Python's
-/// `statistics.linear_regression(x, y, proportional=True)`.
-pub fn linear_regression_through_origin(x: &[f64], y: &[f64]) -> Result<LinearFit> {
-    check_same_len(x, y)?;
-    check_data(x)?;
-    check_data(y)?;
-    let zero = kernels::Center { hi: 0.0, lo: 0.0 };
-    let [sxx, _, sxy] = kernels::cross_sums(x, y, zero, zero);
-    if sxx == 0.0 {
-        return Err(invalid("x values are all zero"));
-    }
-    Ok(LinearFit {
-        slope: sxy / sxx,
-        intercept: 0.0,
-    })
 }
