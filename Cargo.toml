@@ -13,7 +13,7 @@ categories = ["mathematics", "science", "algorithms"]
 [dependencies]
 # The only dependency, approved by the maintainer: a zero-allocation
 # data-parallel runtime (pure std, no dependencies of its own).
-looma = "0.3"
+looma = "0.4"
 
 [package.metadata.docs.rs]
 all-features = true
