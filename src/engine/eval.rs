@@ -14,10 +14,11 @@
 
 use super::gomath;
 use super::graph::DType;
-use super::half::{self, words, Brain, Ieee};
+use super::half::{self, words, Brain, Half, Ieee};
 use super::view::{Runs, View};
 use crate::error::{Result, StatError};
 use crate::special;
+use crate::tensor::fast;
 use std::ops::Range;
 
 /// Elements computed at a time.
@@ -32,7 +33,7 @@ pub(super) const MAX_INS: usize = 16;
 /// An elementwise operation of a program, by the type it computes in.
 /// `Int32` values lie in the `f32` registers as their bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum EOp {
+pub(crate) enum EOp {
     /// Copy an input that is not read in place into a register.
     Load,
     /// The same from an input of a half type.
@@ -73,6 +74,46 @@ pub(super) enum EOp {
     Widen,
     RoundB,
     RoundH,
+    /// Functions of [`fast`], within 0.501 units in the last place.
+    Exp,
+    Ln,
+    Pow,
+    Tanh,
+    Sigmoid,
+    Silu,
+    GeluTanh,
+    Gelu,
+    FastErf,
+    Trunc,
+    /// Integer division toward zero and its remainder, 0 for a divisor 0.
+    DivZ,
+    RemZ,
+    And,
+    Or,
+    Xor,
+    /// Shifts by 32 bits or more leave 0, or the sign.
+    Shl,
+    Shr,
+    /// The same of `u32`.
+    DivU,
+    RemU,
+    ShrU,
+    /// Integers as floats, rounded to odd if they do not fit, so that a
+    /// second rounding to fewer bits gives the nearest value.
+    OddI,
+    OddU,
+    ToFU,
+    /// Floats as `u32`, saturated.
+    ToU,
+    Cos,
+    /// The nearest 8-bit float of the OCP types, saturated.
+    RoundE4,
+    RoundE5,
+    /// The bits of a binary16 or of an E4M3, and the float of such bits.
+    BitsH,
+    BitsE4,
+    OfBitsH,
+    OfBitsE4,
 }
 
 /// An operand.
@@ -474,7 +515,9 @@ impl EOp {
     fn cost(self) -> usize {
         match self {
             EOp::Log1p | EOp::Expm1 | EOp::Erf => 32,
-            EOp::RoundB | EOp::RoundH => 4,
+            EOp::RoundB | EOp::RoundH | EOp::Exp | EOp::Tanh | EOp::Sigmoid | EOp::Silu => 4,
+            EOp::GeluTanh | EOp::Gelu | EOp::FastErf | EOp::Ln | EOp::Pow => 8,
+            EOp::DivZ | EOp::RemZ | EOp::DivU | EOp::RemU | EOp::Cos => 8,
             EOp::ErfInv | EOp::Lgamma | EOp::Digamma | EOp::Trigamma => 64,
             _ => 1,
         }
@@ -536,6 +579,51 @@ fn apply(op: EOp, dst: &mut [f32], a: Lane<'_>, b: Lane<'_>, c: Lane<'_>) -> Res
         EOp::WhereI => sel(dst, a, b, c, |c| i(c) != 0),
         EOp::ToI => un(dst, a, |x| f(x as i32)),
         EOp::ToF => un(dst, a, |x| i(x) as f32),
+        EOp::Exp => un(dst, a, fast::exp),
+        EOp::Ln => un(dst, a, fast::ln),
+        EOp::Pow => bin(dst, a, b, fast::pow),
+        EOp::Tanh => un(dst, a, fast::tanh),
+        EOp::Sigmoid => un(dst, a, fast::sigmoid),
+        EOp::Silu => un(dst, a, fast::silu),
+        EOp::GeluTanh => un(dst, a, fast::gelu_tanh),
+        EOp::Gelu => un(dst, a, fast::gelu),
+        EOp::FastErf => un(dst, a, fast::erf),
+        EOp::Trunc => un(dst, a, f32::trunc),
+        EOp::DivZ => bin(dst, a, b, |x, y| {
+            let y = i(y);
+            f(if y == 0 { 0 } else { i(x).wrapping_div(y) })
+        }),
+        EOp::RemZ => bin(dst, a, b, |x, y| {
+            let y = i(y);
+            f(if y == 0 { 0 } else { i(x).wrapping_rem(y) })
+        }),
+        EOp::And => bin(dst, a, b, |x, y| f(i(x) & i(y))),
+        EOp::Or => bin(dst, a, b, |x, y| f(i(x) | i(y))),
+        EOp::Xor => bin(dst, a, b, |x, y| f(i(x) ^ i(y))),
+        EOp::Shl => bin(dst, a, b, |x, y| {
+            f32::from_bits(x.to_bits().checked_shl(y.to_bits()).unwrap_or(0))
+        }),
+        EOp::DivU => bin(dst, a, b, |x, y| {
+            f32::from_bits(x.to_bits().checked_div(y.to_bits()).unwrap_or(0))
+        }),
+        EOp::RemU => bin(dst, a, b, |x, y| {
+            f32::from_bits(x.to_bits().checked_rem(y.to_bits()).unwrap_or(0))
+        }),
+        EOp::ShrU => bin(dst, a, b, |x, y| {
+            f32::from_bits(x.to_bits().checked_shr(y.to_bits()).unwrap_or(0))
+        }),
+        EOp::OddI => un(dst, a, |x| half::odd(f64::from(i(x)))),
+        EOp::OddU => un(dst, a, |x| half::odd(f64::from(x.to_bits()))),
+        EOp::ToFU => un(dst, a, |x| x.to_bits() as f32),
+        EOp::ToU => un(dst, a, |x| f32::from_bits(x as u32)),
+        EOp::Cos => un(dst, a, |x| gomath::sin_cos(f64::from(x)).1 as f32),
+        EOp::RoundE4 => un(dst, a, half::e4m3),
+        EOp::RoundE5 => un(dst, a, half::e5m2),
+        EOp::BitsH => un(dst, a, |x| f32::from_bits(Ieee::near(x))),
+        EOp::BitsE4 => un(dst, a, |x| f32::from_bits(half::e4m3_bits(x))),
+        EOp::OfBitsH => un(dst, a, |x| Ieee::wide(x.to_bits() & 0xFFFF)),
+        EOp::OfBitsE4 => un(dst, a, |x| half::of_e4m3(x.to_bits())),
+        EOp::Shr => bin(dst, a, b, |x, y| f(i(x) >> y.to_bits().min(31))),
     }
     Ok(())
 }

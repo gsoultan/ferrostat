@@ -115,6 +115,7 @@ pub mod llm;
 pub mod map;
 pub mod metrics;
 pub mod ml;
+pub mod model;
 pub mod nn;
 pub mod numeric;
 pub mod parquet;

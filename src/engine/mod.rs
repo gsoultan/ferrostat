@@ -23,12 +23,14 @@ mod gomath;
 mod graph;
 mod half;
 mod plan;
+mod slices;
 mod view;
 mod whole;
 mod window;
 
-pub(crate) use eval::{simd, wide, Job};
+pub(crate) use eval::{simd, wide, EOp, Job};
 pub use extra::{Attention, Pattern};
 pub use graph::{DType, Engine, Lazy, Mark};
+pub(crate) use slices::Tape;
 pub use view::{Dims, MAX_RANK};
 pub use window::Window;

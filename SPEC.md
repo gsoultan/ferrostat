@@ -20,7 +20,7 @@ A **pure Rust** statistics and machine learning library for Rust applications:
 - **Builders for configuration**, then `fit`, then `predict`/`transform` (traits `Fit`, `Predict`, `Transform`).
 - **Rich results.** Tests and models return result structs (statistic, p-value, degrees of freedom, confidence interval) that implement `Display`, not bare floats.
 - **Reproducible randomness.** The crate has its own seedable RNG; anything random takes it explicitly.
-- **Only approved dependencies.** No third-party crate unless the maintainer names it. The one approved crate is [looma](https://crates.io/crates/looma), a zero-allocation data-parallel runtime with no dependencies of its own; it is always on and runs every multi-core loop. Everything else is built on `std`:
+- **Only approved dependencies.** No third-party crate unless the maintainer names it. Two are approved, neither with dependencies of its own: [looma](https://crates.io/crates/looma), a zero-allocation data-parallel runtime, which is always on and runs every multi-core loop, and `mim`, the reader and writer of [`.mim` model files](https://github.com/gsoultan/mimir-model) (decision of 2026-12-22). `mim` comes from git, so publishing on crates.io waits for it. Everything else is built on `std`:
   - Saving and loading trained models uses a small versioned format of our own.
 - **Performance contract.** Prediction, transforms and metrics have allocation-free `*_into` forms; fits allocate their buffers once and nothing per iteration; parallel sums use a fixed block order, so results are bit-identical on any number of threads; every iterative algorithm has an iteration cap and reports `NoConvergence` instead of hanging.
 - **Trustworthy numbers.** Every function is checked against reference values in the test suite.
@@ -70,6 +70,7 @@ ferrostat/
 ├── forecast       Holt–Winters, Croston, global boosted forecaster, events, hierarchical reconciliation
 ├── tensor         tensors and reverse-mode autograd (tape, broadcasting, matmul, conv)
 ├── engine         lazy tensor graph with fusion, memory planning and autograd (mimir's engine)
+├── model          .mim model files, sessions, weights by name
 ├── train          training loop, metrics, checkpoints (mimir's nn.Fit)
 ├── data           batches from memory, CSV, Parquet and IDX files
 ├── parquet        Parquet reader
@@ -166,7 +167,8 @@ Every distribution gets the same API: `pdf`/`pmf`, `ln_pdf`, `cdf`, `sf`, `ppf`,
 - [x] Large language models: Llama/Qwen/Gemma-style decoders (GQA, RoPE, sliding windows, soft caps), training loss with learn masks, KV-cache decoding, top-k/top-p sampling, LoRA fine-tuning, save and merge.
 - [x] Text: BERT's WordPiece tokenizer (matches Hugging Face), vocabulary building, BERT encoder and classifier with padding masks.
 - [x] Training loop with checkpoints, replicas and memory budgets, and data streams from memory, CSV, Parquet and IDX files, compressed or not (mimir's `nn.Fit` and `data`).
-- [ ] Engine, later (mimir engine port): model files, GPU backends.
+- [x] Model files: every operation and composite of `.mim`, weights by name, and language models (Llama, Qwen 2/3, Gemma 2/3, Phi 3) that generate, score, fine-tune with LoRA, merge, quantize and save.
+- [ ] Engine, later (mimir engine port): GGUF import, GPU backends.
 - [x] AutoML: search over boosted trees, forests, linear models, SVMs, k-NN and naive Bayes by cross-validated log loss or RMSE (held-out fifth past 20 000 rows), with greedy ensemble selection (Caruana et al. 2004).
 - [x] Multi-core fitting and prediction on looma.
 - [x] Fitting on shares of the rows: gradient boosting across processes from shared histogram sums (a `Group` trait), and merging forests, boosted ensembles and linear models fit apart.
