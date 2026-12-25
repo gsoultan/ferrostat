@@ -7,7 +7,7 @@
   `multi_strategy = "multi_output_tree"`, and how mimir grows them), instead
   of one tree per class. Each round reads the rows once rather than once per
   class. On 1,000,000 rows of 20 columns with 3 classes, 100 rounds of
-  depth 6 train in about 8.5 s instead of 12.1 s on 4 cores, at the same
+  depth 6 train in about 9 s instead of 12.1 s on 4 cores, at the same
   held-out accuracy. Categories, missing values, subsampling, early
   stopping and merging work as before; monotone rules still need one tree
   per class.
