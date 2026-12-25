@@ -28,6 +28,12 @@ pub(crate) trait Criterion: Sync {
     /// How good a node is (higher is better), with its output bounded to
     /// `[lo, hi]` (only gradient boosting uses the bounds).
     fn score(&self, s: &[f64], lo: f64, hi: f64) -> f64;
+    /// Set when a node's score is no more than the sum over its Hessian–
+    /// gradient pairs of `g² / (h + λ)`, which a search can take many bins
+    /// at a time.
+    fn ridge(&self) -> Option<Ridge> {
+        None
+    }
     /// Whether a child with these statistics is allowed.
     fn valid(&self, s: &[f64]) -> bool;
     /// The leaf's output values.
@@ -58,6 +64,14 @@ pub(crate) trait Criterion: Sync {
             0.0
         }
     }
+}
+
+/// See [`Criterion::ridge`].
+#[derive(Clone, Copy)]
+pub(crate) struct Ridge {
+    pub lambda: f64,
+    /// The least Hessian, summed over the pairs, of a child.
+    pub least: f64,
 }
 
 /// Growth limits.
@@ -259,20 +273,25 @@ impl Tree {
             if n.feature == LEAF {
                 return n.left as usize;
             }
-            let f = n.feature as usize;
-            let c = bins.cols[f * bins.n + i];
-            let left = if n.set == NO_SET && c <= n.bin {
-                true
-            } else if c as usize == bins.miss_code(f) {
-                n.miss_left
-            } else {
-                n.set != NO_SET && self.sets[n.set as usize].has(c as usize)
-            };
+            let left = self.goes_left(bins, n, bins.cols[n.feature as usize * bins.n + i]);
             k = if left {
                 n.left as usize
             } else {
                 n.right as usize
             };
+        }
+    }
+
+    /// Whether split `n` sends a training row left, from its code `c` of
+    /// the split's feature.
+    #[inline]
+    pub fn goes_left(&self, bins: &Bins, n: &Node, c: u8) -> bool {
+        if n.set == NO_SET && c <= n.bin {
+            true
+        } else if c as usize == bins.miss_code(n.feature as usize) {
+            n.miss_left
+        } else {
+            n.set != NO_SET && self.sets[n.set as usize].has(c as usize)
         }
     }
 
@@ -340,28 +359,28 @@ pub(crate) struct Grown {
     pub leaf_rows: Vec<(usize, usize)>,
 }
 
-struct Split {
-    gain: f64,
-    feature: usize,
-    bin: usize,
-    miss_left: bool,
+pub(super) struct Split {
+    pub gain: f64,
+    pub feature: usize,
+    pub bin: usize,
+    pub miss_left: bool,
     /// The categories sent left, for a split on categories.
-    set: Option<Vec<u64>>,
-    left: Vec<f64>,
+    pub set: Option<Vec<u64>>,
+    pub left: Vec<f64>,
 }
 
 /// Which rows a split sends left, by code.
 #[derive(Clone, Copy)]
-struct Rule<'s> {
-    bin: usize,
-    miss: usize,
-    miss_left: bool,
-    set: Option<&'s [u64]>,
+pub(super) struct Rule<'s> {
+    pub bin: usize,
+    pub miss: usize,
+    pub miss_left: bool,
+    pub set: Option<&'s [u64]>,
 }
 
 impl Rule<'_> {
     #[inline]
-    fn left(&self, c: u8) -> bool {
+    pub fn left(&self, c: u8) -> bool {
         let c = c as usize;
         if c == self.miss {
             self.miss_left
@@ -834,44 +853,7 @@ impl<C: Criterion> Grower<'_, C> {
         };
         let f = feats[pos] as usize;
         let h = &hist[pos * b * dim..(pos + 1) * b * dim];
-        let block = |k: usize| &h[k * dim..(k + 1) * dim];
-        let mut left = try_vec(dim, 0.0)?;
-        let miss_left = code & 1 == 1;
-        let (bin, set) = if self.bins.kinds.is_cat(f) {
-            let (o, cut) = (code >> 10, (code >> 1) & 511);
-            let mut ord = [(0.0, 0u16); 256];
-            let n = cat_order(self.crit, self.bins, f, h, o, &mut ord);
-            let mut bits = try_vec(self.bins.cuts[f].len().div_ceil(64).max(1), 0u64)?;
-            for &(_, cat) in &ord[..(cut + 1).min(n)] {
-                let cat = cat as usize;
-                for (l, v) in left.iter_mut().zip(block(cat)) {
-                    *l += v;
-                }
-                bits[cat >> 6] |= 1 << (cat & 63);
-            }
-            (0, Some(bits))
-        } else {
-            let bin = code >> 1;
-            for k in 0..=bin {
-                for (l, v) in left.iter_mut().zip(block(k)) {
-                    *l += v;
-                }
-            }
-            (bin, None)
-        };
-        if miss_left {
-            for (l, v) in left.iter_mut().zip(block(self.bins.miss_code(f))) {
-                *l += v;
-            }
-        }
-        Ok(Some(Split {
-            gain,
-            feature: f,
-            bin,
-            miss_left,
-            set,
-            left,
-        }))
+        read_split(crit, bins, f, h, gain, code).map(Some)
     }
 
     /// Histograms of the statistics of `rows` over `features`, one block of
@@ -1043,74 +1025,140 @@ impl<C: Criterion> Grower<'_, C> {
         rule: impl Fn(u8) -> bool + Sync + Copy,
     ) -> usize {
         let col = self.bins.column(feature);
-        let m = end - start;
-        let goes_left = |i: u32| rule(col[i as usize]);
-        let chunks = (m / PARTITION_CHUNK).clamp(1, MAX_HIST_BLOCKS);
-        if chunks == 1 || looma::current_num_threads() <= 1 {
-            let mut write = start;
-            let mut spill = 0;
-            for k in start..end {
-                let i = work.idx[k];
-                if goes_left(i) {
-                    work.idx[write] = i;
-                    write += 1;
-                } else {
-                    work.scratch[spill] = i;
-                    spill += 1;
-                }
-            }
-            work.idx[write..end].copy_from_slice(&work.scratch[..spill]);
-            return write;
-        }
-        // Each chunk writes its left rows then its right rows into its
-        // part of the scratch buffer and records how many went left.
-        let len = m.div_ceil(chunks);
-        let lefts: [AtomicUsize; MAX_HIST_BLOCKS] =
-            [const { AtomicUsize::new(0) }; MAX_HIST_BLOCKS];
-        let src = &work.idx[start..end];
-        work.scratch[..m]
-            .par_chunks_mut(len)
-            .enumerate()
-            .for_each(|(c, out)| {
-                let part = &src[c * len..c * len + out.len()];
-                let mut l = 0;
-                let mut r = out.len();
-                for &i in part {
-                    if goes_left(i) {
-                        out[l] = i;
-                        l += 1;
-                    } else {
-                        r -= 1;
-                        out[r] = i;
-                    }
-                }
-                // Rights were written back to front; restore their order.
-                out[l..].reverse();
-                lefts[c].store(l, Ordering::Relaxed);
-            });
-        let mut left_at = start;
-        let total_left: usize = lefts.iter().map(|a| a.load(Ordering::Relaxed)).sum();
-        let mut right_at = start + total_left;
-        for (c, out) in work.scratch[..m].chunks(len).enumerate() {
-            let l = lefts[c].load(Ordering::Relaxed);
-            work.idx[left_at..left_at + l].copy_from_slice(&out[..l]);
-            work.idx[right_at..right_at + out.len() - l].copy_from_slice(&out[l..]);
-            left_at += l;
-            right_at += out.len() - l;
-        }
-        start + total_left
+        let at = partition(
+            &mut work.idx[start..end],
+            &mut work.scratch[..end - start],
+            true,
+            |i| rule(col[i as usize]),
+        );
+        start + at
     }
 }
 
+/// Moves the rows of `idx` that `left` picks to its front, keeping the
+/// order on both sides, and returns how many there are; `tmp` is as long as
+/// `idx`. With `on_all`, a long range is cut into chunks partitioned in
+/// parallel, then joined.
+pub(super) fn partition(
+    idx: &mut [u32],
+    tmp: &mut [u32],
+    on_all: bool,
+    left: impl Fn(u32) -> bool + Sync,
+) -> usize {
+    let m = idx.len();
+    let chunks = (m / PARTITION_CHUNK).clamp(1, MAX_HIST_BLOCKS);
+    if !on_all || chunks == 1 || looma::current_num_threads() <= 1 {
+        // Both sides are written every time and only one advances: which
+        // way a row goes is a coin toss the CPU can't predict.
+        let (mut write, mut spill) = (0, 0);
+        for k in 0..m {
+            let i = idx[k];
+            let l = left(i);
+            idx[write] = i;
+            tmp[spill] = i;
+            write += usize::from(l);
+            spill += usize::from(!l);
+        }
+        idx[write..].copy_from_slice(&tmp[..spill]);
+        return write;
+    }
+    // Each chunk writes its left rows then its right rows into its part of
+    // the scratch buffer and records how many went left.
+    let len = m.div_ceil(chunks);
+    let lefts: [AtomicUsize; MAX_HIST_BLOCKS] = [const { AtomicUsize::new(0) }; MAX_HIST_BLOCKS];
+    let src = &idx[..];
+    tmp[..m]
+        .par_chunks_mut(len)
+        .enumerate()
+        .for_each(|(c, out)| {
+            let part = &src[c * len..c * len + out.len()];
+            // Lefts from the front, rights from the back; the next free
+            // places at both ends take the row, and one of them advances.
+            let (mut l, mut r) = (0, out.len());
+            for &i in part {
+                let go = left(i);
+                out[l] = i;
+                out[r - 1] = i;
+                l += usize::from(go);
+                r -= usize::from(!go);
+            }
+            // Rights were written back to front; restore their order.
+            out[l..].reverse();
+            lefts[c].store(l, Ordering::Relaxed);
+        });
+    let mut left_at = 0;
+    let total: usize = lefts.iter().map(|a| a.load(Ordering::Relaxed)).sum();
+    let mut right_at = total;
+    for (c, out) in tmp[..m].chunks(len).enumerate() {
+        let l = lefts[c].load(Ordering::Relaxed);
+        idx[left_at..left_at + l].copy_from_slice(&out[..l]);
+        idx[right_at..right_at + out.len() - l].copy_from_slice(&out[l..]);
+        left_at += l;
+        right_at += out.len() - l;
+    }
+    total
+}
+
+/// The split `code` stands for (from [`SearchCtx`]) on feature `f`, whose
+/// histogram is `h`.
+pub(super) fn read_split<C: Criterion>(
+    crit: &C,
+    bins: &Bins,
+    f: usize,
+    h: &[f64],
+    gain: f64,
+    code: usize,
+) -> Result<Split> {
+    let dim = crit.dim();
+    let block = |k: usize| &h[k * dim..(k + 1) * dim];
+    let mut left = try_vec(dim, 0.0)?;
+    let miss_left = code & 1 == 1;
+    let (bin, set) = if bins.kinds.is_cat(f) {
+        let (o, cut) = (code >> 10, (code >> 1) & 511);
+        let mut ord = [(0.0, 0u16); 256];
+        let n = cat_order(crit, bins, f, h, o, &mut ord);
+        let mut bits = try_vec(bins.cuts[f].len().div_ceil(64).max(1), 0u64)?;
+        for &(_, cat) in &ord[..(cut + 1).min(n)] {
+            let cat = cat as usize;
+            for (l, v) in left.iter_mut().zip(block(cat)) {
+                *l += v;
+            }
+            bits[cat >> 6] |= 1 << (cat & 63);
+        }
+        (0, Some(bits))
+    } else {
+        let bin = code >> 1;
+        for k in 0..=bin {
+            for (l, v) in left.iter_mut().zip(block(k)) {
+                *l += v;
+            }
+        }
+        (bin, None)
+    };
+    if miss_left {
+        for (l, v) in left.iter_mut().zip(block(bins.miss_code(f))) {
+            *l += v;
+        }
+    }
+    Ok(Split {
+        gain,
+        feature: f,
+        bin,
+        miss_left,
+        set,
+        left,
+    })
+}
+
 /// What a node's split search reads, for one feature at a time.
-struct SearchCtx<'a, C: Criterion> {
-    crit: &'a C,
-    sums: &'a [f64],
-    lo: f64,
-    hi: f64,
-    parent: f64,
+pub(super) struct SearchCtx<'a, C: Criterion> {
+    pub crit: &'a C,
+    pub sums: &'a [f64],
+    pub lo: f64,
+    pub hi: f64,
+    pub parent: f64,
     /// A side with no more weight than this is empty (up to rounding).
-    empty: f64,
+    pub empty: f64,
 }
 
 impl<C: Criterion> SearchCtx<'_, C> {
@@ -1161,7 +1209,7 @@ impl<C: Criterion> SearchCtx<'_, C> {
 
     /// The best threshold of amount feature `f`, as `(gain, 2·bin + miss)`
     /// where `miss` is 1 when missing values go left.
-    fn best_amount(&self, bins: &Bins, f: usize, h: &[f64], buf: &mut [f64]) -> (f64, usize) {
+    pub fn best_amount(&self, bins: &Bins, f: usize, h: &[f64], buf: &mut [f64]) -> (f64, usize) {
         let dim = self.crit.dim();
         let nb = bins.cuts[f].len() + 1;
         let (left, rest) = buf.split_at_mut(dim);
@@ -1196,7 +1244,7 @@ impl<C: Criterion> SearchCtx<'_, C> {
     /// The best split of categorical feature `f` into a set and the rest,
     /// as `(gain, order << 10 | cut << 1 | miss)`: the set is the first
     /// `cut + 1` categories of the node's categories in that order.
-    fn best_cat(&self, bins: &Bins, f: usize, h: &[f64], buf: &mut [f64]) -> (f64, usize) {
+    pub fn best_cat(&self, bins: &Bins, f: usize, h: &[f64], buf: &mut [f64]) -> (f64, usize) {
         let dim = self.crit.dim();
         let (left, rest) = buf.split_at_mut(dim);
         let (right, with) = rest.split_at_mut(dim);

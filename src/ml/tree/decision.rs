@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 // ---------------------------------------------------------------------------
 // Criteria.
 
+/// Bytes the histograms of a tree's open nodes may hold together. A forest
+/// grows a tree per thread, so less than one boosted tree may; it is also
+/// faster, for they stay in cache.
+const HIST_BUDGET: usize = 16 << 20;
+
 /// How a classification tree measures node impurity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClassCriterion {
@@ -213,7 +218,7 @@ impl TreeParams {
             min_split: self.min_samples_split as f64,
             node_features: self.max_features.resolve(d)?,
             allow_equal: true,
-            hist_budget: super::grow::HIST_BUDGET,
+            hist_budget: HIST_BUDGET,
             level_frac: 1.0,
             node_frac: 1.0,
         })

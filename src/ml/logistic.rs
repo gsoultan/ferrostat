@@ -2,12 +2,18 @@
 
 use super::linear::soft_threshold;
 use super::par;
+use super::tree::simd::wide;
 use super::{
     check_finite, check_len, check_out, check_predict, check_train, count_classes,
     softmax_in_place, try_vec, Predict, PredictProba,
 };
 use crate::error::{Result, StatError};
 use crate::linalg::{dot, Matrix};
+use std::ops::Range;
+
+/// Rows handled side by side, so that every step over them is a loop the
+/// compiler turns into vector instructions.
+const SIDE: usize = 64;
 
 /// Newton's method is used up to this many parameters; beyond it the
 /// `P × P` Hessian costs more than it saves and the proximal-gradient
@@ -239,34 +245,6 @@ impl Problem<'_> {
         }
     }
 
-    /// Turns the scores of a row into `p − onehot(y)` in place (the
-    /// gradient of the row's loss with respect to its scores) and returns
-    /// the row's loss.
-    #[inline]
-    fn residual(&self, z: &mut [f64], label: usize) -> f64 {
-        if self.outputs == 1 {
-            let s = z[0];
-            let yv = if label == 1 { 1.0 } else { 0.0 };
-            // ln(1 + eˢ) − y·s without overflow.
-            let loss = if s > 0.0 {
-                s + (-s).exp().ln_1p()
-            } else {
-                s.exp().ln_1p()
-            } - yv * s;
-            z[0] = sigmoid(s) - yv;
-            loss
-        } else {
-            let max = z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let sum: f64 = z.iter().map(|v| (v - max).exp()).sum();
-            let lse = max + sum.ln();
-            let loss = lse - z[label];
-            for (o, zo) in z.iter_mut().enumerate() {
-                *zo = (*zo - lse).exp() - if o == label { 1.0 } else { 0.0 };
-            }
-            loss
-        }
-    }
-
     /// Per-block accumulators for `n` rows, allocated once per fit.
     fn blocks(&self, with_hess: bool) -> Result<Vec<Block>> {
         let size = self.outputs * self.width;
@@ -289,8 +267,9 @@ impl Problem<'_> {
                 } else {
                     Matrix::zeros(0, 0)
                 },
-                z: try_vec(self.outputs, 0.0)?,
-                p: try_vec(self.outputs, 0.0)?,
+                cols: try_vec(self.width, [0.0; SIDE])?,
+                z: try_vec(self.outputs, [0.0; SIDE])?,
+                p: try_vec(self.outputs, [0.0; SIDE])?,
             });
         }
         Ok(blocks)
@@ -300,12 +279,8 @@ impl Problem<'_> {
     fn loss(&self, theta: &[f64], blocks: &mut [Block]) -> f64 {
         let n = self.x.rows();
         par::blocks(blocks, n, self.width * self.outputs, |range, b| {
-            let mut total = 0.0;
-            for i in range {
-                self.scores(theta, i, &mut b.z);
-                total += self.residual(&mut b.z, self.y[i]);
-            }
-            b.loss = total;
+            b.loss = 0.0;
+            self.batches(range, |rows| self.pass(theta, rows, b, false));
         });
         let total: f64 = blocks.iter().map(|b| b.loss).sum();
         total / n as f64 + self.penalty(theta)
@@ -324,95 +299,163 @@ impl Problem<'_> {
         0.5 * self.l2 * s
     }
 
-    /// Adds row `i`'s loss, gradient and (when `with_hess`) upper-triangle
-    /// Hessian terms into the block.
-    #[inline]
-    fn accumulate(&self, theta: &[f64], i: usize, b: &mut Block, with_hess: bool) {
+    /// Calls `f` for the rows of `range`, up to [`SIDE`] at a time, compiled
+    /// for the widest vectors the CPU has.
+    fn batches(&self, range: Range<usize>, mut f: impl FnMut(Range<usize>)) {
+        wide(
+            #[inline(always)]
+            || {
+                let mut at = range.start;
+                while at < range.end {
+                    let end = (at + SIDE).min(range.end);
+                    f(at..end);
+                    at = end;
+                }
+            },
+        );
+    }
+
+    /// Lays `rows` out by column in `b.cols` (the last holds the
+    /// intercept's ones) and writes their probabilities to `b.p`. Returns
+    /// their loss.
+    #[inline(always)]
+    fn probabilities(&self, theta: &[f64], rows: Range<usize>, b: &mut Block) -> f64 {
         let d = self.width - 1;
-        let w = self.width;
-        let row = self.x.row(i);
-        self.scores(theta, i, &mut b.z);
-        if with_hess {
-            // Probabilities, needed for the Hessian weights.
-            if self.outputs == 1 {
-                b.p[0] = sigmoid(b.z[0]);
-            } else {
-                b.p.copy_from_slice(&b.z);
-                softmax_in_place(&mut b.p);
+        let len = rows.len();
+        let labels = &self.y[rows.clone()];
+        let data = &self.x.as_slice()[rows.start * d..rows.end * d];
+        for (j, row) in data.chunks_exact(d).enumerate() {
+            for (c, &v) in b.cols[..d].iter_mut().zip(row) {
+                c[j] = v;
             }
         }
-        b.loss += self.residual(&mut b.z, self.y[i]);
-        for o in 0..self.outputs {
-            let r = b.z[o];
-            let g = &mut b.grad[o * w..(o + 1) * w];
-            for (gj, xj) in g[..d].iter_mut().zip(row) {
-                *gj += r * xj;
+        b.cols[d] = [1.0; SIDE];
+        for (z, w) in b.z.iter_mut().zip(theta.chunks_exact(self.width)) {
+            *z = [0.0; SIDE];
+            for (c, &w) in b.cols.iter().zip(w) {
+                for (z, c) in z.iter_mut().zip(c) {
+                    *z += w * c;
+                }
             }
-            g[d] += r;
         }
-        if !with_hess {
+        let mut loss = 0.0;
+        if self.outputs == 1 {
+            let (z, p) = (&b.z[0], &mut b.p[0]);
+            for (p, z) in p.iter_mut().zip(z) {
+                *p = exp_neg(-z.abs());
+            }
+            // ln(1 + eˢ) − y·s without overflow.
+            for ((e, s), &label) in p.iter().zip(z).zip(labels) {
+                loss += e.ln_1p()
+                    + if label == 1 {
+                        (-s).max(0.0)
+                    } else {
+                        s.max(0.0)
+                    };
+            }
+            for (p, z) in p.iter_mut().zip(z) {
+                *p = if *z >= 0.0 { 1.0 } else { *p } / (1.0 + *p);
+            }
+        } else {
+            let mut top = [f64::NEG_INFINITY; SIDE];
+            for z in &b.z {
+                for (t, &z) in top.iter_mut().zip(z) {
+                    *t = if z > *t { z } else { *t };
+                }
+            }
+            let mut sum = [0.0; SIDE];
+            for (p, z) in b.p.iter_mut().zip(&b.z) {
+                for (((p, z), t), s) in p.iter_mut().zip(z).zip(&top).zip(&mut sum) {
+                    *p = exp_neg(z - t);
+                    *s += *p;
+                }
+            }
+            for p in &mut b.p {
+                for (p, s) in p.iter_mut().zip(&sum) {
+                    *p /= s;
+                }
+            }
+            for (j, &label) in labels.iter().enumerate() {
+                loss += top[j] + sum[j].ln() - b.z[label][j];
+            }
+        }
+        // Rows missing from the last batch count for nothing.
+        for p in &mut b.p {
+            p[len..].fill(0.0);
+        }
+        loss
+    }
+
+    /// Adds the loss of `rows`, and their gradient when asked, to the block.
+    #[inline(always)]
+    fn pass(&self, theta: &[f64], rows: Range<usize>, b: &mut Block, with_grad: bool) {
+        b.loss += self.probabilities(theta, rows.clone(), b);
+        if !with_grad {
             return;
         }
-        let p = &b.p;
-        for a in 0..self.outputs {
-            for bb in a..self.outputs {
-                let weight = if self.outputs == 1 {
-                    p[0] * (1.0 - p[0])
-                } else if a == bb {
-                    p[a] * (1.0 - p[a])
-                } else {
-                    -p[a] * p[bb]
-                };
-                if weight == 0.0 {
-                    continue;
+        for (j, &label) in self.y[rows].iter().enumerate() {
+            if self.outputs > 1 {
+                b.p[label][j] -= 1.0;
+            } else if label == 1 {
+                b.p[0][j] -= 1.0;
+            }
+        }
+        for (g, r) in b.grad.chunks_exact_mut(self.width).zip(&b.p) {
+            for (g, c) in g.iter_mut().zip(&b.cols) {
+                *g += dot_side(r, c);
+            }
+        }
+    }
+
+    /// Adds the Hessian of `rows` to the block: for one output its upper
+    /// triangle; for more, for each pair of outputs `a < b`, the upper
+    /// triangle of their part, which is symmetric. An output's part with
+    /// itself is minus the sum of its others.
+    #[inline(always)]
+    fn curve(&self, theta: &[f64], rows: Range<usize>, b: &mut Block) {
+        self.probabilities(theta, rows, b);
+        let w = self.width;
+        for first in 0..self.outputs {
+            let others = if self.outputs == 1 {
+                0..1
+            } else {
+                first + 1..self.outputs
+            };
+            for second in others {
+                let mut weight = [0.0; SIDE];
+                for ((t, p), q) in weight.iter_mut().zip(&b.p[first]).zip(&b.p[second]) {
+                    *t = if self.outputs == 1 {
+                        p * (1.0 - p)
+                    } else {
+                        -p * q
+                    };
                 }
                 for r in 0..w {
-                    let xr = if r < d { row[r] } else { 1.0 };
-                    if xr == 0.0 {
-                        continue;
+                    let mut t = weight;
+                    for (t, c) in t.iter_mut().zip(&b.cols[r]) {
+                        *t *= c;
                     }
-                    let wr = weight * xr;
-                    let start = if a == bb { r } else { 0 };
-                    let hrow = &mut b.hess.row_mut(a * w + r)[bb * w..(bb + 1) * w];
-                    for (c, h) in hrow.iter_mut().enumerate().skip(start) {
-                        let xc = if c < d { row[c] } else { 1.0 };
-                        *h += wr * xc;
+                    let hrow = &mut b.hess.row_mut(first * w + r)[second * w + r..][..w - r];
+                    for (h, c) in hrow.iter_mut().zip(&b.cols[r..]) {
+                        *h += dot_side(&t, c);
                     }
                 }
             }
         }
     }
 
-    /// The objective and its gradient (into `grad`), and when `hess` is
-    /// given, its Hessian. Rows are summed per block in parallel, then the
-    /// blocks in order, so the result does not depend on the thread count.
-    fn eval(
-        &self,
-        theta: &[f64],
-        grad: &mut [f64],
-        hess: Option<&mut Matrix>,
-        blocks: &mut [Block],
-    ) -> f64 {
+    /// The objective and its gradient (into `grad`). Rows are summed per
+    /// block in parallel, then the blocks in order, so the result does not
+    /// depend on the thread count.
+    fn eval(&self, theta: &[f64], grad: &mut [f64], blocks: &mut [Block]) -> f64 {
         let (n, d) = self.x.shape();
         let w = self.width;
-        let with_hess = hess.is_some();
-        let size = self.outputs * w;
-        let work = if with_hess {
-            size * size / 2 + size
-        } else {
-            size
-        };
-        par::blocks(blocks, n, work, |range, b| {
+        par::blocks(blocks, n, 2 * self.outputs * w, |range, b| {
             b.loss = 0.0;
-            b.grad.iter_mut().for_each(|g| *g = 0.0);
-            if with_hess {
-                b.hess.as_mut_slice().iter_mut().for_each(|v| *v = 0.0);
-            }
-            for i in range {
-                self.accumulate(theta, i, b, with_hess);
-            }
+            b.grad.fill(0.0);
+            self.batches(range, |rows| self.pass(theta, rows, b, true));
         });
-        grad.iter_mut().for_each(|g| *g = 0.0);
+        grad.fill(0.0);
         let mut total = 0.0;
         for b in blocks.iter() {
             total += b.loss;
@@ -430,35 +473,131 @@ impl Problem<'_> {
                 grad[o * w + d] = 0.0;
             }
         }
-        if let Some(h) = hess {
-            for r in 0..size {
-                for c in r..size {
-                    let mut v = 0.0;
-                    for b in blocks.iter() {
-                        v += b.hess[(r, c)];
+        total * inv + self.penalty(theta)
+    }
+
+    /// The Hessian at `theta`, from every `every`-th batch of [`SIDE`] rows.
+    fn hessian(&self, theta: &[f64], hess: &mut Matrix, blocks: &mut [Block], every: usize) {
+        let (n, d) = self.x.shape();
+        let (w, k) = (self.width, self.outputs);
+        let size = k * w;
+        let batches = n.div_ceil(SIDE).div_ceil(every);
+        par::blocks(blocks, batches, SIDE * size * (size + 1) / 2, |range, b| {
+            b.hess.as_mut_slice().fill(0.0);
+            wide(
+                #[inline(always)]
+                || {
+                    for at in range {
+                        let start = at * every * SIDE;
+                        self.curve(theta, start..(start + SIDE).min(n), b);
                     }
-                    v *= inv;
-                    h[(r, c)] = v;
-                    h[(c, r)] = v;
-                }
-            }
-            for o in 0..self.outputs {
-                for j in 0..d {
-                    h[(o * w + j, o * w + j)] += self.l2;
-                }
-                if !self.intercept {
-                    // Pin the intercept: its row and column become the identity.
-                    let idx = o * w + d;
-                    for c in 0..size {
-                        h[(idx, c)] = 0.0;
-                        h[(c, idx)] = 0.0;
+                },
+            );
+        });
+        let last = (batches - 1) * every * SIDE;
+        let rows = (batches - 1) * SIDE + SIDE.min(n - last);
+        let inv = 1.0 / rows as f64;
+        hess.as_mut_slice().fill(0.0);
+        for a in 0..k {
+            for o in a + usize::from(k > 1)..k {
+                for r in 0..w {
+                    for c in r..w {
+                        let sum: f64 = blocks.iter().map(|b| b.hess[(a * w + r, o * w + c)]).sum();
+                        for (r, c) in [(r, c), (c, r)] {
+                            hess[(a * w + r, o * w + c)] = sum * inv;
+                            hess[(o * w + r, a * w + c)] = sum * inv;
+                        }
                     }
-                    h[(idx, idx)] = 1.0;
                 }
             }
         }
-        total * inv + self.penalty(theta)
+        if k > 1 {
+            for a in 0..k {
+                for r in 0..w {
+                    for c in 0..w {
+                        let others = (0..k).filter(|&o| o != a);
+                        let v: f64 = others.map(|o| hess[(a * w + r, o * w + c)]).sum();
+                        hess[(a * w + r, a * w + c)] = -v;
+                    }
+                }
+            }
+        }
+        for o in 0..k {
+            for j in 0..d {
+                hess[(o * w + j, o * w + j)] += self.l2;
+            }
+            if !self.intercept {
+                // Pin the intercept: its row and column become the identity.
+                let idx = o * w + d;
+                for c in 0..size {
+                    hess[(idx, c)] = 0.0;
+                    hess[(c, idx)] = 0.0;
+                }
+                hess[(idx, idx)] = 1.0;
+            }
+        }
     }
+}
+
+/// The dot product of two batches.
+#[inline(always)]
+fn dot_side(a: &[f64; SIDE], b: &[f64; SIDE]) -> f64 {
+    let mut s = [0.0; 8];
+    for (a, b) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        for ((s, a), b) in s.iter_mut().zip(a).zip(b) {
+            *s += a * b;
+        }
+    }
+    s.iter().sum()
+}
+
+/// `eˣ` for `x ≤ 0`, to about the last bit, without a branch, so that a loop
+/// over it becomes vector instructions; 0 below −708.
+#[inline(always)]
+fn exp_neg(x: f64) -> f64 {
+    // x = m·ln 2 + r with |r| ≤ ln 2 / 2; adding 1.5 · 2⁵² rounds m to a
+    // whole number, left in the low bits.
+    const ROUND: f64 = 6_755_399_441_055_744.0;
+    const LN2_HIGH: f64 = 0.693_147_180_369_123_8;
+    const LN2_LOW: f64 = 1.908_214_929_270_587_7e-10;
+    // 1/12!, …, 1/2!, 1, 1.
+    const C: [f64; 13] = [
+        1.0 / 479_001_600.0,
+        1.0 / 39_916_800.0,
+        1.0 / 3_628_800.0,
+        1.0 / 362_880.0,
+        1.0 / 40_320.0,
+        1.0 / 5_040.0,
+        1.0 / 720.0,
+        1.0 / 120.0,
+        1.0 / 24.0,
+        1.0 / 6.0,
+        0.5,
+        1.0,
+        1.0,
+    ];
+    let low = x < -708.0;
+    let x = if low { -708.0 } else { x };
+    let t = x * std::f64::consts::LOG2_E + ROUND;
+    let m = t - ROUND;
+    let r = (x - m * LN2_HIGH) - m * LN2_LOW;
+    let mut p = 1.0 / 6_227_020_800.0;
+    for c in C {
+        p = p * r + c;
+    }
+    let power = f64::from_bits((t.to_bits() << 52).wrapping_add(1.0f64.to_bits()));
+    if low {
+        0.0
+    } else {
+        p * power
+    }
+}
+
+/// How many batches to skip between two that the Hessian is taken from: on
+/// big tables some of the rows tell the curvature well enough. The gradient
+/// always takes them all, so the minimum found is the same.
+fn hessian_stride(n: usize, size: usize) -> usize {
+    (n / size.saturating_mul(1024).max(1 << 16)).max(1)
 }
 
 /// One block's accumulators and scratch.
@@ -467,8 +606,11 @@ struct Block {
     grad: Vec<f64>,
     /// Upper triangle used; empty when no Hessian is needed.
     hess: Matrix,
-    z: Vec<f64>,
-    p: Vec<f64>,
+    /// The rows in hand by column, and their scores and probabilities by
+    /// output.
+    cols: Vec<[f64; SIDE]>,
+    z: Vec<[f64; SIDE]>,
+    p: Vec<[f64; SIDE]>,
 }
 
 /// Whether every row's own class has the strictly highest score.
@@ -520,14 +662,18 @@ fn newton(problem: &Problem<'_>, theta: &mut [f64], max_iter: usize, tol: f64) -
     let mut hess = Matrix::try_zeros(size, size)?;
     let mut work = Matrix::try_zeros(size, size)?;
     let mut blocks = problem.blocks(true)?;
+    let mut next = try_vec(size, 0.0)?;
+    let mut every = hessian_stride(problem.x.rows(), size);
+    let mut f = problem.eval(theta, &mut grad, &mut blocks);
     for iter in 1..=max_iter {
-        let f = problem.eval(theta, &mut grad, Some(&mut hess), &mut blocks);
         if !f.is_finite() {
             break;
         }
-        if max_abs(&grad) <= tol {
+        let steepest = max_abs(&grad);
+        if steepest <= tol {
             return Ok(iter - 1);
         }
+        problem.hessian(theta, &mut hess, &mut blocks, every);
         let scale = (0..size).fold(0.0_f64, |m, i| m.max(hess[(i, i)]));
         let mut jitter = 1e-12 * scale.max(1e-300);
         let mut solved = false;
@@ -558,14 +704,22 @@ fn newton(problem: &Problem<'_>, theta: &mut [f64], max_iter: usize, tol: f64) -
             for ((tr, th), s) in trial.iter_mut().zip(theta.iter()).zip(&step) {
                 *tr = th - t * s;
             }
-            let ft = problem.loss(&trial, &mut blocks);
-            if ft <= f - 1e-4 * t * slope {
+            let ft = problem.eval(&trial, &mut next, &mut blocks);
+            // Close to the minimum the loss no longer shows the progress
+            // that the gradient does.
+            let level = ft <= f + 1e-13 * f.abs() && max_abs(&next) <= 0.5 * steepest;
+            if level || ft <= f - 1e-4 * t * slope {
                 accepted = true;
+                f = ft;
                 break;
             }
             t *= 0.5;
         }
         if !accepted {
+            if every > 1 {
+                every = 1;
+                continue;
+            }
             // No further decrease is possible in floating point: accept
             // the point if its gradient is already tiny.
             if max_abs(&grad) <= tol.sqrt() {
@@ -574,6 +728,10 @@ fn newton(problem: &Problem<'_>, theta: &mut [f64], max_iter: usize, tol: f64) -
             break;
         }
         theta.copy_from_slice(&trial);
+        std::mem::swap(&mut grad, &mut next);
+        if max_abs(&grad) > 0.25 * steepest && iter > 2 {
+            every = 1;
+        }
     }
     Err(StatError::NoConvergence {
         algorithm: "logistic regression (Newton)",
@@ -609,7 +767,8 @@ fn proximal_newton(
             .sum()
     };
     for iter in 1..=max_iter {
-        let f = problem.eval(theta, &mut grad, Some(&mut hess), &mut blocks) + l1 * l1_norm(theta);
+        let f = problem.eval(theta, &mut grad, &mut blocks) + l1 * l1_norm(theta);
+        problem.hessian(theta, &mut hess, &mut blocks, 1);
         if !f.is_finite() {
             break;
         }
@@ -766,7 +925,7 @@ fn fista(
     let mut momentum: f64 = 1.0;
     let mut f_theta = problem.loss(theta, &mut blocks) + l1 * l1_norm(theta);
     for iter in 1..=max_iter {
-        let fv = problem.eval(&v, &mut grad, None, &mut blocks);
+        let fv = problem.eval(&v, &mut grad, &mut blocks);
         // Backtracking on the quadratic upper bound.
         let mut f_next;
         let mut tries = 0;

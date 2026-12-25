@@ -681,3 +681,30 @@ fn adversarial_inputs_never_panic() {
         let _ = pre::stratified_k_fold(&labels, 2, None);
     }
 }
+
+#[test]
+fn logistic_on_big_tables_reaches_the_same_minimum() {
+    // Big enough for the curvature to come from some of the rows; the
+    // gradient of all of them must still vanish.
+    let n = 200_000;
+    for k in [2, 3] {
+        let (x, mut y) = classification_data(n, 5, k, 21);
+        // Sorted by class, the worst order for taking every other batch.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| y[i]);
+        let mut sorted = Vec::with_capacity(n * 5);
+        order
+            .iter()
+            .for_each(|&i| sorted.extend_from_slice(x.row(i)));
+        y.sort_unstable();
+        let x = Matrix::from_vec(n, 5, sorted).unwrap();
+        for l2 in [0.0, 0.01] {
+            let model = LogisticRegression::new().l2(l2);
+            let m = model.fit(&x, &y).unwrap();
+            for g in logistic_gradient(&x, &y, &m, l2) {
+                assert!(g.abs() < 2e-9, "k={k} l2={l2} g={g}");
+            }
+            assert_eq!(looma::with_max_threads(1, || model.fit(&x, &y).unwrap()), m);
+        }
+    }
+}

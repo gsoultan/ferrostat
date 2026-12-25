@@ -144,6 +144,35 @@
   rows ahead, and adds blocks of 5 to 16 statistics with AVX2 or
   AVX-512 when the CPU has them.
 
+## Unreleased: a new engine for boosted trees, faster logistic regression
+
+- Boosted trees choose their splits from whole-number statistics (16-bit
+  gradients rounded at random, Shi et al., 2022) on tables of more than
+  16,384 rows. Smaller tables, and settings the new engine leaves
+  (`colsample_bylevel`, `colsample_bynode`, groups, more than 8 classes in
+  one tree), still sum in `f64`s.
+- `split_rows`: how many rows choose a tree's splits, drawn afresh each
+  round by minimal variance sampling (Ibragimov and Gusev, 2019); all rows
+  still set the leaves' values. By default 131,072 for every loss but
+  squared error and quantiles, which take all rows.
+- Features are binned a block of rows at a time on all cores.
+- `examples/against_mimir.rs` and `benches/mimir` train the same models with
+  ferrostat and mimir on nine kinds of tables. With 1,000,000 rows, 20
+  columns, 100 rounds of depth 6, on 4 cores (Xeon, 2.1 GHz, AVX-512):
+  regression takes 1.4 s against mimir's 3.4 s with about the same error;
+  two classes 0.6 s against 3.4 s, three classes 1.7 s (1.1 s with one tree
+  for all) against 5.6 s and counts 0.8 s against 4.7 s, with lower errors,
+  but for a class of 1 row in 300, where they are about the same.
+- Logistic regression (Newton) handles rows 64 at a time with vector
+  instructions, sums each pair of classes' curvature once, and on big tables
+  takes the curvature from some of the rows. The gradient still takes all of
+  them, down to the same tolerance, so the weights are the same. On those
+  tables two classes take 0.13 s against mimir's 0.52 s and three classes
+  0.16 s (2.3 s before) against 0.78 s.
+- Random forests hold up to 48 MiB less a thread and train a little
+  faster when they split on every feature. Regression forests may differ
+  from before in the last digits, for sums are rounded in another order.
+
 ## Unreleased: convolutions padded only after the image
 
 - A convolution, or an unfolding into windows, whose padding was all after
