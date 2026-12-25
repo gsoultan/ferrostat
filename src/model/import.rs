@@ -58,7 +58,8 @@ fn side_files(all: &[Option<Vec<u8>>; 7]) -> HfFiles<'_> {
 
 /// Converts a model to the `.mim` file `to`: llama.cpp's GGUF, a safetensors
 /// checkpoint, or ONNX. Weights are copied as they are, quantized ones too,
-/// so nothing is rounded. The file appears under its name when it is
+/// so nothing is rounded. Of ONNX, the operators of convolutional networks
+/// are known; another one is an error. The file appears under its name when it is
 /// complete.
 ///
 /// `from` lists the parts of a checkpoint, or one file. The configuration

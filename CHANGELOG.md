@@ -3,7 +3,8 @@
 ## Unreleased: import of GGUF, safetensors and ONNX models
 
 - `model::import` converts a model to a `.mim` file: llama.cpp's GGUF, a
-  Hugging Face safetensors checkpoint in one file or several, or ONNX.
+  Hugging Face safetensors checkpoint in one file or several, or an ONNX
+  model made of the operators of convolutional networks.
   Quantized weights are copied as they are, so nothing is rounded. A
   language model of a family that ferrostat runs gets a graph too, so that
   both `llm::Pretrained` and `model::Model` read the file.
