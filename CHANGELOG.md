@@ -129,6 +129,21 @@
   rows ahead, and adds blocks of 5 to 16 statistics with AVX2 or
   AVX-512 when the CPU has them.
 
+## Unreleased: random forests from packed rows
+
+- Each tree of a forest keeps its own rows as short records and moves them
+  as nodes split, so it reads memory in order; nodes of up to 256 rows look
+  only at the bins their rows fall in. For forests of 4 trees or more
+  without `max_leaves`, up to 16 classes and about 115 columns; others grow
+  as before. The trees are those of `DecisionTreeRegressor` and
+  `DecisionTreeClassifier` on the same rows, but nodes of more than 4,096
+  rows put thresholds at the edges of bins, and a node's random features
+  differ from before.
+- 50 trees of depth 12 on 1,000,000 rows of 20 columns take 1.6 to 2.8 s on
+  4 cores, 3 times less than before and 3.2 to 3.9 times less than mimir's.
+  Fully grown, 20 regression trees on 100,000 rows take 0.8 s, not 26 s, and
+  104 MB at the peak, not 275 MB.
+
 ## Unreleased: boosted trees with finer bins and fewer wake-ups
 
 - Features with more distinct values than bins are cut finer where values
