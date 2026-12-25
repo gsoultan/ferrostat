@@ -25,6 +25,9 @@
 - Products with weights in memory are faster. A few rows, or up to 160 of
   them, are multiplied by weights read where they lie, instead of packed
   copies, and those of 16 bits or quantized are decoded a part at a time.
+- Fixed: a convolution, or its weights' gradient, whose padding lies only
+  after the image, as "same" padding with a stride of 2 may, read values
+  left in memory in place of zeros. `unfold` did too.
 - On 4 cores (Xeon, 2.1 GHz, AVX-512) against mimir, on a machine that
   other programs share:
 

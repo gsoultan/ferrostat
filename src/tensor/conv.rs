@@ -179,6 +179,14 @@ impl Conv {
         })
     }
 
+    /// Whether a window reaches past the image, before it or after it.
+    fn padded(&self) -> bool {
+        (0..3).any(|d| {
+            let last = (self.o[d].max(1) - 1) * self.stride[d] + self.dil[d] * (self.k[d] - 1);
+            self.pad[d] > 0 || last >= self.pad[d] + self.i[d]
+        })
+    }
+
     /// Whether Winograd's algorithm applies and pays: few channels would
     /// leave most of a panel empty.
     fn winograd(&self) -> bool {
@@ -280,7 +288,7 @@ pub(crate) fn unfold(cv: &Conv, x: &[f32], fill: f32, out: &mut [f32]) -> Result
     }
     let oo = cv.positions();
     let one = |(u, dst): (usize, &mut [f32])| {
-        if cv.pad != [0; 3] {
+        if cv.padded() {
             dst.fill(fill);
         }
         let x = &x[u * plane..][..plane];
@@ -626,7 +634,7 @@ fn windows(
     width: usize,
     dst: &mut [f32],
 ) {
-    if n < width || cv.pad != [0; 3] {
+    if n < width || cv.padded() {
         dst[..rows.len() * width].fill(0.0);
     }
     visit(cv, rows, j0, n, |r, at, src, len, step| {
@@ -1185,7 +1193,10 @@ mod tests {
                 let span = cv.dil[d] * (cv.k[d] - 1) + 1;
                 let most = if dims == 3 { 7 } else { 24 };
                 cv.i[d] = span.saturating_sub(2 * cv.pad[d]).max(1) + r(most);
-                cv.o[d] = (cv.i[d] + 2 * cv.pad[d] - span) / cv.stride[d] + 1;
+                // The padding after the image need not be that before it.
+                let after = if r(2) == 0 { cv.pad[d] } else { 2 * r(3) };
+                let room = (cv.i[d] + cv.pad[d] + after).max(span) - span;
+                cv.o[d] = room / cv.stride[d] + 1;
             }
             check(&cv, &mut rng);
         }
@@ -1264,7 +1275,8 @@ mod tests {
                 cv.pad[d] = r(cv.k[d] / 2 + 1);
                 let span = cv.dil[d] * (cv.k[d] - 1) + 1;
                 cv.i[d] = span + r(9);
-                cv.o[d] = (cv.i[d] + 2 * cv.pad[d] - span) / cv.stride[d] + 1;
+                let after = if r(2) == 0 { cv.pad[d] } else { r(span) };
+                cv.o[d] = (cv.i[d] + cv.pad[d] + after - span) / cv.stride[d] + 1;
             }
             // The squares side by side have kernels of their own.
             let square = case % 3 == 0;
