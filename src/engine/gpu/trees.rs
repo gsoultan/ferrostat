@@ -70,8 +70,10 @@ pub(crate) struct Plan {
     pub draw: Option<usize>,
     pub lambda: f32,
     pub alpha: f32,
-    /// The largest value of a leaf, or 0.
+    /// The largest value of a leaf in the splits' scores, or 0.
     pub max_delta: f32,
+    /// The largest value of a leaf, or 0.
+    pub cap: f32,
     pub min_child_weight: f32,
     pub min_gain: f32,
     pub learning_rate: f32,
@@ -662,7 +664,7 @@ const LEAF: &str = "
 #else
 		float h = float(i1[tid * 2]) * i3[0], g = float(i1[tid * 2 + 1]) * i3[1];
 #endif
-		v = weight_(h, g, fbits(@lambda), fbits(@alpha), fbits(@delta)) * fbits(@eta);
+		v = weight_(h, g, fbits(@lambda), fbits(@alpha), fbits(@cap)) * fbits(@eta);
 	}
 	o0[uint(@c) * HEAP + tid] = v;
 	uint at = (uint(@tree) * HEAP + tid) * 4;
@@ -823,7 +825,7 @@ impl Kernels {
             leaf: make(
                 &[F, I],
                 &[I, I, I, F],
-                &["c", "tree", "lambda", "alpha", "delta", "eta"],
+                &["c", "tree", "lambda", "alpha", "cap", "eta"],
                 LEAF,
             )?,
         })
@@ -1126,7 +1128,7 @@ impl Forge {
             int(self.done),
             crit[0],
             crit[1],
-            crit[2],
+            bits(p.cap),
             bits(p.learning_rate),
         ];
         launch(dev, k.leaf, 1, &bufs, &params, err)
@@ -1237,6 +1239,7 @@ mod tests {
                 lambda: 1.0,
                 alpha: 0.0,
                 max_delta: 0.0,
+                cap: 0.0,
                 min_child_weight: 1.0,
                 min_gain: 0.0,
                 learning_rate: 0.5,

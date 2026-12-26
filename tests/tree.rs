@@ -1512,33 +1512,38 @@ fn odd_forests_fit() {
 
 #[test]
 fn sampled_losses_with_a_link_and_monotone_rules_hold() {
-    let (x, t) = mixed(40_000, 15);
-    let y: Vec<f64> = t.iter().map(|t| (0.4 * t).exp()).collect();
     for loss in [Loss::Poisson, Loss::Gamma, Loss::Tweedie(1.5)] {
-        let fit = |rows: usize| {
-            GradientBoostingRegressor::new(40)
-                .loss(loss)
-                .max_depth(4)
-                .split_rows(rows)
-                .monotone(&[1, 0, 0, 0, 0, 0])
-                .fit(&x, &y, &mut Rng::seed_from_u64(3))
-                .unwrap()
-        };
-        let (all, some) = (fit(usize::MAX), fit(1));
-        let (a, s) = (
-            mse(&all.predict(&x).unwrap(), &y),
-            mse(&some.predict(&x).unwrap(), &y),
-        );
-        assert!(s < 1.15 * a, "{loss:?}: {s} against {a}");
-        // Raising feature 0 never lowers a prediction.
-        let up = |by: f64| {
-            let mut rows = x.as_slice()[..6 * 2000].to_vec();
-            rows.iter_mut().step_by(6).for_each(|v| *v += by);
-            some.predict(&Matrix::from_vec(2000, 6, rows).unwrap())
-                .unwrap()
-        };
-        let (low, high) = (up(0.0), up(0.7));
-        assert!(low.iter().zip(&high).all(|(l, h)| h >= l), "{loss:?}");
+        // One table's errors are up to 1.4 times apart either way.
+        let mut worse = 0.0;
+        for seed in 15..21 {
+            let (x, t) = mixed(40_000, seed);
+            let y: Vec<f64> = t.iter().map(|t| (0.4 * t).exp()).collect();
+            let fit = |rows: usize| {
+                GradientBoostingRegressor::new(40)
+                    .loss(loss)
+                    .max_depth(4)
+                    .split_rows(rows)
+                    .monotone(&[1, 0, 0, 0, 0, 0])
+                    .fit(&x, &y, &mut Rng::seed_from_u64(3))
+                    .unwrap()
+            };
+            let (all, some) = (fit(usize::MAX), fit(1));
+            let (a, s) = (
+                mse(&all.predict(&x).unwrap(), &y),
+                mse(&some.predict(&x).unwrap(), &y),
+            );
+            worse += (s / a).ln() / 6.0;
+            // Raising feature 0 never lowers a prediction.
+            let up = |by: f64| {
+                let mut rows = x.as_slice()[..6 * 2000].to_vec();
+                rows.iter_mut().step_by(6).for_each(|v| *v += by);
+                some.predict(&Matrix::from_vec(2000, 6, rows).unwrap())
+                    .unwrap()
+            };
+            let (low, high) = (up(0.0), up(0.7));
+            assert!(low.iter().zip(&high).all(|(l, h)| h >= l), "{loss:?}");
+        }
+        assert!(worse < 1.15f64.ln(), "{loss:?}: {worse}");
     }
 }
 
@@ -1707,5 +1712,35 @@ fn linear_leaves_take_hard_tables() {
             m.fit(&x, &y, &mut Rng::seed_from_u64(0)),
             Err(StatError::InvalidParameter(_))
         ));
+    }
+}
+
+#[test]
+fn steps_that_leave_one_class_far_behind_are_kept_short() {
+    // One row in 200 or so is of the second class, nearly all where the
+    // first column is large.
+    let truth = |x: &[f64]| 1.0 / (1.0 + (7.0 - 2.5 * x[0] - x[1]).exp());
+    let table = |n: usize, seed: u64| {
+        let mut r = Rng::seed_from_u64(seed);
+        let x: Vec<f64> = (0..n * 3).map(|_| r.standard_normal()).collect();
+        let y: Vec<usize> = (x.as_chunks::<3>().0.iter())
+            .map(|x| usize::from(r.next_f64() < truth(x)))
+            .collect();
+        (Matrix::from_vec(n, 3, x).unwrap(), y)
+    };
+    let (x, y) = table(60_000, 1);
+    let (xt, _) = table(20_000, 2);
+    for lines in [false, true] {
+        let m = GradientBoostingClassifier::new(60)
+            .max_depth(4)
+            .linear_leaves(lines);
+        let error = |m: GradientBoostingClassifier| {
+            let m = m.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+            let p = m.predict_proba(&xt).unwrap();
+            let off = |i: usize| (p[(i, 1)] - truth(xt.row(i))).powi(2);
+            (0..xt.rows()).map(off).sum::<f64>()
+        };
+        let (short, free) = (error(m.clone()), error(m.max_delta_step(0.0)));
+        assert!(short < 0.9 * free, "lines {lines}: {short}, not {free}");
     }
 }
