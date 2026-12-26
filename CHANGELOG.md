@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased: boosted trees with linear leaves
+
+- `linear_leaves(true)` on both boosters gives every leaf a line over the
+  features that its path splits on, fitted by the loss's second-order model.
+  Where targets are smooth the error falls to a half or less.
+
 ## Unreleased: boosted trees on a GPU
 
 - `GradientBoostingRegressor::device` and `GradientBoostingClassifier::device`

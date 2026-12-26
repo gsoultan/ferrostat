@@ -4,6 +4,7 @@
 
 use super::bins::{midpoint, Bins};
 use super::group::Shared;
+use super::linear::Lines;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{par, try_vec, with_scratch};
@@ -194,6 +195,8 @@ pub(crate) struct Tree {
     /// No category split and no node sending missing values left, so the
     /// walk is one compare a node.
     pub plain: bool,
+    /// Lines that the leaves of width 1 add to their values.
+    pub lines: Option<Lines>,
 }
 
 impl Tree {
@@ -206,6 +209,7 @@ impl Tree {
             width,
             sets,
             plain,
+            lines: None,
         }
     }
 
@@ -320,6 +324,20 @@ impl Tree {
     /// Multiplies every leaf value by `s`.
     pub fn scale(&mut self, s: f64) {
         self.values.iter_mut().for_each(|v| *v *= s);
+        if let Some(l) = &mut self.lines {
+            l.scale(s);
+        }
+    }
+
+    /// The one output for a raw row.
+    #[inline]
+    pub fn output(&self, row: &[f64]) -> f64 {
+        let l = self.leaf(row);
+        let v = self.values[l * self.width];
+        match &self.lines {
+            None => v,
+            Some(lines) => v + lines.add(l, row),
+        }
     }
 
     /// The values for a raw row.

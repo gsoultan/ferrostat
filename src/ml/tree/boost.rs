@@ -5,6 +5,7 @@ use super::category::{check_tree_predict, check_tree_rows, coded, prepare, tag_w
 use super::forged;
 use super::group::{Group, Shared};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Ridge, Tree, CAT_SMOOTH};
+use super::linear::Liner;
 use super::quant::{QuantGrower, QuantWork};
 use super::sampled::{Rounds, MAX_OUTPUTS};
 use crate::engine::Device;
@@ -382,6 +383,7 @@ struct BoostParams {
     /// than one tree per class.
     multi_output: bool,
     device: Device,
+    linear: bool,
 }
 
 impl BoostParams {
@@ -407,6 +409,7 @@ impl BoostParams {
             cats: Vec::new(),
             multi_output: false,
             device: Device::Cpu,
+            linear: false,
         }
     }
 
@@ -607,11 +610,30 @@ macro_rules! boost_setters {
             self
         }
 
+        /// Gives every leaf a line over the features that its path splits
+        /// on (up to the 7 nearest) instead of one number (default false).
+        ///
+        /// Where the target changes smoothly this predicts much better with
+        /// as many rounds; try more rounds of shallower trees, such as 300
+        /// of `max_depth(4)`. Past the values that a leaf saw in training
+        /// its line goes on flat. All rows fit the lines, and `lambda`
+        /// penalizes slopes too, for features in units of their spread;
+        /// `alpha` and `max_delta_step` only affect which splits are made.
+        ///
+        /// Fitting with quantile or absolute-error losses, monotone
+        /// constraints, one tree for all classes, or a group is an error.
+        /// The processor grows such trees, whatever the
+        /// [`device`](Self::device).
+        pub fn linear_leaves(mut self, on: bool) -> Self {
+            self.params.linear = on;
+            self
+        }
+
         /// Where trees are grown (default [`Device::Cpu`]).
         ///
         /// A GPU takes tables of more than 16,384 rows and amounts only,
         /// trees up to 7 deep, and every loss but absolute error and
-        /// quantiles. With other settings (`max_leaves`, `subsample` or a
+        /// quantiles. With other settings (`linear_leaves`, `max_leaves`, `subsample` or a
         /// `colsample` below 1, monotone constraints, categories, one tree
         /// for all classes, a group, or statistics too uneven for whole
         /// numbers) the processor grows the trees as if no GPU was set.
@@ -679,7 +701,7 @@ impl<'a> Watch<'a> {
                     }
                 } else {
                     for (s, t) in row.iter_mut().zip(trees) {
-                        *s += t.predict(xr)[0];
+                        *s += t.output(xr);
                     }
                 }
             }
@@ -729,13 +751,13 @@ impl Booster {
         }
         if let Some(g) = &self.groups {
             for (t, &o) in self.trees.iter().zip(g) {
-                out[o as usize] += t.predict(row)[0];
+                out[o as usize] += t.output(row);
             }
             return;
         }
         for round in self.trees.chunks_exact(self.outputs) {
             for (o, t) in out.iter_mut().zip(round) {
-                *o += t.predict(row)[0];
+                *o += t.output(row);
             }
         }
     }
@@ -1215,6 +1237,17 @@ fn boost(
             "monotone constraints need one tree per class",
         ));
     }
+    if params.linear
+        && (multi
+            || shared.on()
+            || matches!(obj, Obj::Quantile(_))
+            || params.monotone.iter().any(|&m| m != 0))
+    {
+        return Err(StatError::InvalidParameter(
+            "linear leaves can't be used with quantile or absolute-error losses, monotone \
+             constraints, one tree for all classes, or a group",
+        ));
+    }
     let multi_crit = MultiCrit {
         k,
         lambda: params.lambda,
@@ -1249,6 +1282,7 @@ fn boost(
         && !far
         && !shared.on()
         && !multi
+        && !params.linear
         && params.max_leaves.is_none()
         && sample_rows == n
         && tree_features == d
@@ -1313,6 +1347,11 @@ fn boost(
         && want < n / 2;
     let mut rounds = if sampling {
         Some(Rounds::new(n, &base, multi)?)
+    } else {
+        None
+    };
+    let mut liner = if params.linear {
+        Some(Liner::new(&prep.x, &bins)?)
     } else {
         None
     };
@@ -1385,6 +1424,13 @@ fn boost(
                         .grow(q, &mut importance)?
                     };
                     let mut tree = grown.tree;
+                    if let Some(liner) = &mut liner {
+                        liner.fit(&mut tree, &bins, params.lambda, |i| r.stat(g, i))?;
+                        tree.scale(params.learning_rate);
+                        r.add_lines(g, &tree, &bins, liner);
+                        round_trees.push(tree);
+                        continue;
+                    }
                     let sums = r.place(g, &tree, &bins)?;
                     for ((s, v), &(lo, hi)) in sums
                         .chunks_exact(2 * pairs)
@@ -1415,6 +1461,14 @@ fn boost(
                         rng,
                         &mut importance,
                     )?;
+                    if let Some(liner) = &mut liner {
+                        let mut tree = tree;
+                        liner.fit(&mut tree, &bins, params.lambda, |i| r.stat(g, i))?;
+                        tree.scale(params.learning_rate);
+                        r.add_lines(g, &tree, &bins, liner);
+                        round_trees.push(tree);
+                        continue;
+                    }
                     r.place(g, &tree, &bins)?;
                     tree
                 };
@@ -1495,6 +1549,18 @@ fn boost(
                         refit_leaf(&mut grown.tree, l, rows, y, &scores, a, &mut buf);
                     }
                 }
+                if let Some(liner) = &mut liner {
+                    let gr = &grads;
+                    liner.fit(&mut grown.tree, &bins, params.lambda, |i| {
+                        [gr[2 * i], gr[2 * i + 1]]
+                    })?;
+                    grown.tree.scale(params.learning_rate);
+                    liner.add_to(&grown.tree, &bins, &mut scores, k, 1, |s, _, v| {
+                        s[class] += v;
+                    });
+                    round_trees.push(grown.tree);
+                    continue;
+                }
                 grown.tree.scale(params.learning_rate);
                 if all_rows {
                     grown.add_to(&bins, &q.idx, &mut scores, k, class);
@@ -1535,6 +1601,16 @@ fn boost(
                     for (l, &(s, e)) in leaf_rows.iter().enumerate() {
                         refit_leaf(&mut tree, l, general.rows(s, e), y, &scores, a, &mut buf);
                     }
+                }
+                if let Some(liner) = &mut liner {
+                    let st = &general.stats;
+                    liner.fit(&mut tree, &bins, params.lambda, |i| {
+                        [st[2 * i] as f32, st[2 * i + 1] as f32]
+                    })?;
+                    tree.scale(params.learning_rate);
+                    liner.add_to(&tree, &bins, &mut scores, k, 1, |s, _, v| s[class] += v);
+                    round_trees.push(tree);
+                    continue;
                 }
                 tree.scale(params.learning_rate);
                 add_walking(&tree, &bins, &mut scores, k, class);

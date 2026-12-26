@@ -29,6 +29,7 @@ mod forged;
 mod group;
 mod grow;
 mod isolation;
+mod linear;
 mod packed;
 mod quant;
 mod sampled;
