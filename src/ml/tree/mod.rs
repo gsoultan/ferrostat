@@ -25,6 +25,7 @@ mod bins;
 mod boost;
 mod category;
 mod decision;
+mod forged;
 mod group;
 mod grow;
 mod isolation;

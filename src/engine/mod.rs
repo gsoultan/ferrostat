@@ -39,6 +39,7 @@ mod window;
 pub(crate) use eval::{simd, wide, EOp, Job};
 pub use extra::{Attention, Pattern};
 pub use gpu::{default_device, set_default_device, Device};
+pub(crate) use gpu::{Forge, Grad, Grown, TreePlan, BATCH, MAX_DEPTH};
 pub use graph::{DType, Engine, Lazy, Mark};
 pub use mesh::{Mesh, MeshStep, Spec, Traffic};
 pub(crate) use slices::Tape;

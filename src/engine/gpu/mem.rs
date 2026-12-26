@@ -102,6 +102,12 @@ impl Mem {
         self.ptr
     }
 
+    /// The address, for a kernel that reads and writes.
+    pub(super) fn written_from(&mut self) -> Result<u64> {
+        self.device()?;
+        Ok(self.written())
+    }
+
     /// The first word, which kernels may have written, and clears it.
     pub(super) fn look(&self) -> Result<u32> {
         let mut w = [0.0f32];

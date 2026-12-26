@@ -29,7 +29,7 @@ thread_local! {
 type Devices = Vec<(&'static str, Arc<dyn Driver>)>;
 
 /// The devices to test, opened once.
-fn devices() -> &'static Devices {
+pub(super) fn devices() -> &'static Devices {
     static ALL: OnceLock<Devices> = OnceLock::new();
     ALL.get_or_init(|| {
         let mut all = Devices::new();

@@ -22,8 +22,10 @@ mod metal;
 #[cfg(test)]
 mod tests;
 mod tiled;
+mod trees;
 
 pub(super) use mem::Mem;
+pub(crate) use trees::{Forge, Grad, Grown, Plan as TreePlan, BATCH, MAX_DEPTH};
 
 use super::backend::{Arg, Back, Backend, Buf, Cpu, Kernel, KernelOp};
 use super::eval::{EOp, Src, MAX_OUTS};
@@ -145,6 +147,16 @@ pub(super) fn open(device: Device) -> Result<Back> {
     match device {
         Device::Cpu => Ok(Back::Cpu(Cpu)),
         d => Ok(Gpu::back(d, opened(d)?)),
+    }
+}
+
+impl Device {
+    /// Whether the system has it.
+    pub(crate) fn check(self) -> Result<()> {
+        if self != Self::Cpu {
+            opened(self)?;
+        }
+        Ok(())
     }
 }
 
