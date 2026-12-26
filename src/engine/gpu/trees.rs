@@ -175,7 +175,8 @@ pub(crate) struct Forge {
     tree: Mem,
     /// The sums of each node.
     sums: Mem,
-    /// Where each node's histogram is built, or −1, and its rows.
+    /// Where each node's histogram is built, or −1, its rows, and a bit for
+    /// each node of the level that has a place.
     slot: Mem,
     /// All rows' sums of each leaf.
     whole: Mem,
@@ -370,6 +371,7 @@ const RATE: &str = "
 	// Level 0 builds the root's histogram.
 	o5[tid] = tid == 1 ? 0 : -1;
 	o5[HEAP + tid] = 0;
+	if (tid < 2) o5[2 * HEAP + tid] = tid == 0 ? 1 : 0;
 ";
 
 /// Draws rows, and rounds their statistics. Buffers: rows, count, stats;
@@ -451,13 +453,13 @@ const CLEAR: &str = "
 /// number of rows.
 const HIST: &str = "
 	SHARED int h[PASS * SLOTS * 2];
-	SHARED int slot[HEAP];
+	uint nodes = 1u << @level, has[2];
+	has[0] = uint(i3[2 * HEAP]); has[1] = uint(i3[2 * HEAP + 1]);
 	uint f = bid % uint(@d), rest = bid / uint(@d);
 	uint tile = rest % uint(@tiles);
-	int pass = int(rest / uint(@tiles)) * PASS;
+	uint pass = (rest / uint(@tiles)) * PASS;
 	uint cells = uint(@slots) * SLOTS * 2;
 	for (uint i = tid; i < cells; i += GROUP) h[i] = 0;
-	slot[tid] = i3[tid] - pass;
 	SYNC;
 	uint to = (tile + 1u) * uint(@tile);
 	if (to > uint(i4[0])) to = uint(i4[0]);
@@ -468,25 +470,21 @@ const HIST: &str = "
 		for (int q = 0; q < RUN; q++) s[q] = i1[r + q];
 		for (int q = 0; q < RUN; q++) {
 			int by = (q & 3) * 8;
-			int k = slot[(w[q >> 2] >> by) & 255];
-			if (k < 0 || k >= PASS) continue;
-			int b = (k * SLOTS + ((c[q >> 2] >> by) & 255)) * 2;
+			// A slot is of two siblings, one of which has it.
+			uint nd = uint((w[q >> 2] >> by) & 255) - nodes, k = (nd >> 1) - pass;
+			if (nd >= nodes || k >= PASS || ((has[nd >> 5] >> (nd & 31)) & 1u) == 0u) continue;
+			int b = (int(k) * SLOTS + ((c[q >> 2] >> by) & 255)) * 2;
 			adds(&h[b], (s[q] << 16) >> 16);
 			adds(&h[b + 1], s[q] >> 16);
 		}
 	}
 	SYNC;
-	// Which node of the level each slot is: of two children, the one that
-	// has it.
 	for (uint i = tid; i < cells; i += GROUP) {
 		int v = h[i];
 		if (v == 0) continue;
-		int k = int(i) / (SLOTS * 2) + pass, node = 0;
-		if (@level > 0) {
-			node = 2 * k;
-			if (i3[(1 << @level) + node] != k) node++;
-		}
-		int to_ = ((node + (1 << @level)) * @d + int(f)) * SLOTS * 2 + int(i) % (SLOTS * 2);
+		uint nd = 2 * (i / (SLOTS * 2) + pass);
+		if (((has[nd >> 5] >> (nd & 31)) & 1u) == 0u) nd++;
+		int to_ = (int(nd + nodes) * @d + int(f)) * SLOTS * 2 + int(i % (SLOTS * 2));
 		ADDG(&o0[to_], v);
 	}
 ";
@@ -598,12 +596,24 @@ const STEP: &str = "
 
 /// Gives the smaller child of every node a slot. Buffers: slots; tree.
 const ASSIGN: &str = "
+	SHARED int part[HEAP];
 	int nodes = 1 << @level, node = int(tid), to = -1;
 	if (node >= nodes && node < 2 * nodes && i0[(node >> 1) * 3] >= 0) {
 		int own = o0[HEAP + node], other = o0[HEAP + (node ^ 1)];
 		if (own < other || (own == other && (node & 1) == 0)) to = (node - nodes) >> 1;
 	}
 	o0[node] = to;
+	part[tid] = to < 0 ? 0 : 1;
+	SYNC;
+	// A bit for each node of the level that has one.
+	if (tid < 2) {
+		uint has = 0;
+		for (int q = 0; q < 32; q++) {
+			int at = nodes + int(tid) * 32 + q;
+			if (at < 2 * nodes && part[at] != 0) has |= 1u << q;
+		}
+		o0[2 * HEAP + tid] = int(has);
+	}
 ";
 
 /// Finds every row's leaf, and adds its statistics to the leaf's. Buffers:
@@ -922,7 +932,7 @@ impl Forge {
             best: new(nodes * d * 6)?,
             tree: new(HEAP * 3)?,
             sums: new(HEAP * 2)?,
-            slot: new(HEAP * 2)?,
+            slot: new(HEAP * 2 + 2)?,
             whole: new(HEAP * 4)?,
             log: new((BATCH + k) * HEAP * NODE)?,
             errors,
