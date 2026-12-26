@@ -4,10 +4,14 @@
 //! ```text
 //! against_mimir make DIR [ROWS] [SEED]
 //! against_mimir run DIR [REPEATS] [SPLIT_ROWS]
+//! against_mimir gpu DIR [REPEATS] [SPLIT_ROWS]
 //! ```
+//!
+//! `gpu` grows the boosted trees on the Mac's GPU, or the first NVIDIA one.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use ferrostat::engine::Device;
 use ferrostat::linalg::Matrix;
 use ferrostat::ml::*;
 use ferrostat::random::Rng;
@@ -233,7 +237,8 @@ fn report(
     println!("ferrostat\t{table}\t{model}\t{best:.3}\t{error:.6}");
 }
 
-fn run(dir: &str, repeats: usize, split_rows: Option<usize>) {
+fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
+    let gpu = device != Device::Cpu;
     for (name, _) in tables() {
         let t = read(&format!("{dir}/{name}.bin"));
         let rng = || Rng::seed_from_u64(1);
@@ -244,14 +249,15 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>) {
                 let mut m = GradientBoostingRegressor::new(100)
                     .max_depth(6)
                     .learning_rate(0.1)
-                    .loss(loss);
+                    .loss(loss)
+                    .device(device);
                 if let Some(rows) = split_rows {
                     m = m.split_rows(rows);
                 }
                 let m = m.fit(&t.x, &t.y, &mut rng()).unwrap();
                 (start.elapsed().as_secs_f64(), m.predict(&t.test).unwrap())
             });
-            if split_rows.is_none() && name == "friedman" {
+            if !gpu && split_rows.is_none() && name == "friedman" {
                 report(name, "random_forest", repeats, &t.truth, || {
                     let start = Instant::now();
                     let m = RandomForestRegressor::new(50)
@@ -265,7 +271,7 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>) {
         }
         let y: Vec<usize> = t.y.iter().map(|&v| v as usize).collect();
         for together in [false, true] {
-            if together && t.kind == 2 {
+            if together && (gpu || t.kind == 2) {
                 continue;
             }
             let model = ["boosted_trees", "boosted_trees_vector"][usize::from(together)];
@@ -274,7 +280,8 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>) {
                 let mut m = GradientBoostingClassifier::new(100)
                     .max_depth(6)
                     .learning_rate(0.1)
-                    .multi_output_tree(together);
+                    .multi_output_tree(together)
+                    .device(device);
                 if let Some(rows) = split_rows {
                     m = m.split_rows(rows);
                 }
@@ -283,7 +290,7 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>) {
                 (secs, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
             });
         }
-        if split_rows.is_some() || name == "rare_class" {
+        if gpu || split_rows.is_some() || name == "rare_class" {
             continue;
         }
         report(name, "random_forest", repeats, &t.truth, || {
@@ -319,7 +326,17 @@ fn main() {
                 write(&format!("{}/{name}.bin", args[1]), &t);
             }
         }
-        Some("run") if args.len() > 1 => run(&args[1], number(2).unwrap_or(3), number(3)),
-        _ => eprintln!("against_mimir make DIR [ROWS] [SEED] | run DIR [REPEATS] [SPLIT_ROWS]"),
+        Some(what @ ("run" | "gpu")) if args.len() > 1 => {
+            let device = match what {
+                "run" => Device::Cpu,
+                _ if cfg!(target_os = "macos") => Device::Metal,
+                _ => Device::Cuda(0),
+            };
+            run(&args[1], number(2).unwrap_or(3), number(3), device);
+        }
+        _ => eprintln!(
+            "against_mimir make DIR [ROWS] [SEED] | run DIR [REPEATS] [SPLIT_ROWS] | \
+             gpu DIR [REPEATS] [SPLIT_ROWS]"
+        ),
     }
 }

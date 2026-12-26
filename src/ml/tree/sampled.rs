@@ -17,13 +17,14 @@
 use super::bins::Bins;
 use super::boost::{exp_neg, log_sum_exp, Obj};
 use super::grow::{Tree, LEAF, NO_SET};
+use super::linear::Liner;
 use super::quant::TOO_LARGE;
 use crate::error::Result;
 use crate::ml::{par, try_vec};
 use looma::prelude::*;
 
 /// Rows handled together: a byte or a few a row stay in the fastest cache.
-const BLOCK: usize = 1 << 13;
+pub(super) const BLOCK: usize = 1 << 13;
 
 /// Rows whose gradients are computed side by side. Scores and statistics
 /// are stored so too: 64 rows of output 0, the same rows of output 1, and
@@ -452,6 +453,20 @@ impl Rounds {
         Ok(by_leaf)
     }
 
+    /// Row `i`'s Hessian and gradient of output `c`.
+    #[inline(always)]
+    pub fn stat(&self, c: usize, i: usize) -> [f32; 2] {
+        let v = &self.grads[i / SIDE * 2 * self.k + 2 * c..][..2];
+        [v[0][i % SIDE], v[1][i % SIDE]]
+    }
+
+    /// Adds the tree that `liner` gave lines to output `c`'s scores.
+    pub fn add_lines(&mut self, c: usize, t: &Tree, bins: &Bins, liner: &Liner) {
+        liner.add_to(t, bins, &mut self.scores, self.k, SIDE, |s, j, v| {
+            s[c][j] += v;
+        });
+    }
+
     /// Keeps the values of group `g`'s finished tree, which the next round
     /// adds to the scores.
     pub fn keep(&mut self, g: usize, t: &Tree) {
@@ -586,7 +601,7 @@ fn hash(i: u32, seed: u32) -> u32 {
 /// The nodes rows `first..` end at, one split at a time over all of them:
 /// each is a few vector instructions for as many rows as a vector has
 /// bytes, instead of a walk down the tree for every row.
-fn descend(t: &Tree, bins: &Bins, first: usize, ids: &mut [u8]) {
+pub(super) fn descend(t: &Tree, bins: &Bins, first: usize, ids: &mut [u8]) {
     super::simd::wide(
         #[inline(always)]
         || {

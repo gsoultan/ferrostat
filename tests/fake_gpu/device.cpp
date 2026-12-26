@@ -78,6 +78,7 @@ inline float cospif(float x) { return cospi_(x); }
 inline float sinpif(float x) { return sinpi_(x); }
 inline unsigned __umulhi(unsigned a, unsigned b) { return (unsigned long long)a * b >> 32; }
 inline void atomicOr(unsigned *p, unsigned b) { *p |= b; }
+inline int atomicAdd(int *p, int v) { int old = *p; *p = (int)((unsigned)old + (unsigned)v); return old; }
 inline float __shfl_down(float v, unsigned d, int w) { return sys_->down(v, d, w, __LINE__); }
 inline int __shfl_down(int v, unsigned d, int w) { return bits_<int>(sys_->down(bits_<float>(v), d, w, __LINE__)); }
 template <class... A, int... I> void call_(void (*f)(A...), void **a, Seq_<I...>) { f(*(A *)a[I]...); }
@@ -93,8 +94,10 @@ typedef unsigned uint; typedef unsigned short ushort; typedef unsigned char ucha
 #define threadgroup_barrier(x) sys_->wait(__LINE__)
 namespace mem_flags { enum { mem_threadgroup, mem_device }; }
 struct atomic_uint { unsigned v; };
+struct atomic_int { int v; };
 enum { memory_order_relaxed };
 inline void atomic_fetch_or_explicit(atomic_uint *p, unsigned b, int) { p->v |= b; }
+inline int atomic_fetch_add_explicit(atomic_int *p, int b, int) { int old = p->v; p->v = (int)((unsigned)old + (unsigned)b); return old; }
 template <class T, class F> inline T as_type(F f) { return bits_<T>(f); }
 inline float cospi(float x) { return cospi_(x); }
 inline float sinpi(float x) { return sinpi_(x); }
@@ -142,6 +145,9 @@ bool build(Program &p) {
 	std::string src = p.src, text = COMMON;
 	const std::string include = "#include <metal_stdlib>\nusing namespace metal;\n";
 	if (src.compare(0, include.size(), include) == 0) {
+		// Pointers to shared memory are plain ones here.
+		const std::string shared = "(threadgroup ";
+		for (size_t at = 0; (at = src.find(shared, at)) != std::string::npos;) src.erase(at + 1, shared.size() - 1);
 		text += std::string(METAL) + "#line 3\n" + src.substr(include.size()) + METAL_CALL + END;
 	} else {
 		text += std::string(CUDA) + "#line 1\n" + src + END;

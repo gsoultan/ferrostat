@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased: boosted trees with linear leaves
+
+- `linear_leaves(true)` on both boosters gives every leaf a line over the
+  features that its path splits on, fitted by the loss's second-order model.
+  Where targets are smooth the error falls to a half or less.
+
+## Unreleased: boosted trees on a GPU
+
+- `GradientBoostingRegressor::device` and `GradientBoostingClassifier::device`
+  grow the trees on a GPU: gradients, the draw of rows, histograms, splits
+  and leaves are all computed there. It takes tables of more than 16,384 rows
+  without categories, trees up to 7 deep, and every loss but absolute error
+  and quantiles; the processor grows the rest as before.
+
 ## Unreleased: import of GGUF, safetensors and ONNX models
 
 - `model::import` converts a model to a `.mim` file: llama.cpp's GGUF, a

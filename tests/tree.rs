@@ -1566,3 +1566,146 @@ fn targets_too_uneven_for_whole_numbers_still_fit() {
         Err(StatError::InvalidParameter(_))
     ));
 }
+
+/// Rows of four numbers and a smooth function of them, the last missing in
+/// one row of ten.
+fn smooth(n: usize, seed: u64) -> (Matrix, Vec<f64>) {
+    let mut r = Rng::seed_from_u64(seed);
+    let (mut x, mut y) = (Vec::new(), Vec::new());
+    for _ in 0..n {
+        let mut v: [f64; 4] = std::array::from_fn(|_| r.standard_normal());
+        let hole = r.next_f64() < 0.1;
+        y.push(2.0 * v[0] + v[1] * v[1] + if hole { 3.0 } else { v[3] });
+        if hole {
+            v[3] = f64::NAN;
+        }
+        x.extend(v);
+    }
+    (Matrix::from_vec(n, 4, x).unwrap(), y)
+}
+
+fn squares(p: &[f64], y: &[f64]) -> f64 {
+    p.iter().zip(y).map(|(p, y)| (p - y).powi(2)).sum::<f64>() / y.len() as f64
+}
+
+#[test]
+fn linear_leaves_fit_a_line_with_one_split() {
+    // The best split halves the rows, and both leaves have the same line.
+    let x = Matrix::from_vec(200, 1, (0..200).map(f64::from).collect()).unwrap();
+    let y: Vec<f64> = (0..200).map(|i| 5.0 - 0.25 * f64::from(i)).collect();
+    let m = GradientBoostingRegressor::new(1)
+        .max_depth(1)
+        .learning_rate(1.0)
+        .lambda(0.0)
+        .linear_leaves(true)
+        .fit(&x, &y, &mut Rng::seed_from_u64(0))
+        .unwrap();
+    for (p, y) in m.predict(&x).unwrap().iter().zip(&y) {
+        assert!((p - y).abs() < 1e-4, "{p}, not {y}");
+    }
+    // It goes on flat past the rows it was fitted on.
+    assert_eq!(m.predict_one(&[1e9]), m.predict_one(&[199.0]));
+    assert_eq!(m.predict_one(&[-1e9]), m.predict_one(&[0.0]));
+    assert!(m.predict_one(&[f64::NAN]).is_ok_and(f64::is_finite));
+}
+
+#[test]
+fn linear_leaves_predict_smooth_targets_better() {
+    let (xt, yt) = smooth(5_000, 2);
+    // Exact sums for small tables, whole numbers for large ones.
+    for n in [4_000, 30_000] {
+        let (x, y) = smooth(n, 1);
+        let m = GradientBoostingRegressor::new(40).max_depth(4);
+        let error = |m: GradientBoostingRegressor| {
+            let m = m.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+            squares(&m.predict(&xt).unwrap(), &yt)
+        };
+        let (line, flat) = (error(m.clone().linear_leaves(true)), error(m));
+        assert!(line < 0.5 * flat, "{n} rows: {line}, flat {flat}");
+    }
+}
+
+#[test]
+fn linear_leaves_classify_on_samples_and_stop_early() {
+    let ((x, y), (xt, yt)) = (smooth(40_000, 1), smooth(5_000, 2));
+    let class = |y: &[f64], k: usize| -> Vec<usize> {
+        y.iter().map(|v| (v.max(0.0) as usize).min(k - 1)).collect()
+    };
+    for k in [2, 3] {
+        let (c, ct) = (class(&y, k), class(&yt, k));
+        let m = GradientBoostingClassifier::new(20)
+            .max_depth(3)
+            .split_rows(8_192);
+        let wrong = |m: GradientBoostingClassifier| {
+            let m = m.fit(&x, &c, &mut Rng::seed_from_u64(0)).unwrap();
+            let p = m.predict(&xt).unwrap();
+            p.iter().zip(&ct).filter(|(p, y)| p != y).count()
+        };
+        let (line, flat) = (wrong(m.clone().linear_leaves(true)), wrong(m));
+        assert!(line < flat, "{k} classes: {line} wrong, flat {flat}");
+    }
+    let m = GradientBoostingRegressor::new(500)
+        .linear_leaves(true)
+        .early_stopping(3)
+        .fit_with_validation(&x, &y, &xt, &yt, &mut Rng::seed_from_u64(0))
+        .unwrap();
+    assert!(m.n_rounds() < 500);
+}
+
+#[test]
+fn linear_leaves_do_not_depend_on_the_thread_count_and_merge() {
+    let (x, y) = smooth(40_000, 3);
+    let up: Vec<f64> = y.iter().map(|v| v.abs() + 0.1).collect();
+    for loss in [Loss::SquaredError, Loss::Gamma] {
+        let fit = || {
+            GradientBoostingRegressor::new(5)
+                .loss(loss)
+                .split_rows(65_536)
+                .linear_leaves(true)
+                .fit(&x, &up, &mut Rng::seed_from_u64(0))
+                .unwrap()
+        };
+        let m = fit();
+        assert!(m == looma::with_max_threads(1, fit));
+        let two = FittedGradientBoostingRegressor::merge(&[&m, &m], None).unwrap();
+        let (a, b) = (m.predict(&x).unwrap(), two.predict(&x).unwrap());
+        assert!(a
+            .iter()
+            .zip(&b)
+            .all(|(a, b)| (a - b).abs() < 1e-9 * a.abs().max(1.0)));
+    }
+}
+
+#[test]
+fn linear_leaves_take_hard_tables() {
+    // Copies of a column, a constant, an empty one, far values, two rows a
+    // leaf, and no penalty.
+    let mut r = Rng::seed_from_u64(5);
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    for i in 0..300 {
+        let v = r.standard_normal();
+        x.extend([v, v, 1.0, f64::NAN, 1e15 * v, 1.6e9 + f64::from(i)]);
+        y.push(v * 1e6 + f64::from(i));
+    }
+    let x = Matrix::from_vec(300, 6, x).unwrap();
+    let m = GradientBoostingRegressor::new(30)
+        .lambda(0.0)
+        .min_child_weight(0.0)
+        .linear_leaves(true)
+        .fit(&x, &y, &mut Rng::seed_from_u64(0))
+        .unwrap();
+    let top = y.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    assert!(m.predict(&x).unwrap().iter().all(|p| p.abs() < 2.0 * top));
+
+    let m = GradientBoostingRegressor::new(2).linear_leaves(true);
+    for m in [
+        m.clone().loss(Loss::AbsoluteError),
+        m.clone().monotone(&[1, 0, 0, 0, 0, 0]),
+    ] {
+        assert!(matches!(
+            m.fit(&x, &y, &mut Rng::seed_from_u64(0)),
+            Err(StatError::InvalidParameter(_))
+        ));
+    }
+}

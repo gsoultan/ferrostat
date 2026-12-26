@@ -2,10 +2,13 @@
 
 use super::bins::{Bins, Kinds};
 use super::category::{check_tree_predict, check_tree_rows, coded, prepare, tag_widths, Category};
+use super::forged;
 use super::group::{Group, Shared};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Ridge, Tree, CAT_SMOOTH};
+use super::linear::Liner;
 use super::quant::{QuantGrower, QuantWork};
 use super::sampled::{Rounds, MAX_OUTPUTS};
+use crate::engine::Device;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{
@@ -379,6 +382,8 @@ struct BoostParams {
     /// One tree per round with a value per class in each leaf, rather
     /// than one tree per class.
     multi_output: bool,
+    device: Device,
+    linear: bool,
 }
 
 impl BoostParams {
@@ -403,6 +408,8 @@ impl BoostParams {
             split_rows: None,
             cats: Vec::new(),
             multi_output: false,
+            device: Device::Cpu,
+            linear: false,
         }
     }
 
@@ -602,7 +609,116 @@ macro_rules! boost_setters {
             self.params.split_rows = Some(rows);
             self
         }
+
+        /// Gives every leaf a line over the features that its path splits
+        /// on (up to the 7 nearest) instead of one number (default false).
+        ///
+        /// Where the target changes smoothly this predicts much better with
+        /// as many rounds; try more rounds of shallower trees, such as 300
+        /// of `max_depth(4)`. Past the values that a leaf saw in training
+        /// its line goes on flat. All rows fit the lines, and `lambda`
+        /// penalizes slopes too, for features in units of their spread;
+        /// `alpha` and `max_delta_step` only affect which splits are made.
+        ///
+        /// Fitting with quantile or absolute-error losses, monotone
+        /// constraints, one tree for all classes, or a group is an error.
+        /// The processor grows such trees, whatever the
+        /// [`device`](Self::device).
+        pub fn linear_leaves(mut self, on: bool) -> Self {
+            self.params.linear = on;
+            self
+        }
+
+        /// Where trees are grown (default [`Device::Cpu`]).
+        ///
+        /// A GPU takes tables of more than 16,384 rows and amounts only,
+        /// trees up to 7 deep, and every loss but absolute error and
+        /// quantiles. With other settings (`linear_leaves`, `max_leaves`, `subsample` or a
+        /// `colsample` below 1, monotone constraints, categories, one tree
+        /// for all classes, a group, or statistics too uneven for whole
+        /// numbers) the processor grows the trees as if no GPU was set.
+        /// The table must fit in the GPU's memory.
+        ///
+        /// A GPU's model predicts as well as the processor's but is not
+        /// the same to the bit: it rounds and draws rows differently. A
+        /// GPU that the system does not have is an error.
+        pub fn device(mut self, device: Device) -> Self {
+            self.params.device = device;
+            self
+        }
     };
+}
+
+/// The loss on validation rows after every round, which stops the rounds
+/// once it no longer falls.
+struct Watch<'a> {
+    x: &'a Matrix,
+    y: &'a [f64],
+    patience: usize,
+    /// The raw scores so far, `k` a row.
+    scores: Vec<f64>,
+    best_loss: f64,
+    best_round: usize,
+}
+
+impl<'a> Watch<'a> {
+    fn new(x: &'a Matrix, y: &'a [f64], patience: usize, base: &[f64]) -> Result<Self> {
+        let len = (x.rows().checked_mul(base.len()))
+            .ok_or(StatError::InvalidParameter("allocation too large"))?;
+        let mut scores = try_vec(len, 0.0)?;
+        for row in scores.chunks_exact_mut(base.len().max(1)) {
+            row.copy_from_slice(base);
+        }
+        Ok(Self {
+            x,
+            y,
+            patience,
+            scores,
+            best_loss: f64::INFINITY,
+            best_round: 0,
+        })
+    }
+
+    /// Adds the trees of `round`, one of all the outputs (`multi`) or one
+    /// each, and says whether to stop.
+    fn stops(
+        &mut self,
+        round: usize,
+        trees: &[Tree],
+        multi: bool,
+        obj: Obj,
+        shared: Shared<'_>,
+    ) -> Result<bool> {
+        let (k, x) = (obj.outputs(), self.x);
+        par::rows(&mut self.scores, k, 8 * k, |first, block| {
+            for (j, row) in block.chunks_exact_mut(k).enumerate() {
+                let xr = x.row(first + j);
+                if multi {
+                    for t in trees {
+                        for (s, v) in row.iter_mut().zip(t.predict(xr)) {
+                            *s += v;
+                        }
+                    }
+                } else {
+                    for (s, t) in row.iter_mut().zip(trees) {
+                        *s += t.output(xr);
+                    }
+                }
+            }
+        });
+        let mut sum = [
+            (self.scores.chunks_exact(k).zip(self.y))
+                .map(|(f, &t)| obj.loss(f, t))
+                .sum::<f64>(),
+            self.y.len() as f64,
+        ];
+        shared.sum(&mut sum)?;
+        let loss = sum[0] / sum[1];
+        if loss < self.best_loss {
+            (self.best_loss, self.best_round) = (loss, round);
+        }
+        Ok(round - self.best_round >= self.patience)
+    }
 }
 
 /// A fitted booster: `outputs` trees per round, round-major, unless
@@ -635,13 +751,13 @@ impl Booster {
         }
         if let Some(g) = &self.groups {
             for (t, &o) in self.trees.iter().zip(g) {
-                out[o as usize] += t.predict(row)[0];
+                out[o as usize] += t.output(row);
             }
             return;
         }
         for round in self.trees.chunks_exact(self.outputs) {
             for (o, t) in out.iter_mut().zip(round) {
-                *o += t.predict(row)[0];
+                *o += t.output(row);
             }
         }
     }
@@ -1121,6 +1237,17 @@ fn boost(
             "monotone constraints need one tree per class",
         ));
     }
+    if params.linear
+        && (multi
+            || shared.on()
+            || matches!(obj, Obj::Quantile(_))
+            || params.monotone.iter().any(|&m| m != 0))
+    {
+        return Err(StatError::InvalidParameter(
+            "linear leaves can't be used with quantile or absolute-error losses, monotone \
+             constraints, one tree for all classes, or a group",
+        ));
+    }
     let multi_crit = MultiCrit {
         k,
         lambda: params.lambda,
@@ -1129,23 +1256,13 @@ fn boost(
         min_child_weight: params.min_child_weight,
     };
     let pairs = if multi { k } else { 1 };
-    // The fast grower takes whole-number statistics; the general one small
-    // tables, whose fits it makes exact, and the settings the fast one
-    // leaves, groups' shared sums among them.
-    let mut quant = if n > EXACT_ROWS
-        && y.iter().all(|y| (y - base[0]).abs() < MOST)
-        && !shared.on()
-        && QuantGrower::<BoostCrit<'_>>::takes(&config, pairs)
-    {
-        Some(QuantWork::new(n, pairs)?)
-    } else {
-        None
+    let watching = || match (val, params.early_stopping) {
+        (Some((xv, yv)), Some(p)) => Watch::new(xv, yv, p, &base).map(Some),
+        _ => Ok(None),
     };
-    let grads_len = n
-        .checked_mul(2 * pairs)
-        .ok_or(StatError::InvalidParameter("allocation too large"))?;
-    // Big tables choose their splits on a sample of the rows, enough for
-    // every leaf the tree may have; the leaves' values take all rows.
+    let mut watch = watching()?;
+    // The rows that choose a tree's splits, unless all: enough for every
+    // leaf it may have.
     let leaves = params.max_leaves.unwrap_or(usize::MAX).min(
         1usize
             .checked_shl(params.max_depth.min(40) as u32)
@@ -1160,6 +1277,69 @@ fn boost(
         .split_rows
         .unwrap_or(usual)
         .max(leaves.saturating_mul(1024));
+    let far = y.iter().any(|y| (y - base[0]).abs() >= MOST);
+    let simple = n > EXACT_ROWS
+        && !far
+        && !shared.on()
+        && !multi
+        && !params.linear
+        && params.max_leaves.is_none()
+        && sample_rows == n
+        && tree_features == d
+        && node_features == d
+        && !by_level
+        && params.monotone.iter().all(|&m| m == 0)
+        && bins.kinds.cats.iter().all(|&c| c == 0);
+    if params.device != Device::Cpu {
+        let task = forged::Task {
+            device: params.device,
+            bins: &bins,
+            y,
+            base: &base,
+            obj,
+            depth: params.max_depth,
+            draw: (want < n / 2).then_some(want),
+            crit: [
+                params.lambda,
+                params.alpha,
+                max_delta,
+                params.min_child_weight,
+            ],
+            min_gain: config.min_gain,
+            learning_rate: params.learning_rate,
+        };
+        let done =
+            task.grow(
+                simple,
+                params.n_rounds,
+                watch.is_some(),
+                |round, trees| match &mut watch {
+                    Some(w) => w.stops(round, trees, false, obj, shared),
+                    None => Ok(false),
+                },
+            )?;
+        if let Some((trees, importance)) = done {
+            return Ok(finish(trees, base, watch, d, importance, multi));
+        }
+        watch = watching()?;
+    }
+    // The fast grower takes whole-number statistics; the general one small
+    // tables, whose fits it makes exact, and the settings the fast one
+    // leaves, groups' shared sums among them.
+    let mut quant = if n > EXACT_ROWS
+        && !far
+        && !shared.on()
+        && QuantGrower::<BoostCrit<'_>>::takes(&config, pairs)
+    {
+        Some(QuantWork::new(n, pairs)?)
+    } else {
+        None
+    };
+    let grads_len = n
+        .checked_mul(2 * pairs)
+        .ok_or(StatError::InvalidParameter("allocation too large"))?;
+    // Big tables choose their splits on a sample of the rows; the leaves'
+    // values take all rows.
     let sampling = quant.is_some()
         && sample_rows == n
         && !matches!(obj, Obj::Quantile(_))
@@ -1167,6 +1347,11 @@ fn boost(
         && want < n / 2;
     let mut rounds = if sampling {
         Some(Rounds::new(n, &base, multi)?)
+    } else {
+        None
+    };
+    let mut liner = if params.linear {
+        Some(Liner::new(&prep.x, &bins)?)
     } else {
         None
     };
@@ -1188,18 +1373,6 @@ fn boost(
     let mut importance = try_vec(d, 0.0)?;
     let mut trees: Vec<Tree> = Vec::new();
     let mut round_trees: Vec<Tree> = Vec::with_capacity(k);
-    let mut val_scores = match val {
-        Some((xv, _)) => {
-            let mut s = try_vec(xv.rows() * k, 0.0)?;
-            for row in s.chunks_exact_mut(k) {
-                row.copy_from_slice(&base);
-            }
-            s
-        }
-        None => Vec::new(),
-    };
-    let patience = params.early_stopping.filter(|_| val.is_some());
-    let (mut best_loss, mut best_round, mut since) = (f64::INFINITY, 0, 0);
     let all_rows = sample_rows == n;
     if all_rows {
         rows.extend(0..n as u32);
@@ -1251,6 +1424,13 @@ fn boost(
                         .grow(q, &mut importance)?
                     };
                     let mut tree = grown.tree;
+                    if let Some(liner) = &mut liner {
+                        liner.fit(&mut tree, &bins, params.lambda, |i| r.stat(g, i))?;
+                        tree.scale(params.learning_rate);
+                        r.add_lines(g, &tree, &bins, liner);
+                        round_trees.push(tree);
+                        continue;
+                    }
                     let sums = r.place(g, &tree, &bins)?;
                     for ((s, v), &(lo, hi)) in sums
                         .chunks_exact(2 * pairs)
@@ -1281,6 +1461,14 @@ fn boost(
                         rng,
                         &mut importance,
                     )?;
+                    if let Some(liner) = &mut liner {
+                        let mut tree = tree;
+                        liner.fit(&mut tree, &bins, params.lambda, |i| r.stat(g, i))?;
+                        tree.scale(params.learning_rate);
+                        r.add_lines(g, &tree, &bins, liner);
+                        round_trees.push(tree);
+                        continue;
+                    }
                     r.place(g, &tree, &bins)?;
                     tree
                 };
@@ -1361,6 +1549,18 @@ fn boost(
                         refit_leaf(&mut grown.tree, l, rows, y, &scores, a, &mut buf);
                     }
                 }
+                if let Some(liner) = &mut liner {
+                    let gr = &grads;
+                    liner.fit(&mut grown.tree, &bins, params.lambda, |i| {
+                        [gr[2 * i], gr[2 * i + 1]]
+                    })?;
+                    grown.tree.scale(params.learning_rate);
+                    liner.add_to(&grown.tree, &bins, &mut scores, k, 1, |s, _, v| {
+                        s[class] += v;
+                    });
+                    round_trees.push(grown.tree);
+                    continue;
+                }
                 grown.tree.scale(params.learning_rate);
                 if all_rows {
                     grown.add_to(&bins, &q.idx, &mut scores, k, class);
@@ -1402,6 +1602,16 @@ fn boost(
                         refit_leaf(&mut tree, l, general.rows(s, e), y, &scores, a, &mut buf);
                     }
                 }
+                if let Some(liner) = &mut liner {
+                    let st = &general.stats;
+                    liner.fit(&mut tree, &bins, params.lambda, |i| {
+                        [st[2 * i] as f32, st[2 * i + 1] as f32]
+                    })?;
+                    tree.scale(params.learning_rate);
+                    liner.add_to(&tree, &bins, &mut scores, k, 1, |s, _, v| s[class] += v);
+                    round_trees.push(tree);
+                    continue;
+                }
                 tree.scale(params.learning_rate);
                 add_walking(&tree, &bins, &mut scores, k, class);
                 tree
@@ -1411,46 +1621,10 @@ fn boost(
             // taken at the start of the round.
             round_trees.push(tree);
         }
-        let mut stop = false;
-        if let (Some((xv, yv)), Some(p)) = (val, patience) {
-            let rt = &round_trees;
-            par::rows(&mut val_scores, k, 8 * k, |first, block| {
-                for (j, row) in block.chunks_exact_mut(k).enumerate() {
-                    let xr = xv.row(first + j);
-                    if multi {
-                        for t in rt {
-                            for (s, v) in row.iter_mut().zip(t.predict(xr)) {
-                                *s += v;
-                            }
-                        }
-                    } else {
-                        for (s, t) in row.iter_mut().zip(rt) {
-                            *s += t.predict(xr)[0];
-                        }
-                    }
-                }
-            });
-            let mut sum = [
-                val_scores
-                    .chunks_exact(k)
-                    .zip(yv)
-                    .map(|(f, &t)| obj.loss(f, t))
-                    .sum::<f64>(),
-                yv.len() as f64,
-            ];
-            shared.sum(&mut sum)?;
-            let loss = sum[0] / sum[1];
-            if loss < best_loss {
-                best_loss = loss;
-                best_round = round;
-                since = 0;
-            } else {
-                since += 1;
-                stop = since >= p;
-            }
-        } else {
-            best_round = round;
-        }
+        let stop = match &mut watch {
+            Some(w) => w.stops(round, &round_trees, multi, obj, shared)?,
+            None => false,
+        };
         trees
             .try_reserve(round_trees.len())
             .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
@@ -1459,24 +1633,40 @@ fn boost(
             break;
         }
     }
-    trees.truncate((best_round + 1) * if multi { 1 } else { k });
     for t in &mut trees {
         tag_widths(t, &params.cats);
+    }
+    Ok(finish(trees, base, watch, d, importance, multi))
+}
+
+/// The booster of the trees grown, up to the best round's.
+fn finish(
+    mut trees: Vec<Tree>,
+    base: Vec<f64>,
+    watch: Option<Watch<'_>>,
+    d: usize,
+    mut importance: Vec<f64>,
+    multi: bool,
+) -> Booster {
+    let k = base.len();
+    let round = if multi { 1 } else { k };
+    if let Some(w) = watch {
+        trees.truncate((w.best_round + 1) * round);
     }
     let total: f64 = importance.iter().sum();
     if total > 0.0 {
         importance.iter_mut().for_each(|v| *v /= total);
     }
-    Ok(Booster {
+    Booster {
+        best_round: (trees.len() / round).saturating_sub(1),
         trees,
         base,
         outputs: k,
         n_features: d,
         importances: importance,
-        best_round,
         groups: None,
         vector: multi,
-    })
+    }
 }
 
 macro_rules! booster_accessors {

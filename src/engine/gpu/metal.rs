@@ -424,6 +424,8 @@ impl Metal {
             let p = send!(o, self.device, c"newComputePipelineStateWithFunction:error:"
                 (f.1, Id) (&raw mut why, *mut Id) => Id);
             if p.is_null() {
+                #[cfg(test)]
+                self.explain(why, src);
                 return Err(REFUSED);
             }
             if send!(o, p, c"maxTotalThreadsPerThreadgroup" => usize) < threads {
