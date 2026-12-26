@@ -278,12 +278,14 @@ impl Liner {
     }
 
     /// Gives the leaves of `t`, a tree of one output, their lines, for the
-    /// Hessian and gradient that `stat` gives of each row.
+    /// Hessian and gradient that `stat` gives of each row. A line that may
+    /// be further than `cap` from 0 is made smaller, if `cap` is not 0.
     pub fn fit(
         &mut self,
         t: &mut Tree,
         bins: &Bins,
         lambda: f64,
+        cap: f64,
         stat: impl Fn(usize) -> [f32; 2] + Sync,
     ) -> Result<()> {
         let paths = paths(t);
@@ -352,9 +354,21 @@ impl Liner {
         lines.starts.push(0);
         for (l, ((path, m), s)) in paths.iter().zip(all).enumerate() {
             if let Some((w, mean)) = s.solve(m + 1, lambda) {
-                t.values[l] = w[0];
+                // The furthest from 0 that the line may be in the leaf's bins.
+                let mut far = w[0].abs();
                 for (q, &f) in path[..*m].iter().enumerate() {
-                    let slope = w[q + 1];
+                    let of = |c: u8| f64::from(self.means[f as usize][usize::from(c)]);
+                    let side = |c: u8| (of(c) - mean[q + 1]).abs();
+                    far += w[q + 1].abs() * side(s.lo[q]).max(side(s.hi[q]));
+                }
+                let less = if cap > 0.0 && far > cap {
+                    cap / far
+                } else {
+                    1.0
+                };
+                t.values[l] = w[0] * less;
+                for (q, &f) in path[..*m].iter().enumerate() {
+                    let slope = w[q + 1] * less;
                     if slope == 0.0 {
                         continue;
                     }

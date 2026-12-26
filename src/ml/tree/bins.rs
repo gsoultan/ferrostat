@@ -141,12 +141,24 @@ impl Bins {
                 "bins must be between 2 and 256",
             ));
         }
-        Self::with_cuts(x, Self::cuts(x, max_bins, kinds)?, kinds.clone())
+        Self::with_cuts(x, Self::cuts(x, None, max_bins, kinds)?, kinds.clone())
+    }
+
+    /// [`Bins::new`], with the cuts where the targets `y` jump if they do.
+    pub fn for_targets(x: &Matrix, y: &[f64], max_bins: usize, kinds: &Kinds) -> Result<Self> {
+        let y = (y.len() == x.rows()).then_some(y);
+        Self::with_cuts(x, Self::cuts(x, y, max_bins, kinds)?, kinds.clone())
     }
 
     /// Each feature's cuts for at most `max_bins` codes, from the rows of
-    /// `x` (sampled evenly past 200 000). A category is its own bin.
-    pub fn cuts(x: &Matrix, max_bins: usize, kinds: &Kinds) -> Result<Vec<Vec<f64>>> {
+    /// `x` (sampled evenly past 200 000). A category is its own bin. With
+    /// targets, one a row, cuts move to where those jump ([`to_jumps`]).
+    pub fn cuts(
+        x: &Matrix,
+        y: Option<&[f64]>,
+        max_bins: usize,
+        kinds: &Kinds,
+    ) -> Result<Vec<Vec<f64>>> {
         if !(2..=256).contains(&max_bins) {
             return Err(StatError::InvalidParameter(
                 "bins must be between 2 and 256",
@@ -164,7 +176,11 @@ impl Bins {
                     Some(&k) if k > 0 => (0..k - 1).map(|c| f64::from(c) + 0.5).collect(),
                     _ => {
                         let miss = kinds.missing.get(f).copied().unwrap_or(false);
-                        feature_cuts(x, f, max_bins - usize::from(miss))
+                        let bins = max_bins - usize::from(miss);
+                        match y {
+                            Some(y) => target_cuts(x, y, f, bins),
+                            None => feature_cuts(x, f, bins),
+                        }
                     }
                 };
             }
@@ -341,6 +357,95 @@ fn feature_cuts(x: &Matrix, f: usize, max_bins: usize) -> Vec<f64> {
     cuts
 }
 
+/// [`feature_cuts`], each cut moved to where the targets `y` jump.
+fn target_cuts(x: &Matrix, y: &[f64], f: usize, max_bins: usize) -> Vec<f64> {
+    let n = x.rows();
+    let take = n.min(CUT_SAMPLE);
+    let mut rows: Vec<(f64, f64)> = Vec::with_capacity(take);
+    rows.extend(
+        (0..take)
+            .map(|k| k * n / take)
+            .map(|i| (x[(i, f)], y[i]))
+            .filter(|(v, _)| !v.is_nan()),
+    );
+    rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    // The distinct values, and the targets' sums up to and with each.
+    let mut values: Vec<f64> = Vec::with_capacity(rows.len());
+    let mut sums: Vec<Sum> = Vec::with_capacity(rows.len() + 1);
+    let mut sum = Sum::default();
+    sums.push(sum);
+    for &(v, y) in &rows {
+        if values.last().is_some_and(|last| *last == v) {
+            sums.pop();
+        } else {
+            values.push(v);
+        }
+        sum = sum.with(y);
+        sums.push(sum);
+    }
+    let v = &values[..];
+    if v.len() <= max_bins {
+        return v.windows(2).map(|w| midpoint(w[0], w[1])).collect();
+    }
+    let mut places: Vec<usize> = Vec::with_capacity(max_bins + 1);
+    places.push(0);
+    for p in cut_places(v, max_bins) {
+        if places.last().is_some_and(|&last| p > last) && p < v.len() {
+            places.push(p);
+        }
+    }
+    places.push(v.len());
+    (places.windows(3))
+        .map(|w| to_jump(&sums, [w[0], w[1], w[2]]))
+        .map(|p| midpoint(v[p - 1], v[p]))
+        .collect()
+}
+
+/// How many targets there are, their sum and the sum of their squares.
+#[derive(Clone, Copy, Default)]
+struct Sum {
+    n: f64,
+    y: f64,
+    yy: f64,
+}
+
+impl Sum {
+    fn with(self, y: f64) -> Self {
+        Self {
+            n: self.n + 1.0,
+            y: self.y + y,
+            yy: self.yy + y * y,
+        }
+    }
+}
+
+/// Where between the middles of the bins `a..p` and `p..b` a cut tells
+/// their targets apart best, or `p` when no place does so beyond chance.
+///
+/// A cut that is a little off a jump leaves the rows between them on the
+/// wrong side in every tree, and the bins of a feature are the same for all
+/// trees.
+fn to_jump(sums: &[Sum], [a, p, b]: [usize; 3]) -> usize {
+    const SURE: f64 = 16.0;
+    let (from, to) = (sums[a], sums[b]);
+    let (n, y) = (to.n - from.n, to.y - from.y);
+    let spread = (to.yy - from.yy) - y * y / n;
+    // What a cut takes from the squares.
+    let gain = |q: usize| {
+        let (left, sum) = (sums[q].n - from.n, sums[q].y - from.y);
+        let off = sum - left * y / n;
+        off * off * n / (left * (n - left))
+    };
+    let (mut best, mut at) = (gain(p) + SURE * spread / n, p);
+    for q in a.midpoint(p) + 1..=p.midpoint(b) {
+        let gain = gain(q);
+        if gain > best {
+            (best, at) = (gain, q);
+        }
+    }
+    at
+}
+
 /// Where to cut the increasing values `v` into `bins` bins: the places of
 /// the first value of each bin but the lowest.
 ///
@@ -415,7 +520,9 @@ pub(crate) fn midpoint(a: f64, b: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::cut_places;
+    use super::{cut_places, Bins, Kinds};
+    use crate::linalg::Matrix;
+    use crate::random::Rng;
 
     fn places(v: &[f64], bins: usize) -> Vec<usize> {
         let p: Vec<usize> = cut_places(v, bins).collect();
@@ -460,5 +567,64 @@ mod tests {
         let v: Vec<f64> = (0..5).map(f64::from).collect();
         places(&v, 2);
         places(&v, 4);
+    }
+
+    /// A table of one normal column, and targets with noise that jump by
+    /// `by` where it passes `at`.
+    fn jumping(n: usize, at: f64, by: f64, round: f64) -> (Matrix, Vec<f64>) {
+        let mut r = Rng::seed_from_u64(1);
+        let x: Vec<f64> = (0..n)
+            .map(|_| (r.standard_normal() * round).round() / round)
+            .collect();
+        let y = (x.iter())
+            .map(|&v| if v > at { by } else { 0.0 } + v + r.standard_normal())
+            .collect();
+        (Matrix::from_vec(n, 1, x).unwrap(), y)
+    }
+
+    #[test]
+    fn a_cut_moves_to_where_targets_jump() {
+        let kinds = Kinds {
+            cats: vec![0],
+            missing: vec![false],
+        };
+        let (mut before, mut after) = (0.0, 0.0);
+        for at in [-1.234, -0.5, 0.1, 0.777, 1.5] {
+            let (x, y) = jumping(100_000, at, 2.0, 1e9);
+            let old = Bins::cuts(&x, None, 64, &kinds).unwrap();
+            let new = Bins::cuts(&x, Some(&y), 64, &kinds).unwrap();
+            assert_eq!(old[0].len(), new[0].len());
+            assert!(new[0].windows(2).all(|w| w[0] < w[1]));
+            let off = |c: &[f64]| c.iter().fold(9.0f64, |o, c| o.min((c - at).abs()));
+            assert!(off(&new[0]) < 2e-3, "{at}: {}", off(&new[0]));
+            before += off(&old[0]);
+            after += off(&new[0]);
+            // Most others stay, as a slope is no jump.
+            let moved = old[0].iter().zip(&new[0]).filter(|(a, b)| a != b);
+            let moved = moved.count();
+            assert!(moved <= 8, "{at}: {moved}");
+        }
+        assert!(after < 0.2 * before, "{after}, not {before}");
+    }
+
+    #[test]
+    fn cuts_for_targets_stay_in_order() {
+        let kinds = Kinds {
+            cats: vec![0],
+            missing: vec![false],
+        };
+        // Values that repeat, few rows a bin, and targets with no spread,
+        // of any size.
+        for (n, round) in [(300, 1e9), (300, 20.0), (5000, 100.0), (5000, 1e9)] {
+            for by in [0.0, 1.0, 1e3, 1e160, f64::MAX] {
+                let (x, y) = jumping(n, 0.1, by, round);
+                for bins in [2, 3, 50, 256] {
+                    let b = Bins::for_targets(&x, &y, bins, &kinds).unwrap();
+                    assert!(b.cuts[0].len() < bins);
+                    let y = vec![by; n];
+                    Bins::for_targets(&x, &y, bins, &kinds).unwrap();
+                }
+            }
+        }
     }
 }

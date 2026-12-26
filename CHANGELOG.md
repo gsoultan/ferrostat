@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased: boosted trees that see jumps and rare classes
+
+- Before boosting, each feature's bin edges move to where the targets jump, if
+  they do. A step between two edges used to leave the rows between them on the
+  wrong side in every tree: on a table of steps the error falls to about 0.3 of
+  what it was. On 1,000,000 rows of 20 features this takes about 0.02 s.
+- A leaf for classes stays within 3 of 0 before shrinkage, and so does a line
+  for Poisson, Gamma and Tweedie losses, unless `max_delta_step` says otherwise
+  (`max_delta_step(0.0)` is no limit). With one row in a few hundred of the
+  rare class the error falls to 0.6 of what it was, and with linear leaves to
+  less than a third.
+
 ## Unreleased: boosted trees with linear leaves
 
 - `linear_leaves(true)` on both boosters gives every leaf a line over the

@@ -6,7 +6,9 @@
 use ferrostat::engine::{default_device, set_default_device, Device, Engine};
 use ferrostat::linalg::Matrix;
 use ferrostat::llm::Pretrained;
-use ferrostat::ml::{GradientBoostingClassifier, GradientBoostingRegressor, Loss, Predict};
+use ferrostat::ml::{
+    GradientBoostingClassifier, GradientBoostingRegressor, Loss, Predict, PredictProba,
+};
 use ferrostat::random::Rng;
 use ferrostat::StatError;
 use std::path::Path;
@@ -103,6 +105,16 @@ fn boosters(d: Device) {
         };
         near(fit(m.clone().device(d)), fit(m), &format!("{k} classes"));
     }
+
+    // A rare class, whose leaves the cap keeps short.
+    let rare: Vec<usize> = y.iter().map(|&v| usize::from(v > 4.0)).collect();
+    let m2 = GradientBoostingClassifier::new(10).max_depth(4);
+    let proba = |m: GradientBoostingClassifier| {
+        let m = m.fit(&x, &rare, &mut rng()).unwrap();
+        m.predict_proba(&xt).unwrap().as_slice().to_vec()
+    };
+    let (on, cpu) = (proba(m2.clone().device(d)), proba(m2));
+    assert!(error(&on, &cpu) < 0.02, "{}", error(&on, &cpu));
 
     // Rounds end when the error on other rows no longer falls.
     let m = m.n_rounds(400).learning_rate(0.6).early_stopping(5);

@@ -27,6 +27,8 @@ pub(super) struct Task<'a> {
     /// Lambda, alpha, the largest leaf (0 is no limit), and the least
     /// Hessian of a child.
     pub crit: [f64; 4],
+    /// The largest leaf, whatever the splits' scores say (0 is no limit).
+    pub cap: f64,
     pub min_gain: f64,
     pub learning_rate: f64,
 }
@@ -57,6 +59,7 @@ impl Task<'_> {
             lambda,
             alpha,
             max_delta,
+            cap: self.cap as f32,
             min_child_weight,
             min_gain: self.min_gain as f32,
             learning_rate: self.learning_rate as f32,

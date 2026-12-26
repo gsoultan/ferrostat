@@ -198,12 +198,23 @@ fn lower_quantile(v: &mut [f64], a: f64) -> f64 {
     *q
 }
 
+/// `v` within `cap` of 0, or as it is if `cap` is 0.
+fn capped(v: f64, cap: f64) -> f64 {
+    if cap > 0.0 {
+        v.clamp(-cap, cap)
+    } else {
+        v
+    }
+}
+
 /// Row statistics `[h, g]`: XGBoost's second-order split score with L1,
 /// L2, `max_delta_step` and monotone bounds.
 struct BoostCrit<'a> {
     lambda: f64,
     alpha: f64,
     max_delta: f64,
+    /// The largest leaf, whatever the splits' scores say (0 is no limit).
+    cap: f64,
     min_child_weight: f64,
     monotone: &'a [i8],
 }
@@ -223,7 +234,7 @@ impl Criterion for BoostCrit<'_> {
         s[0] >= self.min_child_weight
     }
     fn leaf(&self, s: &[f64], lo: f64, hi: f64, out: &mut [f64]) {
-        out[0] = self.weight(s, lo, hi);
+        out[0] = capped(self.weight(s, lo, hi), self.cap);
     }
     fn monotone(&self, f: usize) -> i8 {
         self.monotone.get(f).copied().unwrap_or(0)
@@ -269,6 +280,8 @@ struct MultiCrit {
     lambda: f64,
     alpha: f64,
     max_delta: f64,
+    /// The largest leaf, whatever the splits' scores say (0 is no limit).
+    cap: f64,
     min_child_weight: f64,
 }
 
@@ -276,7 +289,7 @@ impl MultiCrit {
     /// Each class's leaf value from its Hessian and gradient sums.
     fn leaf_pairs(&self, s: &[f64], out: &mut [f64]) {
         for (o, hg) in out.iter_mut().zip(s.as_chunks::<2>().0) {
-            *o = self.class_weight(hg[0], hg[1]);
+            *o = capped(self.class_weight(hg[0], hg[1]), self.cap);
         }
     }
 
@@ -329,7 +342,7 @@ impl Criterion for MultiCrit {
     }
     fn leaf(&self, s: &[f64], _lo: f64, _hi: f64, out: &mut [f64]) {
         for (o, hg) in out.iter_mut().zip(s[1..].as_chunks::<2>().0) {
-            *o = self.class_weight(hg[0], hg[1]);
+            *o = capped(self.class_weight(hg[0], hg[1]), self.cap);
         }
     }
     fn ridge(&self) -> Option<Ridge> {
@@ -357,6 +370,10 @@ const MOST: f64 = 1e15;
 /// The rows that choose a tree's splits, unless set otherwise. Squared error
 /// takes all: where targets have little noise, rows left out cost accuracy.
 const SPLIT_ROWS: usize = 1 << 17;
+
+/// The largest leaf before shrinkage, unless set, of a tree for classes, and
+/// of one with lines that adds to a logarithm.
+const CAP: f64 = 3.0;
 
 /// Settings shared by both boosters.
 #[derive(Debug, Clone, PartialEq)]
@@ -522,9 +539,10 @@ macro_rules! boost_setters {
             self
         }
 
-        /// Caps every leaf value before shrinkage (0 means no cap; the
-        /// default is no cap, or 0.7 for Poisson, Gamma and Tweedie losses
-        /// as in XGBoost).
+        /// Caps every leaf value before shrinkage (0 means no cap). The
+        /// default is 0.7 for Poisson, Gamma and Tweedie losses as in
+        /// XGBoost, and no cap for the others, but the leaves of classes
+        /// stay within 3 of 0, which leaves the choice of splits as it is.
         pub fn max_delta_step(mut self, v: f64) -> Self {
             self.params.max_delta_step = Some(v);
             self
@@ -618,7 +636,9 @@ macro_rules! boost_setters {
         /// of `max_depth(4)`. Past the values that a leaf saw in training
         /// its line goes on flat. All rows fit the lines, and `lambda`
         /// penalizes slopes too, for features in units of their spread;
-        /// `alpha` and `max_delta_step` only affect which splits are made.
+        /// `alpha` only affects which splits are made. A line stays within
+        /// [`max_delta_step`](Self::max_delta_step) of 0, or within 3 for
+        /// classes, Poisson, Gamma and Tweedie losses if that is not set.
         ///
         /// Fitting with quantile or absolute-error losses, monotone
         /// constraints, one tree for all classes, or a group is an error.
@@ -857,7 +877,7 @@ fn shared_bins(x: &Matrix, max_bins: usize, kinds: &Kinds, shared: Shared<'_>) -
     for c in kinds.cats.iter_mut().filter(|c| **c > 0) {
         *c = shared.max(*c as usize)?.min(super::bins::MAX_CATEGORIES) as u16;
     }
-    let cuts = Bins::cuts(x, max_bins, &kinds)?;
+    let cuts = Bins::cuts(x, None, max_bins, &kinds)?;
     let mut lens: Vec<f64> = cuts.iter().map(|c| c.len() as f64).collect();
     shared.broadcast(&mut lens)?;
     let lens: Vec<usize> = lens
@@ -1188,7 +1208,7 @@ fn boost(
         )
     } else {
         (
-            Bins::new(&prep.x, params.max_bins, &prep.kinds)?,
+            Bins::for_targets(&prep.x, y, params.max_bins, &prep.kinds)?,
             obj.base(y, &mut buf)?,
         )
     };
@@ -1200,10 +1220,18 @@ fn boost(
     let max_delta = params
         .max_delta_step
         .unwrap_or(if obj.log_link() { 0.7 } else { 0.0 });
+    // Where nearly all rows are of one class the Hessian is close to 0, and
+    // a Newton step for the few others many times too long.
+    let classes = matches!(obj, Obj::Logistic(_) | Obj::Softmax(_));
+    let cap = match params.max_delta_step {
+        None if classes || params.linear && obj.log_link() => CAP,
+        _ => max_delta,
+    };
     let crit = BoostCrit {
         lambda: params.lambda,
         alpha: params.alpha,
         max_delta,
+        cap,
         min_child_weight: params.min_child_weight,
         monotone: &params.monotone,
     };
@@ -1253,6 +1281,7 @@ fn boost(
         lambda: params.lambda,
         alpha: params.alpha,
         max_delta,
+        cap,
         min_child_weight: params.min_child_weight,
     };
     let pairs = if multi { k } else { 1 };
@@ -1305,6 +1334,7 @@ fn boost(
                 max_delta,
                 params.min_child_weight,
             ],
+            cap,
             min_gain: config.min_gain,
             learning_rate: params.learning_rate,
         };
@@ -1425,7 +1455,7 @@ fn boost(
                     };
                     let mut tree = grown.tree;
                     if let Some(liner) = &mut liner {
-                        liner.fit(&mut tree, &bins, params.lambda, |i| r.stat(g, i))?;
+                        liner.fit(&mut tree, &bins, params.lambda, cap, |i| r.stat(g, i))?;
                         tree.scale(params.learning_rate);
                         r.add_lines(g, &tree, &bins, liner);
                         round_trees.push(tree);
@@ -1463,7 +1493,7 @@ fn boost(
                     )?;
                     if let Some(liner) = &mut liner {
                         let mut tree = tree;
-                        liner.fit(&mut tree, &bins, params.lambda, |i| r.stat(g, i))?;
+                        liner.fit(&mut tree, &bins, params.lambda, cap, |i| r.stat(g, i))?;
                         tree.scale(params.learning_rate);
                         r.add_lines(g, &tree, &bins, liner);
                         round_trees.push(tree);
@@ -1551,7 +1581,7 @@ fn boost(
                 }
                 if let Some(liner) = &mut liner {
                     let gr = &grads;
-                    liner.fit(&mut grown.tree, &bins, params.lambda, |i| {
+                    liner.fit(&mut grown.tree, &bins, params.lambda, cap, |i| {
                         [gr[2 * i], gr[2 * i + 1]]
                     })?;
                     grown.tree.scale(params.learning_rate);
@@ -1604,7 +1634,7 @@ fn boost(
                 }
                 if let Some(liner) = &mut liner {
                     let st = &general.stats;
-                    liner.fit(&mut tree, &bins, params.lambda, |i| {
+                    liner.fit(&mut tree, &bins, params.lambda, cap, |i| {
                         [st[2 * i] as f32, st[2 * i + 1] as f32]
                     })?;
                     tree.scale(params.learning_rate);
