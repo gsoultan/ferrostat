@@ -38,10 +38,10 @@ others train one network of three layers of 256 for ten passes with AdamW and a
 one-cycle rate, and PyTorch also for five passes with Muon, the best recipe
 found for it. That is a comparison of what each takes to reach an error, not of
 the same arithmetic: PyTorch would gain from averaging small networks too.
-ferrostat's settings were chosen on tables like these. TensorFlow and mimir do
-badly on three_classes because their network, whose weights start as Keras's do,
-fits the sine in one class by a line and stays there; it is no slip in the
-benchmark.
+ferrostat's settings were chosen on tables like these. TensorFlow does
+badly on three_classes because its network fits the sine in one class by a line
+and stays there, which is no slip in the benchmark. mimir's error there is as
+large; the reason wasn't looked into.
 
 | table | ferrostat | PyTorch | PyTorch, Muon | TensorFlow | mimir |
 | :--- | ---: | ---: | ---: | ---: | ---: |
