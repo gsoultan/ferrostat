@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased: faster nearest neighbours
+
+- `KnnClassifier` and `KnnRegressor` rule most rows out by distances in single
+  precision and measure the rest exactly, so answers are the same to the bit:
+  10,000 queries among 100,000 rows of 20 columns take 0.5 s in place of 3.5 s.
+  With up to 8 columns they search a k-d tree.
+
 ## Unreleased: faster and better neural networks for tables
 
 - `MlpClassifier` and `MlpRegressor` are now a few small networks (8 of three

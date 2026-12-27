@@ -57,3 +57,21 @@ ferrostat's settings were chosen on tables like these.
 `cargo run --release --example classify -- DIR`, `python classify.py DIR` and
 `go run . classify DIR` run logistic regression, naive Bayes, random forests,
 nearest neighbours and support vector machines.
+Below are the seconds to train and to answer 10,000 rows, and the share of those
+whose class is not the likeliest one, on a 4-core Xeon with 1,000,000 rows
+unless said otherwise. mimir's linear SVM also fits probabilities.
+
+| model, table | ferrostat | scikit-learn | PyTorch | mimir |
+| :--- | ---: | ---: | ---: | ---: |
+| logistic regression, two_classes | 0.15 s, 19.0% | 0.36 s, 19.0% | 0.21 s, 19.0% | 0.70 s, 19.0% |
+| logistic regression, three_classes | 0.20 s, 26.3% | 0.92 s, 26.3% | 0.30 s, 26.3% | 1.26 s, 26.3% |
+| naive Bayes, two_classes | 0.10 s, 17.6% | 0.31 s, 17.6% |  |  |
+| naive Bayes, three_classes | 0.10 s, 26.1% | 0.29 s, 26.1% |  |  |
+| random forest, 50 trees of depth 12, two_classes | 1.24 s, 7.2% | 68.15 s, 8.1% |  | 4.95 s, 8.2% |
+| random forest, 50 trees of depth 12, three_classes | 1.43 s, 14.0% | 66.61 s, 15.4% |  | 4.43 s, 15.7% |
+| linear SVM, two_classes | 0.28 s, 19.1% | 1.32 s, 19.1% |  | 19.48 s, 19.3% |
+| linear SVM, three_classes | 0.93 s, 26.5% | 4.63 s, 26.5% |  | 20.38 s, 30.6% |
+| kernel SVM, 20,000 rows, two_classes | 9.24 s, 9.7% | 18.09 s, 9.7% |  | 32.71 s, 9.6% |
+| kernel SVM, 20,000 rows, three_classes | 8.85 s, 18.5% | 20.81 s, 18.5% |  | 36.87 s, 18.8% |
+| 50 nearest neighbours, 100,000 rows, two_classes | 0.50 s, 16.1% | 0.83 s, 16.1% | 1.78 s, 16.1% | 8.06 s, 16.1% |
+| 50 nearest neighbours, 100,000 rows, three_classes | 0.52 s, 23.2% | 0.77 s, 23.2% | 1.49 s, 23.2% | 5.76 s, 23.2% |

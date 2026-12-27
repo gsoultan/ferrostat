@@ -78,7 +78,7 @@ impl LocalOutlierFactor {
         let k = self.k.min(n - 1);
         let tree = KdTree::new(x, self.metric)?;
         // Each row's k nearest other rows and their distances.
-        let mut nbr = try_vec(n * k, (0.0, 0u32))?;
+        let mut nbr = try_vec(n * k, (0.0, 0usize))?;
         par::rows(&mut nbr, k, k * d * 8, |first, block| {
             for (j, b) in block.chunks_exact_mut(k).enumerate() {
                 let i = first + j;
@@ -96,7 +96,7 @@ impl LocalOutlierFactor {
         par::rows(&mut lrd, 1, k, |first, block| {
             for (j, l) in block.iter_mut().enumerate() {
                 let b = &nbr[(first + j) * k..(first + j + 1) * k];
-                let reach: f64 = b.iter().map(|&(dist, o)| dist.max(kdist[o as usize])).sum();
+                let reach: f64 = b.iter().map(|&(dist, o)| dist.max(kdist[o])).sum();
                 *l = 1.0 / (reach / k as f64 + 1e-10);
             }
         });
@@ -105,7 +105,7 @@ impl LocalOutlierFactor {
             for (j, v) in block.iter_mut().enumerate() {
                 let i = first + j;
                 let b = &nbr[i * k..(i + 1) * k];
-                let mean: f64 = b.iter().map(|&(_, o)| lrd[o as usize]).sum::<f64>() / k as f64;
+                let mean: f64 = b.iter().map(|&(_, o)| lrd[o]).sum::<f64>() / k as f64;
                 *v = -mean / lrd[i];
             }
         });
@@ -169,13 +169,13 @@ impl FittedLof {
     }
 
     #[inline]
-    fn score_row(&self, row: &[f64], best: &mut [(f64, u32)]) -> f64 {
+    fn score_row(&self, row: &[f64], best: &mut [(f64, usize)]) -> f64 {
         let found = self.tree.nearest(row, None, best);
         let mut reach = 0.0;
         let mut dens = 0.0;
         for &(dist, o) in &best[..found] {
-            reach += self.tree.metric.finish(dist).max(self.kdist[o as usize]);
-            dens += self.lrd[o as usize];
+            reach += self.tree.metric.finish(dist).max(self.kdist[o]);
+            dens += self.lrd[o];
         }
         let f = found.max(1) as f64;
         let lrd = 1.0 / (reach / f + 1e-10);
@@ -190,7 +190,7 @@ impl FittedLof {
         check_len(x.rows(), out.len())?;
         let failed = AtomicBool::new(false);
         par::rows(out, 1, self.k * self.d * 8, |first, block| {
-            let r = with_scratch(self.k, (0.0, 0u32), |best| {
+            let r = with_scratch(self.k, (0.0, 0usize), |best| {
                 for (j, o) in block.iter_mut().enumerate() {
                     *o = self.score_row(x.row(first + j), best);
                 }
@@ -214,7 +214,7 @@ impl Predict for FittedLof {
         check_len(x.rows(), out.len())?;
         let failed = AtomicBool::new(false);
         par::rows(out, 1, self.k * self.d * 8, |first, block| {
-            let r = with_scratch(self.k, (0.0, 0u32), |best| {
+            let r = with_scratch(self.k, (0.0, 0usize), |best| {
                 for (j, o) in block.iter_mut().enumerate() {
                     *o = self.score_row(x.row(first + j), best) < self.offset;
                 }
