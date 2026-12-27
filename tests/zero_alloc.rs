@@ -353,6 +353,10 @@ fn ml_prediction_never_allocates() {
         let svc = Svc::new().fit(&sx, &y[..svm_n]).unwrap();
         let svr = Svr::new().fit(&sx, &t[..svm_n]).unwrap();
         let lsvc = LinearSvc::new().fit(&x, &y, &mut r).unwrap();
+        let mlc = MlpClassifier::new().networks(2).max_epochs(1);
+        let mlc = mlc.fit(&x, &y, &mut r).unwrap();
+        let mlr = MlpRegressor::new().networks(2).max_epochs(1);
+        let mlr = mlr.fit(&x, &t, &mut r).unwrap();
         let st: Vec<f64> = (0..tree_n).map(|i| 1.0 + (i % 17) as f64).collect();
         let se: Vec<bool> = (0..tree_n).map(|i| i % 3 != 0).collect();
         let cox = ferrostat::survival::CoxPh::new()
@@ -417,6 +421,9 @@ fn ml_prediction_never_allocates() {
             svc.predict_into(&x, &mut labels).unwrap();
             svr.predict_into(&x, &mut values).unwrap();
             lsvc.predict_into(&x, &mut labels).unwrap();
+            mlc.predict_into(&x, &mut labels).unwrap();
+            mlc.predict_proba_into(&x, &mut proba).unwrap();
+            mlr.predict_into(&x, &mut values).unwrap();
             cox.predict_into(&x, &mut values).unwrap();
             cox.survival_function_into(&x, &mut curves).unwrap();
             rsf.predict_into(&x, &mut values).unwrap();

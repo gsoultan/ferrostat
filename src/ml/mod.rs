@@ -50,6 +50,7 @@
 
 mod agglomerative;
 mod dbscan;
+mod dense;
 mod gmm;
 mod kdtree;
 mod kmeans;

@@ -267,6 +267,16 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
                     (start.elapsed().as_secs_f64(), m.predict(&t.test).unwrap())
                 });
             }
+            if !gpu && split_rows.is_none() {
+                report(name, "neural_net", 1, &t.truth, || {
+                    let start = Instant::now();
+                    let m = MlpRegressor::new()
+                        .counts(t.kind == 1)
+                        .fit(&t.x, &t.y, &mut rng())
+                        .unwrap();
+                    (start.elapsed().as_secs_f64(), m.predict(&t.test).unwrap())
+                });
+            }
             continue;
         }
         let y: Vec<usize> = t.y.iter().map(|&v| v as usize).collect();
@@ -290,7 +300,16 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
                 (secs, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
             });
         }
-        if gpu || split_rows.is_some() || name == "rare_class" {
+        if gpu || split_rows.is_some() {
+            continue;
+        }
+        report(name, "neural_net", 1, &t.truth, || {
+            let start = Instant::now();
+            let m = MlpClassifier::new().fit(&t.x, &y, &mut rng()).unwrap();
+            let secs = start.elapsed().as_secs_f64();
+            (secs, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
+        });
+        if name == "rare_class" {
             continue;
         }
         report(name, "random_forest", repeats, &t.truth, || {
