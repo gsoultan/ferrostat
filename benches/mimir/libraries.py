@@ -204,4 +204,5 @@ def main():
             print(f"{name}\t{table}\t{model}\t{best:.3f}\t{error:.6f}\t{cpu:.2f}", flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

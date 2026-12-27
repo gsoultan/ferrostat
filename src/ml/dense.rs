@@ -351,6 +351,29 @@ impl Dense {
             });
     }
 
+    /// How many numbers [`save`](Self::save) writes.
+    pub fn len(&self) -> usize {
+        3 * self.params.len()
+    }
+
+    /// Writes the bits of all that training has changed.
+    pub fn save(&self, to: &mut [i32]) {
+        let all = self.params.iter().chain(&self.first).chain(&self.second);
+        for (t, v) in to.iter_mut().zip(all) {
+            *t = v.to_bits().cast_signed();
+        }
+    }
+
+    /// Goes on from what another network of this shape saved after `steps`
+    /// steps.
+    pub fn load(&mut self, from: &[i32], steps: usize) {
+        let all = (self.params.iter_mut()).chain(&mut self.first);
+        for (v, f) in all.chain(&mut self.second).zip(from) {
+            *v = f32::from_bits(f.cast_unsigned());
+        }
+        self.steps = i32::try_from(steps).unwrap_or(i32::MAX);
+    }
+
     #[cfg(test)]
     fn gradient(&self, rows: usize) -> Vec<f32> {
         let mut g = vec![0.0; self.params.len()];

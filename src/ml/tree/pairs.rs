@@ -6,6 +6,7 @@
 //! them: on a sample of the node's rows, every split is scored together
 //! with the best split of each side that would follow it.
 
+use super::group::Shared;
 use super::grow::Ridge;
 use crate::error::Result;
 use crate::ml::try_vec;
@@ -87,6 +88,8 @@ pub(super) struct Look<'a> {
     /// What one unit of each is worth.
     pub unit: [f64; 2],
     pub ridge: Ridge,
+    /// The members that look together, each at rows of its own.
+    pub shared: Shared<'a>,
 }
 
 /// A split and those that would follow it.
@@ -153,7 +156,7 @@ impl Look<'_> {
     }
 
     #[inline(always)]
-    pub fn score(&self, v: i64) -> f64 {
+    fn score(&self, v: i64) -> f64 {
         let [h, g] = open(v);
         let (h, g) = (h * self.unit[0], g * self.unit[1]);
         if h < self.ridge.least || h <= 0.0 {
@@ -175,6 +178,27 @@ impl Look<'_> {
         best
     }
 
+    /// Adds sums up across the group.
+    fn gather<'s>(&self, sums: impl Iterator<Item = &'s mut [i64; CELLS]>) -> Result<()> {
+        let mut rows: Vec<_> = sums.collect();
+        let mut flat = try_vec(rows.len(), [[0i32; 2]; CELLS])?;
+        for (o, v) in flat
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(rows.iter().flat_map(|r| r.iter()))
+        {
+            *o = open(*v).map(|v| v as i32);
+        }
+        self.shared
+            .sum_whole(flat.as_flattened_mut().as_flattened_mut())?;
+        for (row, from) in rows.iter_mut().zip(&flat) {
+            for (o, &[h, g]) in row.iter_mut().zip(from) {
+                *o = (i64::from(h) << 32) + i64::from(g);
+            }
+        }
+        Ok(())
+    }
+
     /// Every feature's best split, scored with those that would follow.
     pub fn all(&self) -> Result<Vec<Pair>> {
         let d = self.d;
@@ -184,6 +208,10 @@ impl Look<'_> {
                 self.count(f, g, grid);
             }
         });
+        if self.shared.on() {
+            let pairs = grids.chunks_exact_mut(d).enumerate();
+            self.gather(pairs.flat_map(|(f, g)| g[f + 1..].as_flattened_mut()))?;
+        }
         for f in 1..d {
             for g in 0..f {
                 let from = grids[g * d + f];
@@ -253,7 +281,7 @@ impl Look<'_> {
 
     /// The bin that `pair` should split at, from its feature's own bins,
     /// one for each row.
-    pub fn refine(&self, pair: Pair, codes: &[u8]) -> Option<usize> {
+    pub fn refine(&self, pair: Pair, codes: &[u8]) -> Result<Option<usize>> {
         let mut grids = [[[0i64; CELLS]; 256]; 2];
         for (grid, &g) in grids.iter_mut().zip(&pair.then) {
             for ((a, c), v) in codes
@@ -268,8 +296,11 @@ impl Look<'_> {
                 }
             }
         }
+        if self.shared.on() {
+            self.gather(grids.as_flattened_mut().iter_mut())?;
+        }
         let best = self.lead(pair.feature, pair.then.iter().copied().zip(&grids));
-        best.score.is_finite().then_some(best.cell)
+        Ok(best.score.is_finite().then_some(best.cell))
     }
 }
 
@@ -306,6 +337,7 @@ mod tests {
                 lambda: 1.0,
                 least: 1.0,
             },
+            shared: Shared(None),
         };
         let all = look.all().unwrap();
         let best = all
@@ -318,7 +350,7 @@ mod tests {
         let codes: Vec<u8> = (0..stats.len())
             .map(|k| 3 * cells[(k / RUN * d + best.feature) * RUN + k % RUN])
             .collect();
-        let bin = look.refine(*best, &codes).unwrap();
+        let bin = look.refine(*best, &codes).unwrap().unwrap();
         assert!((3 * cell..3 * cell + 3).contains(&bin), "{bin}");
     }
 

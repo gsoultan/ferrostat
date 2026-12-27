@@ -16,6 +16,7 @@
 
 use super::bins::Bins;
 use super::boost::{exp_neg, log_sum_exp, Obj};
+use super::group::Shared;
 use super::grow::{Tree, LEAF, NO_SET};
 use super::linear::Liner;
 use super::quant::TOO_LARGE;
@@ -372,7 +373,13 @@ impl Rounds {
 
     /// Finds every row's leaf in group `g`'s new tree and returns the
     /// leaves' sums of its statistics, as Hessian–gradient pairs.
-    pub fn place(&mut self, g: usize, t: &Tree, bins: &Bins) -> Result<Vec<f64>> {
+    pub fn place(
+        &mut self,
+        g: usize,
+        t: &Tree,
+        bins: &Bins,
+        shared: Shared<'_>,
+    ) -> Result<Vec<f64>> {
         let (n, k, w) = (self.n, self.k, 2 * self.pairs);
         let place = &mut self.places[g];
         place.narrow = t.nodes.len() <= 256;
@@ -450,6 +457,7 @@ impl Rounds {
                 by_leaf[l * w + c] = s;
             }
         }
+        shared.sum(&mut by_leaf)?;
         Ok(by_leaf)
     }
 
