@@ -147,11 +147,12 @@ def tensorflow(rank, size, at, threads):
     strategy = tf.distribute.MultiWorkerMirroredStrategy()
     keras = tf.keras
 
+    def add(v):
+        return strategy.reduce("SUM", strategy.run(lambda: tf.constant(v, tf.float64)), axis=None).numpy()
+
     def fit(kind, x, y):
         keras.utils.set_random_seed(1)
-        ctx = tf.distribute.get_replica_context
-        add = tf.function(lambda v: strategy.run(lambda u: ctx().all_reduce("sum", u), args=(v,)))
-        s = add(tf.constant([y.sum(dtype=np.float64), (y.astype(np.float64) ** 2).sum(), len(y)])).numpy()
+        s = add([y.sum(dtype=np.float64), (y.astype(np.float64) ** 2).sum(), len(y)])
         mean = s[0] / s[2] if kind == 0 else 0.0
         std = (s[1] / s[2] - mean**2) ** 0.5 if kind == 0 else 1.0
         x, t = tf.constant(x), tf.constant(((y - mean) / std).astype(np.float32) if kind <= 2 else y.astype(np.int32))
@@ -203,8 +204,7 @@ def tensorflow(rank, size, at, threads):
 
         return predict
 
-    one = tf.function(lambda: strategy.run(lambda: tf.distribute.get_replica_context().all_reduce("sum", 1.0)))
-    return fit, lambda: one().numpy()
+    return fit, lambda: add([1.0])
 
 
 def member(folder, table, library, rank, size, threads, at):
