@@ -146,6 +146,24 @@ impl Obj {
         }
     }
 
+    /// Where a score starts from `f` for rows whose Newton step is `v`, less
+    /// `f`, and how fast it moves with `v`.
+    fn moved(self, f: f64, v: f64) -> (f64, f64) {
+        match self {
+            Self::Squared | Self::Quantile(_) => (v, 1.0),
+            Self::Poisson | Self::Gamma | Self::Tweedie(_) => {
+                let by = (1.0 + v).max(1e-3);
+                (by.ln(), 1.0 / by)
+            }
+            Self::Logistic(_) | Self::Softmax(_) => {
+                let p = sigmoid(f);
+                let own = p * (1.0 - p);
+                let to = (p + v * own).clamp(1e-3 * p, 1.0 - 1e-3 * (1.0 - p));
+                ((to / (1.0 - to)).ln() - f, own / (to * (1.0 - to)))
+            }
+        }
+    }
+
     /// The loss of one row given its raw scores (for early stopping).
     fn loss(self, f: &[f64], y: f64) -> f64 {
         match self {
@@ -1470,6 +1488,26 @@ fn boost(
         rows.extend(0..n as u32);
     }
 
+    let mut whole = Vec::new();
+    if let Some(liner) = &liner {
+        let l = log_sum_exp(&base);
+        for class in 0..k {
+            let line = liner.whole(
+                &bins,
+                params.lambda,
+                |i| {
+                    let (g, h) = obj.grad(base[class], y[i], class, l);
+                    [h as f32, g as f32]
+                },
+                |v| obj.moved(base[class], v),
+            )?;
+            match &mut rounds {
+                Some(r) => r.add_whole(class, &line, &bins, liner),
+                None => liner.add_whole(&line, &bins, &mut scores, k, 1, |s, _, v| s[class] += v),
+            }
+            whole.push(line);
+        }
+    }
     for round in 0..params.n_rounds {
         if !all_rows {
             sample_sorted(n, sample_rows, rng, &mut rows);
@@ -1722,6 +1760,9 @@ fn boost(
             // this round read only their own scores and the log-sum-exp
             // taken at the start of the round.
             round_trees.push(tree);
+        }
+        for (t, line) in round_trees.iter_mut().zip(whole.drain(..)) {
+            Liner::fold(t, &line);
         }
         let stop = match &mut watch {
             Some(w) => w.stops(round, &round_trees, multi, obj, shared)?,

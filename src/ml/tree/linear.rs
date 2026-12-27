@@ -70,6 +70,21 @@ impl Lines {
         sum
     }
 
+    /// Adds `more` to every leaf's terms.
+    fn and(&self, more: &[Term]) -> Self {
+        let mut out = Self {
+            starts: Vec::with_capacity(self.starts.len()),
+            terms: Vec::with_capacity(self.terms.len() + self.starts.len() * more.len()),
+        };
+        out.starts.push(0);
+        for l in 0..self.starts.len() - 1 {
+            out.terms.extend_from_slice(self.terms(l));
+            out.terms.extend_from_slice(more);
+            out.starts.push(out.terms.len() as u32);
+        }
+        out
+    }
+
     pub fn scale(&mut self, s: f64) {
         self.terms.iter_mut().for_each(|t| t.slope *= s);
     }
@@ -87,6 +102,15 @@ pub(super) struct Liner {
     /// Every row's leaf in the last tree.
     leaves: Vec<u32>,
     sums: Vec<Sums>,
+    /// Trees fitted.
+    trees: usize,
+}
+
+fn knob(name: &str, or: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(or)
 }
 
 /// A leaf's least squares: weights times products of 1 and the features,
@@ -95,19 +119,81 @@ pub(super) struct Liner {
 struct Sums {
     square: [[f64; D]; D],
     right: [f64; D],
+    /// Over all rows, the weights and what is on the right of 1; over those
+    /// that the slopes are fitted on, the squares of what is on the right
+    /// by weight, and how many there are.
+    all: [f64; 4],
     /// The least and largest code of each feature but the missing one.
-    lo: [u8; MOST],
-    hi: [u8; MOST],
+    lo: [u8; D],
+    hi: [u8; D],
 }
 
 const NONE: Sums = Sums {
     square: [[0.0; D]; D],
     right: [0.0; D],
-    lo: [u8::MAX; MOST],
-    hi: [0; MOST],
+    all: [0.0; 4],
+    lo: [u8::MAX; D],
+    hi: [0; D],
 };
 
+/// Rows that are fitted on, or not, together.
+const RUN: usize = 64;
+
+/// Where a leaf's row finds its numbers: for each feature of the leaf's
+/// path its column, and its means' place; past the last, a column that all
+/// tables have and means that are 0. The last lane is for 1.
+#[derive(Clone, Copy)]
+struct Route {
+    column: [u32; D],
+    means: [u32; D],
+}
+
+impl Route {
+    fn new((path, len): &([u32; MOST], usize), d: usize) -> Self {
+        let mut out = Self {
+            column: [0; D],
+            means: [d as u32; D],
+        };
+        for (q, &f) in path[..*len].iter().enumerate() {
+            (out.column[q], out.means[q]) = (f, f);
+        }
+        out
+    }
+
+    /// A row's codes of the path's features, and their means.
+    #[inline(always)]
+    fn read(&self, codes: &[u8], means: &[[f32; 256]]) -> ([u8; D], [f32; D]) {
+        let (mut c, mut z) = ([0u8; D], [0.0f32; D]);
+        for q in 0..MOST {
+            c[q] = codes[self.column[q] as usize];
+            z[q] = means[self.means[q] as usize][usize::from(c[q])];
+        }
+        (c, z)
+    }
+}
+
 impl Sums {
+    /// Adds a row of features `z` and Hessian and gradient `h` and `g`.
+    #[inline(always)]
+    fn add(&mut self, fma: bool, z: [f32; D], [h, g]: [f32; 2]) {
+        let mut one = [1.0f64; D];
+        for q in 1..D {
+            one[q] = f64::from(z[q - 1]);
+        }
+        let (h, g) = (f64::from(h), f64::from(g));
+        for (row, &a) in self.square.iter_mut().zip(&one) {
+            let ha = h * a;
+            for (o, &b) in row.iter_mut().zip(&one) {
+                *o = if fma { ha.mul_add(b, *o) } else { ha * b + *o };
+            }
+        }
+        for (o, &z) in self.right.iter_mut().zip(&one) {
+            *o = if fma { g.mul_add(z, *o) } else { g * z + *o };
+        }
+        self.all[2] += g * g / h;
+        self.all[3] += 1.0;
+    }
+
     fn merge(&mut self, o: &Self) {
         for (a, b) in self.square.iter_mut().zip(&o.square) {
             for (a, b) in a.iter_mut().zip(b) {
@@ -115,6 +201,9 @@ impl Sums {
             }
         }
         for (a, b) in self.right.iter_mut().zip(&o.right) {
+            *a += b;
+        }
+        for (a, b) in self.all.iter_mut().zip(&o.all) {
             *a += b;
         }
         for (a, b) in self.lo.iter_mut().zip(&o.lo) {
@@ -174,17 +263,33 @@ impl Sums {
                 w[i] = v / a[i][i];
             }
         }
-        w[0] = -self.right[0] / (weight + lambda);
+        // What the slopes take off the squares, next to what as many would
+        // of nothing but noise: that share of them goes (James and Stein).
+        let gain: f64 = (1..m)
+            .map(|i| w[i] * -(self.right[i] - self.right[0] * mean[i]))
+            .sum();
+        let count = used.iter().filter(|u| **u).count() as f64;
+        let [h, g, squares, rows] = self.all;
+        let left = squares - self.right[0] * self.right[0] / weight - gain;
+        let noise = left.max(0.0) / (rows - count - 1.0).max(1.0);
+        let js = knob("JS", 0.85);
+        let keep = if gain > 0.0 {
+            (1.0 - js * count * noise / gain).max(0.0)
+        } else {
+            0.0
+        };
+        w[1..].iter_mut().for_each(|w| *w *= keep);
+        w[0] = -g / (h + lambda);
         w.iter().all(|v| v.is_finite()).then_some((w, mean))
     }
 }
 
 /// Adds the leaves' sums up across the group.
 fn share(all: &mut [Sums], shared: Shared<'_>) -> Result<()> {
-    let mut flat = try_vec(all.len(), [0.0; D * D + D])?;
-    let mut ends = try_vec(all.len(), [0.0; 2 * MOST])?;
+    let mut flat = try_vec(all.len(), [0.0; D * D + D + 4])?;
+    let mut ends = try_vec(all.len(), [0.0; 2 * D])?;
     for ((s, flat), ends) in all.iter().zip(&mut flat).zip(&mut ends) {
-        let from = s.square.as_flattened().iter().chain(&s.right);
+        let from = s.square.as_flattened().iter().chain(&s.right).chain(&s.all);
         flat.iter_mut().zip(from).for_each(|(o, v)| *o = *v);
         // The largest of what is negated is the least.
         let lo = s.lo.iter().map(|&c| -f64::from(c));
@@ -195,8 +300,8 @@ fn share(all: &mut [Sums], shared: Shared<'_>) -> Result<()> {
     shared.most(ends.as_flattened_mut())?;
     for ((s, flat), ends) in all.iter_mut().zip(&flat).zip(&ends) {
         let to = s.square.as_flattened_mut().iter_mut().chain(&mut s.right);
-        to.zip(flat).for_each(|(o, v)| *o = *v);
-        let (lo, hi) = ends.split_at(MOST);
+        to.chain(&mut s.all).zip(flat).for_each(|(o, v)| *o = *v);
+        let (lo, hi) = ends.split_at(D);
         s.lo.iter_mut().zip(lo).for_each(|(o, v)| *o = -v as u8);
         s.hi.iter_mut().zip(hi).for_each(|(o, v)| *o = *v as u8);
     }
@@ -285,7 +390,7 @@ impl Liner {
         shared.most(ends.as_flattened_mut())?;
         ends.iter_mut().for_each(|e| e[0] = -e[0]);
         let mut mids = try_vec(d, 0.0)?;
-        let mut means = try_vec(d, [0.0f32; 256])?;
+        let mut means = try_vec(d + 1, [0.0f32; 256])?;
         for (((s, near), mid), means) in (all[0].as_chunks::<256>().0.iter().zip(&near))
             .zip(&mut mids)
             .zip(&mut means)
@@ -305,7 +410,233 @@ impl Liner {
             means,
             leaves: try_vec(n, 0u32)?,
             sums: Vec::new(),
+            trees: 0,
         })
+    }
+
+    /// The line over all features that fits all rows.
+    pub fn whole(
+        &self,
+        bins: &Bins,
+        lambda: f64,
+        stat: impl Fn(usize) -> [f32; 2] + Sync,
+        score: impl Fn(f64) -> (f64, f64),
+    ) -> Result<(f64, Vec<Term>)> {
+        let (n, d) = (bins.n, bins.d);
+        let m = d + 2;
+        const B: usize = 1024;
+        let mut parts = try_vec(par::block_count(n, 2 * m * m), Vec::new())?;
+        for p in &mut parts {
+            *p = try_vec(m * m + 512 * d, 0.0f64)?;
+        }
+        // Columns: 1, the features, and what is on the right, each by the
+        // Hessian's root.
+        par::blocks(&mut parts, n, m * m / 16, |rows, gram| {
+            let mut z = vec![0.0f32; m * B];
+            let mut at = rows.start;
+            while at < rows.end {
+                let len = B.min(rows.end - at);
+                let mut root = [0.0f32; B];
+                for j in 0..len {
+                    let [h, g] = stat(at + j);
+                    root[j] = h.sqrt();
+                    z[j] = root[j];
+                    z[(m - 1) * B + j] = -g / root[j];
+                }
+                for f in 0..d {
+                    let (col, means) = (&bins.column(f)[at..at + len], &self.means[f]);
+                    for ((z, &c), r) in z[(f + 1) * B..].iter_mut().zip(col).zip(&root) {
+                        *z = means[usize::from(c)] * r;
+                    }
+                    let bin = &mut gram[m * m + 512 * f..][..512];
+                    for (j, &c) in col.iter().enumerate() {
+                        bin[2 * usize::from(c)] += f64::from(root[j] * root[j]);
+                        bin[2 * usize::from(c) + 1] += f64::from(z[(m - 1) * B + j] * root[j]);
+                    }
+                }
+                super::simd::fused(
+                    #[inline(always)]
+                    |fma| {
+                        for i in 0..m {
+                            for j in 0..=i {
+                                let (a, b) = (&z[i * B..][..len], &z[j * B..][..len]);
+                                let mut sum = [0.0f32; 32];
+                                let (a, ar) = a.as_chunks::<32>();
+                                let (b, br) = b.as_chunks::<32>();
+                                for (a, b) in a.iter().zip(b) {
+                                    for q in 0..32 {
+                                        sum[q] = if fma {
+                                            a[q].mul_add(b[q], sum[q])
+                                        } else {
+                                            sum[q] + a[q] * b[q]
+                                        };
+                                    }
+                                }
+                                let rest: f32 = ar.iter().zip(br).map(|(a, b)| a * b).sum();
+                                gram[i * m + j] += f64::from(sum.iter().sum::<f32>() + rest);
+                            }
+                        }
+                    },
+                );
+                at += len;
+            }
+        });
+        let (a, rest) = parts.split_at_mut(1);
+        let a = &mut a[0];
+        for r in rest.iter() {
+            a.iter_mut().zip(r).for_each(|(a, b)| *a += b);
+        }
+        let rows = n as f64;
+        let weight = a[0];
+        let full = a.clone();
+        // Backward: features whose slope may be noise go, then again.
+        let mut on = vec![true; d + 1];
+        // Where the targets jump along a feature, trees do better without a
+        // line, which they would have to undo between the jumps.
+        for f in 0..d {
+            let bins = full[m * m + 512 * f..][..512].as_chunks::<2>().0;
+            // The noise in what a bin tells: what varies within bins.
+            let told: f64 = (bins.iter().filter(|b| b[0] > 0.0))
+                .map(|b| b[1] * b[1] / b[0])
+                .sum();
+            let noise = (full[m * m - 1] - told).max(0.0) / rows;
+            // Weight, place and score of every bin, and its score's variance.
+            let points = (bins.iter().zip(&self.means[f]))
+                .filter(|(b, _)| b[0] > 0.0)
+                .map(|(b, &z)| {
+                    let (v, by) = score(b[1] / b[0]);
+                    (b[0], f64::from(z), v, by * by * noise / b[0])
+                });
+            let mut s = [0.0; 5];
+            for (h, z, v, _) in points.clone() {
+                for (s, v) in s.iter_mut().zip([h, h * z, h * v, h * z * z, h * z * v]) {
+                    *s += v;
+                }
+            }
+            let slope = (s[4] - s[1] * s[2] / s[0]) / (s[3] - s[1] * s[1] / s[0]).max(1e-300);
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut squares, mut bent, mut chance, mut steps) = (0.0, 0.0, 0.0, 0.0);
+            let mut last: Option<(f64, f64, f64)> = None;
+            for (_, z, v, var) in points {
+                (lo, hi) = (f64::min(lo, v), f64::max(hi, v));
+                if let Some((z0, v0, var0)) = last {
+                    squares += (v - v0).powi(2);
+                    bent += (v - v0 - slope * (z - z0)).powi(2);
+                    chance += var + var0;
+                    steps += 1.0;
+                }
+                last = Some((z, v, var));
+            }
+            let (squares, bent) = (squares - chance, bent - chance);
+            on[f + 1] =
+                squares * steps < 8.0 * (hi - lo).powi(2) || bent < (0.5 * squares).max(chance);
+        }
+        let mut w = vec![0.0; d + 1];
+        for _ in 0..3 {
+            let mut l = full.clone();
+            for i in 1..=d {
+                l[i * m + i] += lambda * full[i * m + i] / weight + 1e-9 * full[i * m + i];
+            }
+            // Cholesky, with the inverse's diagonal.
+            let idx: Vec<usize> = (0..=d)
+                .filter(|&i| on[i] && full[i * m + i] > 0.0)
+                .collect();
+            let k = idx.len();
+            let mut c = vec![0.0; k * k];
+            for i in 0..k {
+                for j in 0..=i {
+                    let mut v = l[idx[i] * m + idx[j]];
+                    for q in 0..j {
+                        v -= c[i * k + q] * c[j * k + q];
+                    }
+                    c[i * k + j] = if i == j {
+                        v.max(1e-300).sqrt()
+                    } else {
+                        v / c[j * k + j]
+                    };
+                }
+            }
+            let b = |i: usize| full[(m - 1) * m + idx[i]];
+            let mut inv = vec![0.0; k * k];
+            for e in 0..k {
+                for i in e..k {
+                    let mut v = if i == e { 1.0 } else { 0.0 };
+                    for q in e..i {
+                        v -= c[i * k + q] * inv[q * k + e];
+                    }
+                    inv[i * k + e] = v / c[i * k + i];
+                }
+            }
+            let y: Vec<f64> = (0..k)
+                .map(|i| (0..=i).map(|q| inv[i * k + q] * b(q)).sum())
+                .collect();
+            let gain: f64 = y.iter().map(|v| v * v).sum();
+            let noise = (full[m * m - 1] - gain) / (rows - k as f64).max(1.0);
+            w.fill(0.0);
+            let mut gone = false;
+            for e in 0..k {
+                let v: f64 = (e..k).map(|i| inv[i * k + e] * y[i]).sum();
+                let var: f64 = (e..k).map(|i| inv[i * k + e] * inv[i * k + e]).sum::<f64>() * noise;
+                w[idx[e]] = v;
+                if idx[e] > 0 && v * v < knob("WT", 9.0) * var {
+                    on[idx[e]] = false;
+                    gone = true;
+                }
+            }
+            if !gone {
+                break;
+            }
+        }
+        let mut terms = Vec::new();
+        for f in 0..d {
+            if on[f + 1] && w[f + 1] != 0.0 {
+                terms.push(Term {
+                    feature: f as u32,
+                    slope: w[f + 1] * knob("WS", 1.0),
+                    mid: self.mids[f],
+                    lo: self.ends[f][0],
+                    hi: self.ends[f][1],
+                    none: self.mids[f],
+                });
+            }
+        }
+        if knob("WT", 9.0) < 0.0 {
+            return Ok((0.0, Vec::new()));
+        }
+        Ok((w[0], terms))
+    }
+
+    /// Adds a line over all rows to the scores.
+    pub fn add_whole<T: Send>(
+        &self,
+        (value, terms): &(f64, Vec<Term>),
+        bins: &Bins,
+        scores: &mut [T],
+        width: usize,
+        run: usize,
+        add: impl Fn(&mut [T], usize, f64) + Sync,
+    ) {
+        let (d, n) = (bins.d, bins.n);
+        par::rows(scores, width, 32 * run, |first, block| {
+            for (r, s) in block.chunks_exact_mut(width).enumerate() {
+                let at = (first + r) * run;
+                for i in at..(at + run).min(n) {
+                    let codes = &bins.codes[i * d..(i + 1) * d];
+                    let mut v = *value;
+                    for t in terms {
+                        let f = t.feature as usize;
+                        v += t.slope * f64::from(self.means[f][usize::from(codes[f])]);
+                    }
+                    add(s, i - at, v);
+                }
+            }
+        });
+    }
+
+    /// Makes `t` add the line over all rows too.
+    pub fn fold(t: &mut Tree, (value, terms): &(f64, Vec<Term>)) {
+        t.values.iter_mut().for_each(|v| *v += value);
+        t.lines = t.lines.as_ref().map(|l| l.and(terms));
     }
 
     /// Gives the leaves of `t`, a tree of one output, their lines, for the
@@ -331,42 +662,55 @@ impl Liner {
         self.sums.try_reserve(len).map_err(|_| TOO_LARGE)?;
         self.sums.resize(len, NONE);
         let (tree, means, d) = (&*t, &self.means[..], bins.d);
+        let routes: Vec<Route> = paths.iter().map(|p| Route::new(p, d)).collect();
+        self.trees += 1;
+        let (every, turn) = (knob("FIT", 1.0) as usize, self.trees);
+        let missing = bins.kinds.missing.iter().any(|&m| m);
         self.leaves
             .par_chunks_mut(per)
             .zip(self.sums.par_chunks_mut(count))
             .enumerate()
             .for_each(|(p, (leaves, sums))| {
-                super::simd::wide(
+                super::simd::fused(
                     #[inline(always)]
-                    || {
+                    |fma| {
                         for (b, leaves) in leaves.chunks_mut(BLOCK).enumerate() {
                             let first = p * per + b * BLOCK;
                             find(tree, bins, first, leaves);
-                            let codes = &bins.codes[first * d..];
-                            for (j, (&l, codes)) in
-                                leaves.iter().zip(codes.chunks_exact(d)).enumerate()
-                            {
-                                let (path, m) = &paths[l as usize];
-                                let s = &mut sums[l as usize];
-                                let mut z = [0.0f64; D];
-                                z[0] = 1.0;
-                                for (q, &f) in path[..*m].iter().enumerate() {
-                                    let c = codes[f as usize];
-                                    z[q + 1] = f64::from(means[f as usize][usize::from(c)]);
-                                    if usize::from(c) != bins.miss_code(f as usize) {
-                                        s.lo[q] = s.lo[q].min(c);
-                                        s.hi[q] = s.hi[q].max(c);
-                                    }
+                            for (r, leaves) in leaves.chunks(RUN).enumerate() {
+                                let first = first + r * RUN;
+                                for (j, &l) in leaves.iter().enumerate() {
+                                    let [h, g] = stat(first + j);
+                                    let all = &mut sums[l as usize].all;
+                                    all[0] += f64::from(h);
+                                    all[1] += f64::from(g);
                                 }
-                                let [h, g] = stat(first + j).map(f64::from);
-                                for (row, &a) in s.square[..=*m].iter_mut().zip(&z) {
-                                    let ha = h * a;
-                                    for (o, b) in row.iter_mut().zip(&z) {
-                                        *o += ha * b;
-                                    }
+                                if (first / RUN + turn) % every != 0 {
+                                    continue;
                                 }
-                                for (o, z) in s.right.iter_mut().zip(&z) {
-                                    *o += g * z;
+                                let codes = &bins.codes[first * d..];
+                                for (j, (&l, codes)) in
+                                    leaves.iter().zip(codes.chunks_exact(d)).enumerate()
+                                {
+                                    let s = &mut sums[l as usize];
+                                    let (c, z) = routes[l as usize].read(codes, means);
+                                    if missing {
+                                        let path = &paths[l as usize];
+                                        for (q, &f) in path.0[..path.1].iter().enumerate() {
+                                            if usize::from(c[q]) != bins.miss_code(f as usize) {
+                                                s.lo[q] = s.lo[q].min(c[q]);
+                                                s.hi[q] = s.hi[q].max(c[q]);
+                                            }
+                                        }
+                                    } else {
+                                        for q in 0..D {
+                                            s.lo[q] = s.lo[q].min(c[q]);
+                                        }
+                                        for q in 0..D {
+                                            s.hi[q] = s.hi[q].max(c[q]);
+                                        }
+                                    }
+                                    s.add(fma, z, stat(first + j));
                                 }
                             }
                         }
@@ -439,27 +783,41 @@ impl Liner {
         add: impl Fn(&mut [T], usize, f64) + Sync,
     ) {
         let Some(lines) = &t.lines else { return };
-        // Terms with the bins' means from the leaf's.
-        let shift: Vec<f32> = (lines.terms.iter())
-            .map(|t| (t.mid - self.mids[t.feature as usize]) as f32)
-            .collect();
         let (d, n) = (bins.d, bins.n);
-        par::rows(scores, width, 32 * run, |first, block| {
-            for (r, s) in block.chunks_exact_mut(width).enumerate() {
-                let at = (first + r) * run;
-                for i in at..(at + run).min(n) {
-                    let l = self.leaves[i] as usize;
-                    let codes = &bins.codes[i * d..(i + 1) * d];
-                    let mut v = t.values[l];
-                    let start = lines.starts[l] as usize;
-                    for (t, shift) in lines.terms(l).iter().zip(&shift[start..]) {
-                        let f = t.feature as usize;
-                        let z = self.means[f][usize::from(codes[f])] - shift;
-                        v += t.slope * f64::from(z);
-                    }
-                    add(s, i - at, v);
-                }
+        // Each leaf's line over the bins' means, and its value where those
+        // are 0.
+        let leaf = |l: usize| {
+            let (mut slopes, mut start) = ([0.0f32; D], t.values[l]);
+            let mut route = Route::new(&([0; MOST], 0), d);
+            for (q, t) in lines.terms(l).iter().enumerate().take(MOST) {
+                (route.column[q], route.means[q]) = (t.feature, t.feature);
+                slopes[q] = t.slope as f32;
+                start -= t.slope * (t.mid - self.mids[t.feature as usize]);
             }
+            (route, slopes, start)
+        };
+        let all: Vec<_> = (0..t.values.len()).map(leaf).collect();
+        par::rows(scores, width, 32 * run, |first, block| {
+            super::simd::wide(
+                #[inline(always)]
+                || {
+                    for (r, s) in block.chunks_exact_mut(width).enumerate() {
+                        let at = (first + r) * run;
+                        let to = (at + run).min(n);
+                        let codes = bins.codes[at * d..to * d].chunks_exact(d);
+                        for (j, (&l, codes)) in self.leaves[at..to].iter().zip(codes).enumerate() {
+                            let (route, slopes, start) = &all[l as usize];
+                            let (_, z) = route.read(codes, &self.means);
+                            let mut part = [0.0f32; D / 2];
+                            for q in 0..D / 2 {
+                                part[q] = slopes[q] * z[q] + slopes[q + D / 2] * z[q + D / 2];
+                            }
+                            let v = (part[0] + part[2]) + (part[1] + part[3]);
+                            add(s, j, start + f64::from(v));
+                        }
+                    }
+                },
+            );
         });
     }
 }

@@ -475,6 +475,19 @@ impl Rounds {
         });
     }
 
+    /// Adds a line over all rows to output `c`'s scores.
+    pub fn add_whole(
+        &mut self,
+        c: usize,
+        line: &(f64, Vec<super::linear::Term>),
+        bins: &Bins,
+        liner: &Liner,
+    ) {
+        liner.add_whole(line, bins, &mut self.scores, self.k, SIDE, |s, j, v| {
+            s[c][j] += v;
+        });
+    }
+
     /// Keeps the values of group `g`'s finished tree, which the next round
     /// adds to the scores.
     pub fn keep(&mut self, g: usize, t: &Tree) {

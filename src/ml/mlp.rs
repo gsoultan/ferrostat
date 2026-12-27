@@ -722,7 +722,7 @@ struct Guest {
     net: Dense,
     rng: Rng,
     /// First those held back.
-    order: Vec<usize>,
+    order: Vec<u32>,
     batch: Batch,
     /// The loss on each part of all members' rows held back, now and in the
     /// epoch kept.
@@ -745,18 +745,18 @@ impl Task<'_> {
     }
 
     /// The targets of `rows`.
-    fn goal<'b>(&self, rows: &[usize], to: &'b mut Batch) -> Goal<'b> {
+    fn goal<'b>(&self, rows: &[u32], to: &'b mut Batch) -> Goal<'b> {
         let y = match self.target {
             Target::Classes(y) => {
                 for (c, &r) in to.classes.iter_mut().zip(rows) {
-                    *c = y[r];
+                    *c = y[r as usize];
                 }
                 return Goal::Classes(&to.classes);
             }
             Target::Values(y) | Target::Counts(y) => y,
         };
         for (v, &r) in to.values.iter_mut().zip(rows) {
-            *v = y[r];
+            *v = y[r as usize];
         }
         match self.target {
             Target::Counts(_) => Goal::Counts(&to.values),
@@ -768,14 +768,15 @@ impl Task<'_> {
     fn learn(
         &self,
         net: &mut Dense,
-        rows: &[usize],
+        rows: &[u32],
         batch: &mut Batch,
         at: usize,
         steps: usize,
     ) -> Result<()> {
         let d = self.widths[0];
         for (k, rows) in rows.chunks(self.batch).enumerate() {
-            let fill = |i: usize, o: &mut [f32]| o.copy_from_slice(&self.xs[rows[i] * d..][..d]);
+            let fill =
+                |i: usize, o: &mut [f32]| o.copy_from_slice(&self.xs[rows[i] as usize * d..][..d]);
             net.grads(rows.len(), self.goal(rows, batch), fill)?;
             let rate = schedule::one_cycle(self.rate, steps, 0.3, at + k);
             net.step(rows.len(), rate, self.decay)?;
@@ -787,14 +788,15 @@ impl Task<'_> {
     fn test(
         &self,
         net: &mut Dense,
-        held: &[usize],
+        held: &[u32],
         part: usize,
         batch: &mut Batch,
         to: &mut [f64],
     ) -> Result<()> {
         let d = self.widths[0];
         for (loss, rows) in to.iter_mut().zip(held.chunks(part)) {
-            let fill = |i: usize, o: &mut [f32]| o.copy_from_slice(&self.xs[rows[i] * d..][..d]);
+            let fill =
+                |i: usize, o: &mut [f32]| o.copy_from_slice(&self.xs[rows[i] as usize * d..][..d]);
             let mean = net.loss(rows.len(), self.goal(rows, batch), fill)?;
             *loss = mean * rows.len() as f64;
         }
@@ -806,9 +808,18 @@ impl Task<'_> {
         held.div_ceil(10).clamp(1, self.batch)
     }
 
+    /// The rows, in order.
+    fn order(&self) -> Result<Vec<u32>> {
+        let n = u32::try_from(self.xs.len() / self.widths[0])
+            .map_err(|_| StatError::InvalidParameter("too many rows"))?;
+        let mut order = try_vec(n as usize, 0)?;
+        order.iter_mut().zip(0..n).for_each(|(o, i)| *o = i);
+        Ok(order)
+    }
+
     /// Trains one network.
     fn network(&self, rng: &mut Rng) -> Result<Net> {
-        let mut order: Vec<usize> = (0..self.xs.len() / self.widths[0]).collect();
+        let mut order = self.order()?;
         rng.shuffle(&mut order);
         let (held, fit) = order.split_at_mut(self.held);
         let mut net = Dense::new(self.widths, self.batch, rng)?;
@@ -875,7 +886,7 @@ impl Task<'_> {
             let net = Dense::new(self.widths, self.batch, &mut Rng::seed_from_u64(seed))?;
             let stream = (rank as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut rng = Rng::seed_from_u64(seed ^ stream);
-            let mut order: Vec<usize> = (0..n).collect();
+            let mut order = self.order()?;
             rng.shuffle(&mut order);
             guests.push(Guest {
                 net,

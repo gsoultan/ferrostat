@@ -2,8 +2,8 @@
 //! `against_mimir make` in a fresh process, as `benches/mimir/cost.py` does
 //! with other libraries, and prints the library, the table, the model, the
 //! seconds, the seconds of processor time over all cores, the MiB that memory
-//! rose by above the table, the heap allocations, and the error; then the
-//! seconds of processor time and the allocations to answer 100,000 rows.
+//! rose by above the table, the heap allocations, and the error (squared, or
+//! the share answered wrong for support vector machines); then the seconds of processor time and the allocations to answer 100,000 rows.
 #![allow(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -177,16 +177,24 @@ fn main() {
     }
     let answers = (ALLOCS.load(Relaxed) - before) / 10;
     let answering = (cpu() - start) / 10.0;
-    let sum: f64 = (out.as_slice().iter().zip(&truth))
-        .map(|(o, t)| (o - t).powi(2))
-        .sum();
+    let error = if model.ends_with("svm") {
+        let best = |p: &[f64]| (0..k).max_by(|&a, &b| p[a].total_cmp(&p[b]));
+        let rows = out.as_slice().chunks(k).zip(truth.chunks(k));
+        rows.filter(|(o, t)| best(o) != best(t)).count() as f64 / answered as f64
+    } else {
+        let off = out
+            .as_slice()
+            .iter()
+            .zip(&truth)
+            .map(|(o, t)| (o - t).powi(2));
+        off.sum::<f64>() / truth.len() as f64
+    };
     let name = std::path::Path::new(path)
         .file_stem()
         .unwrap()
         .to_str()
         .unwrap();
     println!(
-        "ferrostat\t{name}\t{model}\t{secs:.3}\t{used:.2}\t{rose:.0}\t{made}\t{:.7}\t{answering:.3}\t{answers}",
-        sum / truth.len() as f64
+        "ferrostat\t{name}\t{model}\t{secs:.3}\t{used:.2}\t{rose:.0}\t{made}\t{error:.7}\t{answering:.3}\t{answers}"
     );
 }

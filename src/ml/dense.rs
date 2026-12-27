@@ -13,6 +13,7 @@
 //! come out as good, and it costs a fraction. The biases and the last layer
 //! move by AdamW.
 
+use super::tree::simd::fused;
 use super::try_vec;
 use crate::engine::wide;
 use crate::error::{Result, StatError};
@@ -57,22 +58,39 @@ pub(super) enum Goal<'a> {
     Classes(&'a [usize]),
 }
 
+/// `a b + c`, rounded once if the loop is compiled for that.
+#[inline(always)]
+fn mul(fma: bool, a: f32, b: f32, c: f32) -> f32 {
+    if fma {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
 /// `eˣ` for `x` in ±87, to 2 units in the last place.
 #[inline(always)]
-fn exp(x: f32) -> f32 {
+fn exp(fma: bool, x: f32) -> f32 {
     // The nearest whole number of ln 2, in the low bits of a large float.
     let big = 12_582_912.0f32;
     let x = if x > -87.0 { x } else { -87.0 };
     let x = if x < 87.0 { x } else { 87.0 };
-    let t = x * std::f32::consts::LOG2_E + big;
+    let t = mul(fma, x, std::f32::consts::LOG2_E, big);
     let n = t - big;
-    let r = x - n * 0.693_359_4;
-    let r = r + n * 2.121_944_4e-4;
-    let p = 1.0 / 720.0 + r * (1.0 / 5040.0);
-    let p = 1.0 / 120.0 + r * p;
-    let p = 1.0 / 24.0 + r * p;
-    let p = 1.0 / 6.0 + r * p;
-    let p = 1.0 + r * (1.0 + r * (0.5 + r * p));
+    let r = mul(fma, n, -0.693_359_4, x);
+    let r = mul(fma, n, 2.121_944_4e-4, r);
+    let mut p = 1.0 / 5040.0;
+    for c in [
+        1.0 / 720.0,
+        1.0 / 120.0,
+        1.0 / 24.0,
+        1.0 / 6.0,
+        0.5,
+        1.0,
+        1.0,
+    ] {
+        p = mul(fma, p, r, c);
+    }
     p * f32::from_bits((t.to_bits() << 23).wrapping_add(127 << 23))
 }
 
@@ -80,20 +98,22 @@ fn exp(x: f32) -> f32 {
 /// 2e-16, since the processor is slow with numbers close to the least it has.
 const LOW: f32 = -40.0;
 
-/// Writes SiLU's values over `z`, and its slopes to `slope`.
-fn silu_and_slope(z: &mut [f32], slope: &mut [f32]) {
-    wide(
+/// Adds `bias` to each row of `z`, then writes SiLU's values over it and its
+/// slopes to `slope`.
+fn silu_and_slope(z: &mut [f32], bias: &[f32], slope: &mut [f32]) {
+    let n = bias.len();
+    fused(
         #[inline(always)]
-        || {
-            for (z, s) in z.iter_mut().zip(slope) {
-                let p = if *z > LOW {
-                    1.0 / (1.0 + exp(-*z))
-                } else {
-                    0.0
-                };
-                let y = *z * p;
-                *s = p + y * (1.0 - p);
-                *z = y;
+        |fma| {
+            for (z, s) in z.chunks_exact_mut(n).zip(slope.chunks_exact_mut(n)) {
+                for ((z, s), b) in z.iter_mut().zip(s).zip(bias) {
+                    let x = *z + b;
+                    let p = 1.0 / (1.0 + exp(fma, -x));
+                    let p = if x > LOW { p } else { 0.0 };
+                    let y = x * p;
+                    *s = mul(fma, y, 1.0 - p, p);
+                    *z = y;
+                }
             }
         },
     );
@@ -101,11 +121,12 @@ fn silu_and_slope(z: &mut [f32], slope: &mut [f32]) {
 
 /// Writes SiLU's values, `x / (1 + e⁻ˣ)`, over `z`.
 pub(super) fn silu(z: &mut [f32]) {
-    wide(
+    fused(
         #[inline(always)]
-        || {
+        |fma| {
             for z in z {
-                *z = if *z > LOW { *z / (1.0 + exp(-*z)) } else { 0.0 };
+                let y = *z / (1.0 + exp(fma, -*z));
+                *z = if *z > LOW { y } else { 0.0 };
             }
         },
     );
@@ -478,13 +499,14 @@ impl Shard {
             let y = &mut y[..m * out];
             let x = Mat::rows(&a[l][..m * inp], inp);
             gemm(x, Mat::rows(w, out), y, out, [m, inp, out], false, true)?;
-            for row in y.chunks_exact_mut(out) {
-                for (y, b) in row.iter_mut().zip(b) {
-                    *y += b;
-                }
-            }
             if let Some(s) = self.slopes.get_mut(l) {
-                silu_and_slope(y, &mut s[..m * out]);
+                silu_and_slope(y, b, &mut s[..m * out]);
+            } else {
+                for row in y.chunks_exact_mut(out) {
+                    for (y, b) in row.iter_mut().zip(b) {
+                        *y += b;
+                    }
+                }
             }
         }
         Ok(())
@@ -509,18 +531,20 @@ impl Shard {
             let x = Mat::rows(&self.inputs[l][..m * inp], inp);
             gemm(x.t(), dy, gw, out, [inp, m, out], false, true)?;
             gb.fill(0.0);
-            for row in d[..m * out].chunks_exact(out) {
-                for (g, d) in gb.iter_mut().zip(row) {
-                    *g += d;
-                }
-            }
+            let rows = d[..m * out].chunks_exact(out);
+            wide(
+                #[inline(always)]
+                || rows.for_each(|r| gb.iter_mut().zip(r).for_each(|(g, d)| *g += d)),
+            );
             if l > 0 {
                 let w = Mat::rows(&params[at][..inp * out], out);
                 let to = &mut next[..m * inp];
                 gemm(dy, w.t(), to, inp, [m, out, inp], false, true)?;
-                for (d, s) in to.iter_mut().zip(&self.slopes[l - 1]) {
-                    *d *= s;
-                }
+                let slopes = &self.slopes[l - 1];
+                wide(
+                    #[inline(always)]
+                    || to.iter_mut().zip(slopes).for_each(|(d, s)| *d *= s),
+                );
                 std::mem::swap(d, next);
             }
         }
@@ -543,7 +567,7 @@ fn slopes(goal: Goal<'_>, from: usize, out: &mut [f32], k: usize, share: f32) ->
         }
         Goal::Counts(y) => {
             for (o, y) in out.iter_mut().zip(&y[from..]) {
-                let e = exp(*o);
+                let e = exp(false, *o);
                 *sums += f64::from(e - y * *o);
                 *o = (e - y) * share;
             }
@@ -554,7 +578,7 @@ fn slopes(goal: Goal<'_>, from: usize, out: &mut [f32], k: usize, share: f32) ->
                 let own = o[y] - top;
                 let mut all = 0.0;
                 for o in o.iter_mut() {
-                    *o = exp(*o - top);
+                    *o = exp(false, *o - top);
                     all += *o;
                 }
                 *sums += f64::from(all.ln() - own);
@@ -578,9 +602,9 @@ mod tests {
         for i in -8600..8600 {
             let x = i as f32 * 0.01;
             let want = f64::from(x).exp();
-            assert!((f64::from(exp(x)) / want - 1.0).abs() < 3e-7, "{x}");
+            assert!((f64::from(exp(false, x)) / want - 1.0).abs() < 3e-7, "{x}");
         }
-        assert!(exp(1e30).is_finite() && exp(-1e30) >= 0.0);
+        assert!(exp(false, 1e30).is_finite() && exp(false, -1e30) >= 0.0);
     }
 
     #[test]

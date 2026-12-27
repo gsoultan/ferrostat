@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -79,7 +80,7 @@ func cost(ctx context.Context, path, model string) {
 	if fit == nil {
 		check(fmt.Errorf("no model %s", model))
 	}
-	runtime.GC()
+	debug.FreeOSMemory()
 	check(os.WriteFile("/proc/self/clear_refs", []byte("5"), 0))
 	held, made, used, start := memory("VmRSS"), mallocs(), cpu(), time.Now()
 	m, err := fit()
@@ -105,6 +106,15 @@ func cost(ctx context.Context, path, model string) {
 	for i, v := range p {
 		off := float64(v) - float64(t.truth[i])
 		sum += off * off / float64(len(p))
+	}
+	if strings.HasSuffix(model, "svm") { // which answer with a class
+		wrong, k := 0, t.kind
+		for i := 0; i < len(p); i += k {
+			if largest(p[i:i+k]) != largest(t.truth[i:i+k]) {
+				wrong++
+			}
+		}
+		sum = float64(wrong*k) / float64(len(p))
 	}
 	name := strings.TrimSuffix(filepath.Base(path), ".bin")
 	fmt.Printf("mimir\t%s\t%s\t%.3f\t%.2f\t%.0f\t%d\t%.7f\t%.3f\t%d\n", name, model, secs, used, rose, made, sum, answering, answers)

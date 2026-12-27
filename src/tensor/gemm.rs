@@ -424,6 +424,62 @@ mod x86 {
         r
     }
 
+    /// `R` rows of a product, `V` vectors wide, from both matrices where they
+    /// lie: steps of `a` are `acs` apart and its rows `ars`, steps of `b`
+    /// `brs`. The last vector has the columns in `keep`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have the feature, `a` hold `R` rows of `k` steps, `b` `k`
+    /// steps and `c` `R` rows, `ldc` apart, of those columns.
+    #[target_feature(enable = "avx512f")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn in_place16<const R: usize, const V: usize>(
+        k: usize,
+        a: *const f32,
+        [ars, acs]: [isize; 2],
+        b: *const f32,
+        brs: usize,
+        c: *mut f32,
+        ldc: usize,
+        keep: __mmask16,
+        acc: bool,
+    ) {
+        let mut t = [[_mm512_setzero_ps(); V]; R];
+        let mask = |j: usize| if j + 1 == V { keep } else { u16::MAX };
+        for p in 0..k {
+            // SAFETY: the caller's contract covers step `p` of each; the mask
+            // leaves out columns past the last.
+            unsafe {
+                let mut y = [_mm512_setzero_ps(); V];
+                for (j, y) in y.iter_mut().enumerate() {
+                    *y = _mm512_maskz_loadu_ps(mask(j), b.add(p * brs + j * 16));
+                }
+                let a = a.wrapping_offset(p.cast_signed() * acs);
+                for (i, t) in t.iter_mut().enumerate() {
+                    let x = _mm512_set1_ps(*a.wrapping_offset(i.cast_signed() * ars));
+                    for (t, &y) in t.iter_mut().zip(&y) {
+                        *t = _mm512_fmadd_ps(x, y, *t);
+                    }
+                }
+            }
+        }
+        for (i, t) in t.iter().enumerate() {
+            for (j, &t) in t.iter().enumerate() {
+                // SAFETY: as above.
+                unsafe {
+                    let o = c.add(i * ldc + j * 16);
+                    let t = if acc {
+                        _mm512_add_ps(_mm512_maskz_loadu_ps(mask(j), o), t)
+                    } else {
+                        t
+                    };
+                    _mm512_mask_storeu_ps(o, mask(j), t);
+                }
+            }
+        }
+    }
+
     stream_kernel!(stream_avx512, "avx512f", 14 of 16, _mm512_setzero_ps(), _mm512_loadu_ps, _mm512_set1_ps,
         |r, x, y| _mm512_fmadd_ps(x, y, r), _mm512_storeu_ps, soon);
     stream_kernel!(stream_avx2, "avx2,fma", 6 of 8, _mm256_setzero_ps(), _mm256_loadu_ps, _mm256_set1_ps,
@@ -625,7 +681,7 @@ mod x86 {
     );
 }
 #[cfg(target_arch = "x86_64")]
-use x86::{dots_avx2, dots_avx512, stream_avx2, stream_avx512, tile_avx2, tile_avx512};
+use x86::{dots_avx2, dots_avx512, in_place16, stream_avx2, stream_avx512, tile_avx2, tile_avx512};
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
@@ -822,6 +878,15 @@ pub(crate) fn gemm(
         return by_dots(a, b, Out(c.as_mut_ptr()), ldc, [m, k, n], acc, threads);
     }
     #[cfg(target_arch = "x86_64")]
+    if m > FEW
+        && k.saturating_mul(n) <= NEAR
+        && k <= DEEP
+        && (b.cs == 1 && b.rs > 0 || b.rs == 1 && b.cs > 0)
+        && std::arch::is_x86_feature_detected!("avx512f")
+    {
+        return in_place(a, b, Out(c.as_mut_ptr()), ldc, [m, k, n], acc, threads);
+    }
+    #[cfg(target_arch = "x86_64")]
     if m <= LOW && b.rs == 1 && b.cs > 0 && k >= 16 && streams() {
         let wide = std::arch::is_x86_feature_detected!("avx512f");
         let out = Out(c.as_mut_ptr());
@@ -892,6 +957,104 @@ pub(crate) fn gemm(
         }
     }
     Ok(())
+}
+
+/// The most elements of a second matrix that [`in_place`] multiplies by: they
+/// stay in a core's own cache.
+#[cfg(target_arch = "x86_64")]
+const NEAR: usize = 1 << 15;
+
+/// The bytes of a second matrix's columns that stay in the fastest cache
+/// while rows go by.
+#[cfg(target_arch = "x86_64")]
+const FAST: usize = 1 << 15;
+
+/// [`gemm`] by a second matrix small enough to stay in cache, with AVX-512:
+/// neither is packed, but for a second one whose rows aren't adjacent.
+///
+/// Every element adds up its products in order, whatever the threads.
+#[cfg(target_arch = "x86_64")]
+fn in_place(
+    a: Mat<'_>,
+    b: Mat<'_>,
+    out: Out,
+    ldc: usize,
+    [m, k, n]: [usize; 3],
+    acc: bool,
+    threads: usize,
+) -> Result<()> {
+    // Four vectors abreast read a row's element once for all of them, but
+    // two leave the most steps in the fastest cache.
+    let wide = if k * 64 * 4 <= FAST { 64 } else { 32 };
+    let strips = n.div_ceil(wide);
+    let packed = b.cs != 1;
+    let size = if packed { strips * wide * k } else { 0 };
+    with_scratch(&PACK_B, size, |bp| {
+        if packed {
+            for (q, panel) in bp.chunks_exact_mut(wide * k).enumerate() {
+                let cols = wide.min(n - q * wide);
+                pack(panel, b.from(0, q * wide).t(), cols, k, wide);
+            }
+        }
+        let bp: &[f32] = bp;
+        let rows = |from: usize, to: usize| {
+            for q in 0..strips {
+                let j = q * wide;
+                let cols = wide.min(n - j);
+                let (y, brs) = if packed {
+                    (&bp[j * k..], wide)
+                } else {
+                    (&b.data[b.from(0, j).off..], b.rs.unsigned_abs())
+                };
+                let last = (cols - 1) % 16 + 1;
+                let keep = u16::MAX >> (16 - last);
+                macro_rules! down {
+                    ($v:literal: $($r:literal)*) => {{
+                        let mut i = from;
+                        $(while i + $r <= to {
+                            let x = &a.data[a.from(i, 0).off..];
+                            // SAFETY: the CPU has the feature, and `gemm`
+                            // checked that the matrices hold rows `i..i + r`,
+                            // all steps and these columns; rows of the output
+                            // are no other task's.
+                            unsafe {
+                                in_place16::<$r, $v>(
+                                    k,
+                                    x.as_ptr(),
+                                    [a.rs, a.cs],
+                                    y.as_ptr(),
+                                    brs,
+                                    out.at(i * ldc + j),
+                                    ldc,
+                                    keep,
+                                    acc,
+                                );
+                            }
+                            i += $r;
+                        })*
+                    }};
+                }
+                match cols.div_ceil(16) {
+                    1 => down!(1: 14 8 4 2 1),
+                    2 => down!(2: 14 8 4 2 1),
+                    3 => down!(3: 9 4 2 1),
+                    _ => down!(4: 6 4 2 1),
+                }
+            }
+        };
+        if threads > 1 {
+            // Whole tiles to a task, of any width.
+            let tasks = (threads * 4).min(m.div_ceil(42));
+            each(0, tasks, &|t| {
+                let r = crate::ml::par::block_range(t, m.div_ceil(42), tasks);
+                rows(r.start * 42, m.min(r.end * 42));
+                Ok(())
+            })
+        } else {
+            rows(0, m);
+            Ok(())
+        }
+    })?
 }
 
 /// [`gemm`] of rows of `a` with columns of `b` whose elements are adjacent,

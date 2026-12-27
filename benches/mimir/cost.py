@@ -1,5 +1,6 @@
 """What a fit costs in each library: seconds, processor time, memory and heap
-allocations, with the error, on the tables of examples/against_mimir.rs.
+allocations, with the error (squared, or the share wrong for support vector
+machines), on the tables of examples/against_mimir.rs.
 
     cc -O2 -shared -fPIC -o /tmp/count.so heap/count.c
     LD_PRELOAD=/tmp/count.so python cost.py TABLE.bin LIBRARY MODEL
@@ -30,7 +31,7 @@ def memory(what):
 
 def main():
     path, library, model = sys.argv[1:4]
-    if library in TREES or library in libraries.NETWORKS:
+    if library in TREES or model == "neural_net":
         kind, x, test, y, truth = libraries.read(path)
         fit = lambda: getattr(libraries, library)(kind, x, y)
         # Imports aren't part of the fit.
@@ -71,6 +72,8 @@ def main():
     if kind >= 2 and p.ndim == 1:
         p = np.stack([1 - p, p], 1)
     error = np.mean((p.ravel() - truth) ** 2)
+    if model in ("linear_svm", "svm"):  # which answer with a class
+        error = np.mean(p.argmax(1) != truth.reshape(-1, kind).argmax(1))
     table = os.path.splitext(os.path.basename(path))[0]
     print(f"{library}\t{table}\t{model}\t{secs:.3f}\t{used:.2f}\t{rose:.0f}\t{made}\t{error:.7f}\t{answering:.3f}\t{answers}")
 
