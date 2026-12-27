@@ -38,8 +38,8 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hidden: vec![64, 64, 64],
-            networks: 8,
+            hidden: vec![32; 4],
+            networks: 15,
             learning_rate: 0.015,
             weight_decay: None,
             batch_size: None,
@@ -103,14 +103,17 @@ macro_rules! setters {
     ($t:ty) => {
         impl $t {
             /// The widths of the hidden layers of each network, each followed
-            /// by a SiLU (default `[64, 64, 64]`). Empty is a linear model.
+            /// by a SiLU (default four of 32). Empty is a linear model.
             pub fn hidden_layers(mut self, widths: &[usize]) -> Self {
                 self.config.hidden = widths.to_vec();
                 self
             }
 
-            /// Networks whose answers are averaged (default 8). Several small
-            /// ones err less than a large one that takes as long.
+            /// How many networks to train, whose answers are averaged (default
+            /// 15). Several small ones err less than a large one that takes as
+            /// long. Those that make the answers for the rows held back worse
+            /// by more than chance, having got stuck in training, are left
+            /// out.
             pub fn networks(mut self, n: usize) -> Self {
                 self.config.networks = n;
                 self
@@ -123,10 +126,11 @@ macro_rules! setters {
                 self
             }
 
-            /// Decoupled weight decay. Unset, it is 0.2 for few rows and falls
-            /// to 0.011 for a million: `0.2 / (1 + rows / 60000)`. With a
-            /// rare class the rows count for less, by the entropy of the
-            /// classes, and the decay is larger.
+            /// Decoupled weight decay. Unset, it is 0.28 for few rows and falls
+            /// to 0.011 for a million: `0.28 / (1 + rows / 40000)`, or less
+            /// with fewer than 20 columns. With a rare class the rows count
+            /// for less, by the entropy of the classes, and the decay is
+            /// larger.
             pub fn weight_decay(mut self, wd: f64) -> Self {
                 self.config.weight_decay = Some(wd);
                 self
@@ -208,7 +212,7 @@ setters!(MlpClassifier);
 setters!(MlpRegressor);
 
 impl MlpClassifier {
-    /// The defaults: 8 networks of three hidden layers of 64.
+    /// The defaults: 15 networks of four hidden layers of 32.
     pub fn new() -> Self {
         Self::default()
     }
@@ -381,7 +385,7 @@ macro_rules! fitted {
     ($t:ty) => {
         impl $t {
             /// How many epochs each network trained, and the one that each
-            /// kept (counted from 1).
+            /// of those that answer kept (counted from 1).
             pub fn epochs(&self) -> (usize, Vec<usize>) {
                 let kept = self.nets.each.iter().map(|n| n.kept).collect();
                 (self.nets.epochs, kept)
@@ -525,16 +529,30 @@ impl Nets {
         lane: &mut Lane,
         last: impl Fn(&mut [f64]),
     ) -> Result<()> {
+        let fill = |r: usize, o: &mut [f32]| standard(x.row(from + r), &self.shift, &self.scale, o);
+        self.push(&self.each, fill, m, lane, last)
+    }
+
+    /// Writes the means over the networks `each` for `m` rows, which `fill`
+    /// gives standardized, to `lane.sums`.
+    fn push(
+        &self,
+        each: &[Net],
+        fill: impl Fn(usize, &mut [f32]),
+        m: usize,
+        lane: &mut Lane,
+        last: impl Fn(&mut [f64]),
+    ) -> Result<()> {
         let [rows, a, b] = &mut lane.values;
         let d = self.inputs();
         for (r, o) in rows.chunks_exact_mut(d).enumerate().take(m) {
-            standard(x.row(from + r), &self.shift, &self.scale, o);
+            fill(r, o);
         }
         let k = *self.widths.last().unwrap_or(&1);
         let sums = &mut lane.sums[..m * k];
         sums.fill(0.0);
-        let share = 1.0 / self.each.len() as f64;
-        for net in &self.each {
+        let share = 1.0 / each.len() as f64;
+        for net in each {
             a[..m * d].copy_from_slice(&rows[..m * d]);
             let mut at = 0;
             for (l, w) in self.widths.windows(2).enumerate() {
@@ -567,6 +585,112 @@ impl Nets {
     }
 }
 
+impl Nets {
+    /// Leaves out networks that make the answers worse on the rows that all
+    /// of them held back, by more than chance: such as got stuck in training.
+    /// The rows are those of `task`, and the group's.
+    fn leave_out(&mut self, task: &Task<'_>, shared: Shared<'_>) -> Result<()> {
+        let rows = &task.order[..task.held];
+        let (d, k) = (self.inputs(), *self.widths.last().unwrap_or(&1));
+        // What each network says of each row: its value, or how likely it
+        // finds the class that the row is of.
+        let mut told = try_vec(self.each.len(), Vec::new())?;
+        for t in &mut told {
+            *t = try_vec(rows.len(), 0.0f32)?;
+        }
+        let mut lanes = std::mem::take(&mut self.lanes)
+            .into_inner()
+            .map_err(|_| StatError::InvalidParameter("a prediction panicked"))?;
+        for (each, told) in self.each.chunks(LANES).zip(told.chunks_mut(LANES)) {
+            each.par_iter()
+                .zip(told.par_iter_mut())
+                .zip(lanes.par_iter_mut())
+                .for_each(|((net, told), lane)| {
+                    for (rows, told) in rows.chunks(CHUNK).zip(told.chunks_mut(CHUNK)) {
+                        let fill = |i: usize, o: &mut [f32]| {
+                            o.copy_from_slice(&task.xs[rows[i] as usize * d..][..d]);
+                        };
+                        let last = |v: &mut [f64]| match task.target {
+                            Target::Classes(_) => softmax_in_place(v),
+                            Target::Counts(_) => v.iter_mut().for_each(|v| *v = v.exp()),
+                            Target::Values(_) => {}
+                        };
+                        let one = std::slice::from_ref(net);
+                        lane.done = self.push(one, fill, rows.len(), lane, last);
+                        if lane.done.is_err() {
+                            return;
+                        }
+                        for ((t, s), &r) in told.iter_mut().zip(lane.sums.chunks_exact(k)).zip(rows)
+                        {
+                            *t = match task.target {
+                                Target::Classes(y) => s[y[r as usize]] as f32,
+                                _ => s[0] as f32,
+                            };
+                        }
+                    }
+                });
+            for lane in &mut lanes {
+                std::mem::replace(&mut lane.done, Ok(()))?;
+            }
+        }
+        self.lanes = Mutex::new(lanes);
+        let keep = helpful(&told, |i, v| task.off(rows[i], v), shared)?;
+        let mut keep = keep.into_iter();
+        self.each.retain(|_| keep.next().unwrap_or(true));
+        Ok(())
+    }
+}
+
+/// Which networks give the best mean answers together, for what each `told` of
+/// each row and the loss of an answer for a row. The worst alone go first, as
+/// many as make the rest better by more than chance.
+fn helpful(
+    told: &[Vec<f32>],
+    loss: impl Fn(usize, f64) -> f64,
+    shared: Shared<'_>,
+) -> Result<Vec<bool>> {
+    let mut own = try_vec(told.len(), 0.0)?;
+    for (o, told) in own.iter_mut().zip(told) {
+        *o = (told.iter().enumerate())
+            .map(|(i, &t)| loss(i, f64::from(t)))
+            .sum();
+    }
+    shared.sum(&mut own)?;
+    let mut order: Vec<usize> = (0..told.len()).collect();
+    order.sort_by(|&a, &b| own[a].total_cmp(&own[b]));
+    let rows = told.first().map_or(0, Vec::len);
+    let mut sums = try_vec(rows, 0.0f64)?;
+    // Each row's loss with those kept so far.
+    let mut kept = try_vec(rows, 0.0f64)?;
+    let mut many = 1;
+    for (at, &j) in order.iter().enumerate() {
+        for (s, &t) in sums.iter_mut().zip(&told[j]) {
+            *s += f64::from(t);
+        }
+        // How much worse the mean of this many is, and its square.
+        let mut worse = [0.0, 0.0, rows as f64];
+        for (i, (s, kept)) in sums.iter().zip(&kept).enumerate() {
+            let by = loss(i, *s / (at + 1) as f64) - kept;
+            worse[0] += by;
+            worse[1] += by * by;
+        }
+        shared.sum(&mut worse)?;
+        let [sum, squares, n] = worse;
+        let spread = (squares - sum * sum / n).max(0.0).sqrt();
+        if at == 0 || !(sum > 2.0 * spread) {
+            many = at + 1;
+            for (i, (s, kept)) in sums.iter().zip(&mut kept).enumerate() {
+                *kept = loss(i, *s / many as f64);
+            }
+        }
+    }
+    let mut keep = try_vec(told.len(), false)?;
+    for &j in order.iter().take(many) {
+        keep[j] = true;
+    }
+    Ok(keep)
+}
+
 /// Writes a row of inputs, standardized.
 fn standard(row: &[f64], shift: &[f64], scale: &[f64], out: &mut [f32]) {
     for (((o, v), m), s) in out.iter_mut().zip(row).zip(shift).zip(scale) {
@@ -575,7 +699,7 @@ fn standard(row: &[f64], shift: &[f64], scale: &[f64], out: &mut [f32]) {
 }
 
 /// How many rows of evenly spread classes would tell as much as the `total`
-/// rows of all members do: a rare class makes most rows say next to nothing.
+/// rows of all members do: a rare class makes most rows say little.
 fn telling(target: Target<'_>, total: usize, k: usize, shared: Shared<'_>) -> Result<f64> {
     let Target::Classes(y) = target else {
         return Ok(total as f64);
@@ -590,7 +714,8 @@ fn telling(target: Target<'_>, total: usize, k: usize, shared: Shared<'_>) -> Re
     let entropy: f64 = (counts.iter().filter(|&&n| n > 0.0))
         .map(|&n| n * (total as f64 / n).ln())
         .sum();
-    Ok(entropy / (k as f64).ln())
+    let share = entropy / total as f64 / (k as f64).ln();
+    Ok(total as f64 * share.powf(0.7))
 }
 
 /// Trains the networks, of `out` outputs.
@@ -638,24 +763,45 @@ fn train(
     let held = c.held(total);
     let held = if held < total { held } else { 0 };
     let (batch, epochs) = c.plan(total - held);
+    // The networks' streams, so that they can train side by side, and that
+    // of the rows held back; member 0's for all.
+    let mut seeds: Vec<u64> = (0..=c.networks).map(|_| rng.next_u64()).collect();
+    if shared.on() {
+        let mut halves: Vec<i32> = (seeds.iter())
+            .flat_map(|s| [(s >> 32) as i32, *s as i32])
+            .map(|h| if shared.rank() == 0 { h } else { 0 })
+            .collect();
+        shared.sum_whole(&mut halves)?;
+        for (s, h) in seeds.iter_mut().zip(halves.as_chunks::<2>().0) {
+            *s = (u64::from(h[0] as u32) << 32) | u64::from(h[1] as u32);
+        }
+    }
+    let mut order = try_vec(n, 0u32)?;
+    let last = u32::try_from(n).map_err(|_| StatError::InvalidParameter("too many rows"))?;
+    order.iter_mut().zip(0..last).for_each(|(o, i)| *o = i);
+    if let Some(seed) = seeds.pop() {
+        Rng::seed_from_u64(seed ^ stream(shared.rank())).shuffle(&mut order);
+    }
     let task = Task {
+        order: &order,
         xs: &xs,
         target,
         widths: &widths,
-        held,
+        // This member's share.
+        held: (held as u128 * n as u128 / total.max(1) as u128) as usize,
         batch,
         epochs,
         rate: c.learning_rate,
         decay: match c.weight_decay {
             Some(v) => v,
-            None => 0.2 / (1.0 + telling(target, total, out, shared)? / 60_000.0),
+            None => {
+                let few = 0.12 + 0.008 * d.min(20) as f64;
+                few / (1.0 + telling(target, total, out, shared)? / 40_000.0)
+            }
         },
     };
-    // Each network draws from its own stream, so that they can train side by
-    // side.
-    let seeds: Vec<u64> = (0..c.networks).map(|_| rng.next_u64()).collect();
     let each = if shared.on() {
-        task.around(seeds, total, shared)?
+        task.around(seeds, held, total, shared)?
     } else {
         seeds
             .par_iter()
@@ -676,14 +822,23 @@ fn train(
             })
         })
         .collect::<Result<_>>()?;
-    Ok(Nets {
+    let mut nets = Nets {
         shift,
         scale,
-        widths,
+        widths: widths.clone(),
         each,
         epochs,
         lanes: Mutex::new(lanes),
-    })
+    };
+    if held > 0 && c.networks > 1 {
+        nets.leave_out(&task, shared)?;
+    }
+    Ok(nets)
+}
+
+/// What makes a stream of random numbers member `rank`'s own.
+fn stream(rank: usize) -> u64 {
+    (rank as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
 /// Whether an epoch with the losses `now` is to be kept rather than one with
@@ -701,6 +856,8 @@ fn better(now: &[f64], then: &[f64], last: bool) -> bool {
 
 /// What all networks of a model train on, and how.
 struct Task<'a> {
+    /// The rows, those held back first.
+    order: &'a [u32],
     xs: &'a [f32],
     target: Target<'a>,
     widths: &'a [usize],
@@ -737,6 +894,17 @@ const AWAY: StatError =
     StatError::InvalidParameter("the network's training ran away; lower the learning rate");
 
 impl Task<'_> {
+    /// The loss of `v` for `row`: a value, a count, or how likely its class
+    /// was to be.
+    fn off(&self, row: u32, v: f64) -> f64 {
+        let log = |v: f64| v.max(1e-30).ln();
+        match self.target {
+            Target::Classes(_) => -log(v),
+            Target::Counts(y) => v - f64::from(y[row as usize]) * log(v),
+            Target::Values(y) => (v - f64::from(y[row as usize])).powi(2),
+        }
+    }
+
     fn batch(&self) -> Result<Batch> {
         Ok(Batch {
             values: try_vec(self.batch, 0.0f32)?,
@@ -808,19 +976,16 @@ impl Task<'_> {
         held.div_ceil(10).clamp(1, self.batch)
     }
 
-    /// The rows, in order.
-    fn order(&self) -> Result<Vec<u32>> {
-        let n = u32::try_from(self.xs.len() / self.widths[0])
-            .map_err(|_| StatError::InvalidParameter("too many rows"))?;
-        let mut order = try_vec(n as usize, 0)?;
-        order.iter_mut().zip(0..n).for_each(|(o, i)| *o = i);
+    /// The rows in a new list.
+    fn own_order(&self) -> Result<Vec<u32>> {
+        let mut order = try_vec(self.order.len(), 0)?;
+        order.copy_from_slice(self.order);
         Ok(order)
     }
 
     /// Trains one network.
     fn network(&self, rng: &mut Rng) -> Result<Net> {
-        let mut order = self.order()?;
-        rng.shuffle(&mut order);
+        let mut order = self.own_order()?;
         let (held, fit) = order.split_at_mut(self.held);
         let mut net = Dense::new(self.widths, self.batch, rng)?;
         let mut batch = self.batch()?;
@@ -847,19 +1012,17 @@ impl Task<'_> {
     }
 
     /// Trains the networks at the members of a group, which have `total`
-    /// rows together. After every pass over a member's rows a network moves
+    /// rows together, of which `all` are held back. After every pass over a member's rows a network moves
     /// on to the next member.
-    fn around(&self, seeds: Vec<u64>, total: usize, shared: Shared<'_>) -> Result<Vec<Net>> {
+    fn around(
+        &self,
+        seeds: Vec<u64>,
+        all: usize,
+        total: usize,
+        shared: Shared<'_>,
+    ) -> Result<Vec<Net>> {
         let n = self.xs.len() / self.widths[0];
         let (rank, size) = (shared.rank(), shared.size());
-        // Member 0's seeds, a half at a time.
-        let mut halves: Vec<i32> = (seeds.iter())
-            .flat_map(|s| [(s >> 32) as i32, *s as i32])
-            .map(|h| if rank == 0 { h } else { 0 })
-            .collect();
-        shared.sum_whole(&mut halves)?;
-        let seeds = (halves.as_chunks::<2>().0.iter())
-            .map(|h| (u64::from(h[0] as u32) << 32) | u64::from(h[1] as u32));
         // What each member has: its rows, and of them those held back, the
         // parts of these, and the steps that the others take.
         let mut rows = try_vec(size, 0.0)?;
@@ -867,7 +1030,7 @@ impl Task<'_> {
             *r = n as f64;
         }
         shared.sum(&mut rows)?;
-        let held = |n: usize| (self.held as u128 * n as u128 / total.max(1) as u128) as usize;
+        let held = |n: usize| (all as u128 * n as u128 / total.max(1) as u128) as usize;
         let rows: Vec<usize> = rows.iter().map(|r| r.round() as usize).collect();
         let parts: Vec<usize> = (rows.iter())
             .map(|&n| held(n).div_ceil(self.part(held(n))))
@@ -884,14 +1047,11 @@ impl Task<'_> {
         for seed in seeds {
             // The weights alike at all members, the order each its own.
             let net = Dense::new(self.widths, self.batch, &mut Rng::seed_from_u64(seed))?;
-            let stream = (rank as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let mut rng = Rng::seed_from_u64(seed ^ stream);
-            let mut order = self.order()?;
-            rng.shuffle(&mut order);
+            let rng = Rng::seed_from_u64(seed ^ stream(rank));
             guests.push(Guest {
                 net,
                 rng,
-                order,
+                order: self.own_order()?,
                 batch: self.batch()?,
                 now: try_vec(tests, 0.0)?,
                 then: try_vec(tests, f64::INFINITY)?,
@@ -1001,6 +1161,26 @@ mod tests {
     }
 
     #[test]
+    fn stuck_networks_are_left_out() {
+        // Three that are off by chance, and one that says nothing.
+        let mut rng = Rng::seed_from_u64(4);
+        let y: Vec<f64> = (0..2000).map(|_| rng.standard_normal()).collect();
+        let mut near = || -> Vec<f32> {
+            (y.iter())
+                .map(|y| (y + 0.3 * rng.standard_normal()) as f32)
+                .collect()
+        };
+        let told = [near(), vec![0.0; y.len()], near(), near()];
+        let loss = |i: usize, v: f64| (v - y[i]).powi(2);
+        let keep = helpful(&told, loss, Shared(None)).unwrap();
+        assert_eq!(keep, [true, false, true, true]);
+        // Of networks that are all as good, none goes.
+        let told = [near(), near(), near()];
+        assert_eq!(helpful(&told, loss, Shared(None)).unwrap(), [true; 3]);
+        assert_eq!(helpful(&told[..1], loss, Shared(None)).unwrap(), [true]);
+    }
+
+    #[test]
     fn learns_a_circle() {
         let (x, y) = circle(800, 1);
         let m = MlpClassifier::new()
@@ -1051,7 +1231,7 @@ mod tests {
             .map(|_| usize::from(rng.next_f64() < 0.5))
             .collect();
         let fit = |f: MlpClassifier| f.networks(3).fit(&x, &y, &mut rng.clone()).unwrap();
-        let (epochs, kept) = fit(MlpClassifier::new().max_epochs(50)).epochs();
+        let (epochs, kept) = fit(MlpClassifier::new().max_epochs(50).weight_decay(0.0)).epochs();
         assert_eq!((epochs, kept.len()), (50, 3));
         assert!(kept.iter().any(|&k| k < 25), "{kept:?}");
         let last = fit(MlpClassifier::new().max_epochs(3).validation_fraction(0.0));

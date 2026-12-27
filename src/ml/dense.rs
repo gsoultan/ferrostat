@@ -179,12 +179,29 @@ impl Dense {
         let starts = starts(widths);
         let count = (widths.windows(2)).map(|w| (w[0] + 1) * w[1]).sum();
         let mut params = try_vec(count, 0.0f32)?;
-        for (w, &s) in widths.windows(2).zip(&starts) {
-            // Three times and twice PyTorch's: from smaller weights a network
-            // takes long to find products of its inputs.
-            let reach = if s == 0 { 3.0 } else { 2.0 } / (w[0] as f64).sqrt();
-            for p in &mut params[s..s + (w[0] + 1) * w[1]] {
-                *p = ((2.0 * rng.next_f64() - 1.0) * reach) as f32;
+        let last = widths.len() - 2;
+        for (i, (w, &s)) in widths.windows(2).zip(&starts).enumerate() {
+            // Inside, twice PyTorch's: from smaller weights a network takes
+            // long to find products of its inputs. The outputs start small,
+            // since what comes out of a layer may be large.
+            let reach = match i {
+                0 => 3.0,
+                _ if i == last => 0.5,
+                _ => 2.0,
+            } / (w[0] as f64).sqrt();
+            // With many inputs, the first layer's offsets go far beyond them, so
+            // that most units start as lines or at nothing, and few bend. From
+            // there training finds the simple parts of a target first.
+            let offset = if i == 0 && last > 0 {
+                reach.max((0.4 * w[0] as f64).min(8.0))
+            } else {
+                reach
+            };
+            let (weights, offsets) = params[s..s + (w[0] + 1) * w[1]].split_at_mut(w[0] * w[1]);
+            for (part, reach) in [(weights, reach), (offsets, offset)] {
+                for p in part {
+                    *p = ((2.0 * rng.next_f64() - 1.0) * reach) as f32;
+                }
             }
         }
         let mut shards = Vec::new();
