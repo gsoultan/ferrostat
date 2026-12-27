@@ -67,7 +67,8 @@ fn boosters(d: Device) {
         assert!(got < want * 1.05 + 0.002, "{d:?} {what}: {got}, not {want}");
     };
 
-    let m = GradientBoostingRegressor::new(30);
+    // A device's trees have no lines.
+    let m = GradientBoostingRegressor::new(30).linear_leaves(false);
     let cpu = m.clone().fit(&x, &y, &mut rng()).unwrap();
     let on = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
     assert_ne!(on, cpu);
@@ -97,6 +98,7 @@ fn boosters(d: Device) {
         };
         let (c, ct) = (class(&y), class(&yt));
         let m = GradientBoostingClassifier::new(20)
+            .linear_leaves(false)
             .max_depth(4)
             .split_rows(16_384);
         let fit = |m: GradientBoostingClassifier| {

@@ -139,6 +139,7 @@ fn boosting_with_missing_values_matches_xgboost() {
     let x = matrix(&TRAIN_X.iter().map(|r| r.to_vec()).collect::<Vec<_>>());
     let mut rng = Rng::seed_from_u64(0);
     let m = GradientBoostingRegressor::new(10)
+        .linear_leaves(false)
         .max_depth(3)
         .fit(&x, &REG_Y, &mut rng)
         .unwrap();
@@ -150,6 +151,7 @@ fn boosting_with_missing_values_matches_xgboost() {
     }
     let yb: Vec<usize> = BIN_Y.iter().map(|&v| v as usize).collect();
     let c = GradientBoostingClassifier::new(10)
+        .linear_leaves(false)
         .max_depth(3)
         .fit(&x, &yb, &mut rng)
         .unwrap();

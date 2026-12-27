@@ -1011,7 +1011,7 @@ fn in_place(
                 macro_rules! down {
                     ($v:literal: $($r:literal)*) => {{
                         let mut i = from;
-                        $(while i + $r <= to {
+                        $(while to - i >= $r {
                             let x = &a.data[a.from(i, 0).off..];
                             // SAFETY: the CPU has the feature, and `gemm`
                             // checked that the matrices hold rows `i..i + r`,

@@ -90,9 +90,18 @@ fn fit(model: &str, k: usize, x: &Matrix, y: &[f64]) -> Answer {
             })
         }};
     }
-    let lines = model == "boosted_trees_lines";
+    // Lines in the first trees, the default, in all of them, or in none.
+    macro_rules! boosted {
+        ($m:expr) => {
+            match model {
+                "boosted_trees_lines" => $m.linear_leaves(true),
+                "boosted_trees_plain" => $m.linear_leaves(false),
+                _ => $m,
+            }
+        };
+    }
     match model {
-        "boosted_trees" | "boosted_trees_lines" if k < 2 => {
+        "boosted_trees" | "boosted_trees_lines" | "boosted_trees_plain" if k < 2 => {
             let loss = if k == 1 {
                 Loss::Poisson
             } else {
@@ -101,13 +110,13 @@ fn fit(model: &str, k: usize, x: &Matrix, y: &[f64]) -> Answer {
             let m = GradientBoostingRegressor::new(100)
                 .max_depth(6)
                 .learning_rate(0.1);
-            values!(m.loss(loss).linear_leaves(lines).fit(x, y, rng))
+            values!(boosted!(m.loss(loss)).fit(x, y, rng))
         }
-        "boosted_trees" | "boosted_trees_lines" => {
+        "boosted_trees" | "boosted_trees_lines" | "boosted_trees_plain" => {
             let m = GradientBoostingClassifier::new(100)
                 .max_depth(6)
                 .learning_rate(0.1);
-            classes!(m.linear_leaves(lines).fit(x, &labels, rng))
+            classes!(boosted!(m).fit(x, &labels, rng))
         }
         "neural_net" if k < 2 => values!(MlpRegressor::new().counts(k == 1).fit(x, y, rng)),
         "neural_net" => classes!(MlpClassifier::new().fit(x, &labels, rng)),

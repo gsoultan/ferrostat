@@ -387,6 +387,46 @@ pub(crate) struct Grown {
     pub leaf_rows: Vec<(usize, usize)>,
 }
 
+/// A few sums, such as a node's gradients and Hessians: in place if there
+/// are at most four, as for one output, on the heap if more.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Few {
+    few: [f64; 4],
+    len: usize,
+    more: Vec<f64>,
+}
+
+impl Few {
+    /// `len` zeros.
+    pub fn zeros(len: usize) -> Result<Self> {
+        Ok(Self {
+            few: [0.0; 4],
+            len,
+            more: if len > 4 {
+                try_vec(len, 0.0)?
+            } else {
+                Vec::new()
+            },
+        })
+    }
+}
+
+impl std::ops::Deref for Few {
+    type Target = [f64];
+
+    #[inline]
+    fn deref(&self) -> &[f64] {
+        self.few.get(..self.len).unwrap_or(&self.more)
+    }
+}
+
+impl std::ops::DerefMut for Few {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [f64] {
+        self.few.get_mut(..self.len).unwrap_or(&mut self.more)
+    }
+}
+
 pub(super) struct Split {
     pub gain: f64,
     pub feature: usize,
@@ -394,7 +434,7 @@ pub(super) struct Split {
     pub miss_left: bool,
     /// The categories sent left, for a split on categories.
     pub set: Option<Vec<u64>>,
-    pub left: Vec<f64>,
+    pub left: Few,
 }
 
 /// Which rows a split sends left, by code.
@@ -430,7 +470,7 @@ struct Cand {
     start: usize,
     end: usize,
     depth: usize,
-    sums: Vec<f64>,
+    sums: Few,
     /// Rows in the node: the group's, when sums are shared.
     count: f64,
     lo: f64,
@@ -481,7 +521,7 @@ impl<C: Criterion> Grower<'_, C> {
         let max_held = (self.config.hist_budget / (hist_len.max(1) * 8)).max(2);
         let mut held = 0usize;
 
-        let mut sums = try_vec(dim, 0.0)?;
+        let mut sums = Few::zeros(dim)?;
         for &i in &work.idx {
             let s = &self.stats[i as usize * dim..(i as usize + 1) * dim];
             for (t, v) in sums.iter_mut().zip(s) {
@@ -594,7 +634,7 @@ impl<C: Criterion> Grower<'_, C> {
             nodes.push(nodes[c.node]);
             nodes.push(nodes[c.node]);
             let mut right_sums = c.sums.clone();
-            for (r, l) in right_sums.iter_mut().zip(&split.left) {
+            for (r, l) in right_sums.iter_mut().zip(split.left.iter()) {
                 *r -= l;
             }
             right_sums[0] = right_sums[0].max(0.0);
@@ -1148,7 +1188,7 @@ pub(super) fn read_split<C: Criterion>(
 ) -> Result<Split> {
     let dim = crit.dim();
     let block = |k: usize| &h[k * dim..(k + 1) * dim];
-    let mut left = try_vec(dim, 0.0)?;
+    let mut left = Few::zeros(dim)?;
     let miss_left = code & 1 == 1;
     let (bin, set) = if bins.kinds.is_cat(f) {
         let (o, cut) = (code >> 10, (code >> 1) & 511);

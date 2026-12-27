@@ -259,13 +259,22 @@ impl Rounds {
                 .zip(y.chunks(BLOCK))
                 .zip(kept.chunks_mut(self.groups))
             {
-                let p: Vec<&mut [u32]> = picked.iter_mut().filter_map(Iterator::next).collect();
-                parts.push((s, g, y, kept, p));
+                // In place for a few groups.
+                let mut few: [&mut [u32]; 4] = Default::default();
+                let mut more = Vec::new();
+                let next = picked.iter_mut().filter_map(Iterator::next);
+                if self.groups <= few.len() {
+                    few.iter_mut().zip(next).for_each(|(o, p)| *o = p);
+                } else {
+                    more.extend(next);
+                }
+                parts.push((s, g, y, kept, few, more));
             }
             parts
                 .par_iter_mut()
                 .enumerate()
-                .for_each(|(b, (s, g, y, kept, p))| {
+                .for_each(|(b, (s, g, y, kept, few, more))| {
+                    let p = few.get_mut(..self.groups).unwrap_or(more);
                     self.block(obj, b * BLOCK, s, g, y, kept, p, seed as u32);
                 });
         }
@@ -470,19 +479,15 @@ impl Rounds {
 
     /// Adds the tree that `liner` gave lines to output `c`'s scores.
     pub fn add_lines(&mut self, c: usize, t: &Tree, bins: &Bins, liner: &Liner) {
+        // What the tree before added is in the scores by now.
+        self.places[c].values.clear();
         liner.add_to(t, bins, &mut self.scores, self.k, SIDE, |s, j, v| {
             s[c][j] += v;
         });
     }
 
     /// Adds a line over all rows to output `c`'s scores.
-    pub fn add_whole(
-        &mut self,
-        c: usize,
-        line: &(f64, Vec<super::linear::Term>),
-        bins: &Bins,
-        liner: &Liner,
-    ) {
+    pub fn add_whole(&mut self, c: usize, line: &super::linear::Whole, bins: &Bins, liner: &Liner) {
         liner.add_whole(line, bins, &mut self.scores, self.k, SIDE, |s, j, v| {
             s[c][j] += v;
         });

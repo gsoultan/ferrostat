@@ -75,7 +75,9 @@ impl Steps {
                     return Self::default();
                 };
                 out.steps.push(Step {
-                    threshold: n.threshold,
+                    // All that is not missing goes left of an infinite one,
+                    // what is missing, read as infinite, does not.
+                    threshold: n.threshold.min(f64::MAX),
                     feature: if n.miss_left { -1 - f } else { f },
                     next: made,
                 });
@@ -180,7 +182,7 @@ pub(crate) fn each_leaf(
         let leaves = &mut leaves[..rows];
         let x_rows = &x.as_slice()[first * d..(first + rows) * d];
         // A leaf's threshold is above everything but what is missing.
-        let missing = two || x_rows.iter().fold(false, |m, v| m | v.is_nan());
+        let missing = two || x_rows.iter().fold(false, |m, v| m | !v.is_finite());
         let read = match copy.get_mut(..rows * stride) {
             _ if !missing => Some(x_rows),
             None => None,
@@ -192,13 +194,21 @@ pub(crate) fn each_leaf(
                         let (left, right) = o.split_at_mut(d);
                         for ((l, r), &v) in left.iter_mut().rev().zip(right).zip(v) {
                             let gone = v.is_nan();
-                            *l = if gone { f64::NEG_INFINITY } else { v };
-                            *r = if gone { f64::INFINITY } else { v };
+                            *l = if gone {
+                                f64::NEG_INFINITY
+                            } else {
+                                v.min(f64::MAX)
+                            };
+                            *r = if gone { f64::INFINITY } else { v.min(f64::MAX) };
                         }
                     }
                 } else {
                     for (o, v) in c.iter_mut().zip(x_rows) {
-                        *o = if v.is_nan() { f64::INFINITY } else { *v };
+                        *o = if v.is_nan() {
+                            f64::INFINITY
+                        } else {
+                            v.min(f64::MAX)
+                        };
                     }
                 }
                 Some(&*c)

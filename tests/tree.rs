@@ -339,6 +339,7 @@ fn boosting_matches_closed_form_leaves() {
     let y = [1.0, 2.0, 1.5, 1.0, 2.5, 8.0, 9.0, 7.5, 8.5, 9.5];
     let (lambda, alpha, eta) = (2.0, 0.5, 0.7);
     let m = GradientBoostingRegressor::new(1)
+        .linear_leaves(false)
         .max_depth(1)
         .lambda(lambda)
         .alpha(alpha)
@@ -362,6 +363,7 @@ fn boosting_matches_closed_form_leaves() {
     let x = data(300, 3, 8);
     let t: Vec<f64> = (0..300).map(|i| x[(i, 1)].powi(3) + x[(i, 2)]).collect();
     let gb = GradientBoostingRegressor::new(1)
+        .linear_leaves(false)
         .max_depth(1)
         .lambda(0.0)
         .learning_rate(1.0)
@@ -994,7 +996,9 @@ fn a_group_boosts_the_model_one_process_boosts() {
     let y: Vec<f64> = (0..n)
         .map(|i| (x[(i, 0)] / 10.0).sin() * 3.0 + x[(i, 1)] * 0.1 - (x[(i, 2)] > 25.0) as u8 as f64)
         .collect();
-    let model = GradientBoostingRegressor::new(15).max_depth(4);
+    let model = GradientBoostingRegressor::new(15)
+        .linear_leaves(false)
+        .max_depth(4);
     let alone = model.fit(&x, &y, &mut Rng::seed_from_u64(1)).unwrap();
     let want = alone.predict(&x).unwrap();
 
@@ -1027,6 +1031,7 @@ fn a_group_boosts_the_model_one_process_boosts() {
     let c = classes(&data_like(&x), 3);
     let (xv, cv) = (share(&x, 0, 5), share_of(&c, 0, 5));
     let clf = GradientBoostingClassifier::new(40)
+        .linear_leaves(false)
         .max_depth(3)
         .early_stopping(3);
     let alone = clf
@@ -1135,6 +1140,7 @@ fn a_group_shares_missing_values_and_categories() {
         })
         .collect();
     let model = GradientBoostingRegressor::new(12)
+        .linear_leaves(false)
         .max_depth(4)
         .categorical(&[Category::codes(2)]);
     let want = model
@@ -1625,7 +1631,10 @@ fn linear_leaves_predict_smooth_targets_better() {
             let m = m.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
             squares(&m.predict(&xt).unwrap(), &yt)
         };
-        let (line, flat) = (error(m.clone().linear_leaves(true)), error(m));
+        let (line, flat) = (
+            error(m.clone().linear_leaves(true)),
+            error(m.linear_leaves(false)),
+        );
         assert!(line < 0.5 * flat, "{n} rows: {line}, flat {flat}");
     }
 }
@@ -1646,7 +1655,10 @@ fn linear_leaves_classify_on_samples_and_stop_early() {
             let p = m.predict(&xt).unwrap();
             p.iter().zip(&ct).filter(|(p, y)| p != y).count()
         };
-        let (line, flat) = (wrong(m.clone().linear_leaves(true)), wrong(m));
+        let (line, flat) = (
+            wrong(m.clone().linear_leaves(true)),
+            wrong(m.linear_leaves(false)),
+        );
         assert!(line < flat, "{k} classes: {line} wrong, flat {flat}");
     }
     let m = GradientBoostingRegressor::new(500)
@@ -1741,7 +1753,9 @@ fn steps_that_leave_one_class_far_behind_are_kept_short() {
             (0..xt.rows()).map(off).sum::<f64>()
         };
         let (short, free) = (error(m.clone()), error(m.max_delta_step(0.0)));
-        assert!(short < 0.9 * free, "lines {lines}: {short}, not {free}");
+        // With lines the first of them goes most of the way.
+        let most = if lines { 1.05 } else { 0.9 };
+        assert!(short < most * free, "lines {lines}: {short}, not {free}");
     }
 }
 
@@ -1777,5 +1791,141 @@ fn boosting_finds_a_feature_that_only_flips_others() {
         assert!(error < most, "lines {lines}, holes {holes}: {error}");
         let share = m.feature_importances();
         assert!(share[4] > 5.0 * share[5], "{share:?}");
+    }
+}
+
+#[test]
+fn the_first_trees_have_lines_unless_set() {
+    let ((x, y), (xt, yt)) = (smooth(6_000, 1), smooth(4_000, 2));
+    let m = GradientBoostingRegressor::new(60).max_depth(4);
+    let fit = |m: &GradientBoostingRegressor| m.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+    let error = |m| squares(&fit(m).predict(&xt).unwrap(), &yt);
+    let (first, none) = (error(&m), error(&m.clone().linear_leaves(false)));
+    assert!(first < 0.6 * none, "{first}, without lines {none}");
+    // Settings that leave no room for lines go without.
+    for m in [
+        m.clone().loss(Loss::AbsoluteError),
+        m.clone().monotone(&vec![1; x.cols()]),
+    ] {
+        assert!(fit(&m) == fit(&m.clone().linear_leaves(false)));
+    }
+}
+
+#[test]
+fn lines_do_no_harm_where_targets_jump() {
+    let table = |n: usize, seed: u64| {
+        let mut r = Rng::seed_from_u64(seed);
+        let x: Vec<f64> = (0..n * 6).map(|_| r.standard_normal()).collect();
+        let y: Vec<f64> = (x.as_chunks::<6>().0.iter())
+            .map(|x| (x[0] * 2.0).floor() + if x[1] > 1.5 { 5.0 } else { 0.0 })
+            .map(|y| y + 0.5 * r.standard_normal())
+            .collect();
+        (Matrix::from_vec(n, 6, x).unwrap(), y)
+    };
+    let ((x, y), (xt, yt)) = (table(30_000, 1), table(20_000, 2));
+    let m = GradientBoostingRegressor::new(80).max_depth(5);
+    let error = |m: GradientBoostingRegressor| {
+        let m = m.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+        squares(&m.predict(&xt).unwrap(), &yt)
+    };
+    let (first, none) = (error(m.clone()), error(m.linear_leaves(false)));
+    assert!(first < 1.01 * none, "{first}, without lines {none}");
+}
+
+#[test]
+fn the_first_line_leaves_categories_and_wild_amounts_alone() {
+    // Codes in an order that means nothing, missing values, counts whose
+    // logarithm bends, and more columns than the line takes.
+    let table = |n: usize, seed: u64| {
+        let mut r = Rng::seed_from_u64(seed);
+        let mut x: Vec<f64> = (0..n * 80).map(|_| r.standard_normal()).collect();
+        let mut y = Vec::new();
+        for (i, r) in x.as_chunks_mut::<80>().0.iter_mut().enumerate() {
+            r[1] = (i % 5) as f64;
+            let shift = [0.0, 2.0, -1.0, 1.5, 0.5][i % 5];
+            y.push((r[0] * r[0] + shift + 0.2 * r[2]).exp().min(1e4).round());
+            if i % 9 == 0 {
+                r[2] = f64::NAN;
+            }
+        }
+        (Matrix::from_vec(n, 80, x).unwrap(), y)
+    };
+    let ((x, y), (xt, yt)) = (table(8_000, 1), table(4_000, 2));
+    let m = GradientBoostingRegressor::new(60)
+        .loss(Loss::Poisson)
+        .categorical(&[Category::codes(1)]);
+    let loss = |m: GradientBoostingRegressor| {
+        let m = m.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+        let p = m.predict(&xt).unwrap();
+        assert!(p.iter().all(|p| p.is_finite() && *p >= 0.0));
+        (p.iter().zip(&yt).map(|(p, y)| p - y * p.max(1e-9).ln())).sum::<f64>()
+    };
+    let (first, none) = (loss(m.clone()), loss(m.linear_leaves(false)));
+    assert!(
+        first < none + 0.02 * none.abs(),
+        "{first}, without lines {none}"
+    );
+}
+
+#[test]
+fn importances_count_what_the_first_line_gains() {
+    let (x, y) = smooth(20_000, 1);
+    let m = GradientBoostingRegressor::new(60).max_depth(4);
+    let share = |m: GradientBoostingRegressor| {
+        let m = m.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+        m.feature_importances().to_vec()
+    };
+    let (first, none) = (share(m.clone()), share(m.linear_leaves(false)));
+    for (a, b) in first.iter().zip(&none) {
+        assert!((a - b).abs() < 0.1, "{first:?}, without lines {none:?}");
+    }
+}
+
+#[test]
+fn many_rows_and_one_get_the_same_predictions() {
+    // Missing values that go left, right or split off alone, categories,
+    // shallow and deep trees, wide tables, and any number of rows.
+    let mut r = Rng::seed_from_u64(9);
+    for (d, depth) in [(3, 2), (5, 6), (40, 12), (700, 5)] {
+        for holes in [0.0, 0.02, 0.4] {
+            for codes in [false, true] {
+                let n = 1_500;
+                let mut x = Vec::with_capacity(n * d);
+                let mut y = Vec::with_capacity(n);
+                for i in 0..n {
+                    let mut row: Vec<f64> = (0..d).map(|_| r.standard_normal()).collect();
+                    row[1] = (i % 7) as f64;
+                    let mut t = row[0] + if i % 7 == 3 { 2.0 } else { 0.0 } + row[2].abs();
+                    for (f, v) in row.iter_mut().enumerate() {
+                        if r.next_f64() < holes {
+                            t += if f == 0 { 3.0 } else { -0.5 / d as f64 };
+                            *v = f64::NAN;
+                        }
+                    }
+                    x.extend(row);
+                    y.push(t);
+                }
+                let x = Matrix::from_vec(n, d, x).unwrap();
+                let mut m = GradientBoostingRegressor::new(12).max_depth(depth);
+                let mut forest = RandomForestRegressor::new(5).max_depth(depth);
+                if codes {
+                    m = m.categorical(&[Category::codes(1)]);
+                    forest = forest.categorical(&[Category::codes(1)]);
+                }
+                let m = m.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+                let forest = forest.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+                for rows in [1, 15, 63, 64, 65, n] {
+                    let part =
+                        Matrix::from_vec(rows, d, x.as_slice()[..rows * d].to_vec()).unwrap();
+                    let (a, b) = (m.predict(&part).unwrap(), forest.predict(&part).unwrap());
+                    for i in 0..rows {
+                        let (one, two) = (m.predict_one(x.row(i)), forest.predict_one(x.row(i)));
+                        let near = |a: f64, b: f64| (a - b).abs() < 1e-9 * b.abs().max(1.0);
+                        assert!(near(a[i], one.unwrap()), "row {i} of {rows}, {d} columns");
+                        assert!(near(b[i], two.unwrap()), "row {i} of {rows}, {d} columns");
+                    }
+                }
+            }
+        }
     }
 }

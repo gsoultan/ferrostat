@@ -60,7 +60,8 @@ fn a_group_boosts_large_tables_as_well_as_one_process() {
     for m in [
         plain.clone(),
         plain.clone().linear_leaves(true),
-        plain.clone().split_rows(20_000),
+        plain.clone().linear_leaves(false),
+        plain.clone().split_rows(20_000).linear_leaves(false),
         plain.clone().split_rows(20_000).linear_leaves(true),
         plain.max_leaves(20),
     ] {
