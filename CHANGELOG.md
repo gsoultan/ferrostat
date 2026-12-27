@@ -11,6 +11,9 @@
   lines (absolute error, quantiles, monotone constraints, one tree for all
   classes, trees grown on a GPU) train as before.
 - Importances count what the first line gains.
+- Lines take the values themselves where a bin is wide, as at the ends of a
+  feature, not its mean. Errors with heavy noise fall by almost a half, and
+  counts no longer get answers far too high for a few rows.
 - `MlpClassifier` and `MlpRegressor` are now 15 networks of four hidden layers
   of 32, in place of 8 of three of 64. With many columns their first layers
   start with offsets far beyond the inputs. All networks hold back the same rows,

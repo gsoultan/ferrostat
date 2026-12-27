@@ -256,8 +256,10 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
                         .max_depth(6)
                         .learning_rate(0.1)
                         .loss(loss)
-                        .linear_leaves(lines)
                         .device(device);
+                    if lines {
+                        m = m.linear_leaves(true);
+                    }
                     if let Some(rows) = split_rows {
                         m = m.split_rows(rows);
                     }
@@ -301,9 +303,11 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
                 let mut m = GradientBoostingClassifier::new(100)
                     .max_depth(6)
                     .learning_rate(0.1)
-                    .linear_leaves(lines)
                     .multi_output_tree(together)
                     .device(device);
+                if lines {
+                    m = m.linear_leaves(true);
+                }
                 if let Some(rows) = split_rows {
                     m = m.split_rows(rows);
                 }
