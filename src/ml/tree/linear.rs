@@ -11,6 +11,7 @@
 //! takes less time than growing the tree.
 
 use super::bins::Bins;
+use super::group::Shared;
 use super::grow::{Tree, LEAF, NO_SET};
 use super::quant::TOO_LARGE;
 use super::sampled::{descend, BLOCK};
@@ -178,6 +179,30 @@ impl Sums {
     }
 }
 
+/// Adds the leaves' sums up across the group.
+fn share(all: &mut [Sums], shared: Shared<'_>) -> Result<()> {
+    let mut flat = try_vec(all.len(), [0.0; D * D + D])?;
+    let mut ends = try_vec(all.len(), [0.0; 2 * MOST])?;
+    for ((s, flat), ends) in all.iter().zip(&mut flat).zip(&mut ends) {
+        let from = s.square.as_flattened().iter().chain(&s.right);
+        flat.iter_mut().zip(from).for_each(|(o, v)| *o = *v);
+        // The largest of what is negated is the least.
+        let lo = s.lo.iter().map(|&c| -f64::from(c));
+        let hi = s.hi.iter().map(|&c| f64::from(c));
+        ends.iter_mut().zip(lo.chain(hi)).for_each(|(o, v)| *o = v);
+    }
+    shared.sum(flat.as_flattened_mut())?;
+    shared.most(ends.as_flattened_mut())?;
+    for ((s, flat), ends) in all.iter_mut().zip(&flat).zip(&ends) {
+        let to = s.square.as_flattened_mut().iter_mut().chain(&mut s.right);
+        to.zip(flat).for_each(|(o, v)| *o = *v);
+        let (lo, hi) = ends.split_at(MOST);
+        s.lo.iter_mut().zip(lo).for_each(|(o, v)| *o = -v as u8);
+        s.hi.iter_mut().zip(hi).for_each(|(o, v)| *o = *v as u8);
+    }
+    Ok(())
+}
+
 /// The features each leaf's path splits on, nearest to the leaf first.
 fn paths(t: &Tree) -> Vec<([u32; MOST], usize)> {
     let mut up = vec![None; t.nodes.len()];
@@ -204,7 +229,7 @@ fn paths(t: &Tree) -> Vec<([u32; MOST], usize)> {
 }
 
 impl Liner {
-    pub fn new(x: &Matrix, bins: &Bins) -> Result<Self> {
+    pub fn new(x: &Matrix, bins: &Bins, shared: Shared<'_>) -> Result<Self> {
         let (n, d) = (bins.n, bins.d);
         let cells = d.checked_mul(256).ok_or(TOO_LARGE)?;
         // Each feature's middle cut, which sums are taken from first.
@@ -235,6 +260,7 @@ impl Liner {
                 *a = [a[0] + b[0], a[1] + b[1]];
             }
         }
+        shared.sum(all[0].as_flattened_mut())?;
         let mut parts = try_vec(par::block_count(n, 2 * d), Vec::new())?;
         for p in &mut parts {
             *p = try_vec(d, [f64::INFINITY, f64::NEG_INFINITY])?;
@@ -253,6 +279,11 @@ impl Liner {
             }
             a
         });
+        let mut ends = ends.unwrap_or_default();
+        // The largest of what is negated is the least.
+        ends.iter_mut().for_each(|e| e[0] = -e[0]);
+        shared.most(ends.as_flattened_mut())?;
+        ends.iter_mut().for_each(|e| e[0] = -e[0]);
         let mut mids = try_vec(d, 0.0)?;
         let mut means = try_vec(d, [0.0f32; 256])?;
         for (((s, near), mid), means) in (all[0].as_chunks::<256>().0.iter().zip(&near))
@@ -270,7 +301,7 @@ impl Liner {
         }
         Ok(Self {
             mids,
-            ends: ends.unwrap_or_default(),
+            ends,
             means,
             leaves: try_vec(n, 0u32)?,
             sums: Vec::new(),
@@ -286,6 +317,7 @@ impl Liner {
         bins: &Bins,
         lambda: f64,
         cap: f64,
+        shared: Shared<'_>,
         stat: impl Fn(usize) -> [f32; 2] + Sync,
     ) -> Result<()> {
         let paths = paths(t);
@@ -346,6 +378,9 @@ impl Liner {
             for (a, b) in all.iter_mut().zip(r) {
                 a.merge(b);
             }
+        }
+        if shared.on() {
+            share(all, shared)?;
         }
         let mut lines = Lines {
             starts: Vec::with_capacity(count + 1),

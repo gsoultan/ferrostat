@@ -45,7 +45,7 @@ def xgboost(kind, x, y):
     return lambda t: m.predict(xgb.DMatrix(t))
 
 
-def lightgbm(kind, x, y):
+def lightgbm(kind, x, y, **more):
     import lightgbm as lgb
 
     p = {
@@ -55,8 +55,13 @@ def lightgbm(kind, x, y):
     p["objective"] = {0: "regression", 1: "poisson", 2: "binary"}.get(kind, "multiclass")
     if kind > 2:
         p["num_class"] = kind
-    m = lgb.train(p, lgb.Dataset(x, y), ROUNDS)
+    p.update(more)
+    m = lgb.train(p, lgb.Dataset(x, y, params=more), ROUNDS)
     return m.predict
+
+
+def lightgbm_linear(kind, x, y):
+    return lightgbm(kind, x, y, linear_tree=True)
 
 
 def ydf(kind, x, y):
@@ -180,7 +185,7 @@ def tensorflow(kind, x, y):
 
 def main():
     folder, repeats = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 3
-    every = {f.__name__: f for f in (xgboost, lightgbm, ydf, pytorch, pytorch_muon, tensorflow)}
+    every = {f.__name__: f for f in (xgboost, lightgbm, lightgbm_linear, ydf, pytorch, pytorch_muon, tensorflow)}
     for table in TABLES:
         kind, x, test, y, truth = read(f"{folder}/{table}.bin")
         for name in sys.argv[3:] or every:
@@ -199,4 +204,5 @@ def main():
             print(f"{name}\t{table}\t{model}\t{best:.3f}\t{error:.6f}\t{cpu:.2f}", flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

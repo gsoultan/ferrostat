@@ -22,10 +22,12 @@
 //!   nodes at the top cut their rows across cores.
 
 use super::bins::Bins;
+use super::group::Shared;
 use super::grow::{
     deal, partition, CatSet, Criterion, GrowConfig, Node, Ridge, Rule, SearchCtx, Split, Tree,
 };
 use super::grow::{LEAF, NO_SET};
+use super::pairs::{open, pack, Look, Looks, CELLS, DEPTH, RUN, SAMPLE};
 use crate::error::{Result, StatError};
 use crate::ml::{par, try_vec, with_scratch};
 use looma::prelude::*;
@@ -75,6 +77,10 @@ pub(super) struct QuantWork {
     /// Whether the records hold a sample, whose codes the table's columns
     /// can't be asked for.
     sampled: bool,
+    /// Rows of the whole group.
+    total: usize,
+    /// Which trees are looked at for pairs of features.
+    pub looks: Looks,
 }
 
 /// Rows `idx[start..end]` ending at `node`: a leaf, or a split of the last
@@ -436,6 +442,8 @@ impl QuantWork {
             states: Vec::new(),
             n,
             sampled: false,
+            total: n,
+            looks: Looks::default(),
         })
     }
 
@@ -488,6 +496,7 @@ impl QuantWork {
         rows: Option<&[u32]>,
         grads: &[f32],
         seed: u64,
+        shared: Shared<'_>,
     ) -> Result<bool> {
         let w = 2 * self.pairs;
         self.n = grads.len() / w;
@@ -505,7 +514,12 @@ impl QuantWork {
         for s in &sizes[..blocks] {
             all.add(s);
         }
-        let room = (i32::MAX as usize).saturating_sub(self.n.saturating_mul(w)) as f64;
+        self.total = self.n;
+        if shared.on() {
+            self.total = shared.rows(self.n)?;
+            all.share(shared)?;
+        }
+        let room = (i32::MAX as usize).saturating_sub(self.total.saturating_mul(w)) as f64;
         if room < 1e6 {
             return Ok(false);
         }
@@ -603,6 +617,15 @@ impl Size {
         }
     }
 
+    /// The size of the whole group's.
+    fn share(&mut self, shared: Shared<'_>) -> Result<()> {
+        let mut max = self.max.map(f64::from);
+        shared.most(&mut max)?;
+        self.max = max.map(|v| v as f32);
+        shared.sum(&mut self.sum)?;
+        shared.sum(&mut self.square)
+    }
+
     fn add(&mut self, o: &Self) {
         for c in 0..2 {
             self.max[c] = self.max[c].max(o.max[c]);
@@ -621,6 +644,8 @@ pub(super) struct QuantGrower<'a, C: Criterion> {
     /// the last level leave their rows together, which saves the pass that
     /// would move them.
     pub leaf_ranges: bool,
+    /// Sums the histograms of a group whose members grow the same tree.
+    pub shared: Shared<'a>,
 }
 
 /// What growing one tree reads: the records, by row.
@@ -658,6 +683,8 @@ impl<C: Criterion> QuantGrower<'_, C> {
             states,
             n,
             sampled,
+            total,
+            looks,
         } = work;
         let r = Recs {
             recs: &recs[..*n * *stride],
@@ -683,6 +710,13 @@ impl<C: Criterion> QuantGrower<'_, C> {
         let mut done: Vec<Cand> = Vec::new();
         let mut spans: Vec<Span> = Vec::new();
         let mut open: Vec<Cand> = Vec::new();
+        // Leaves only follow the root's split, or too few rows for a sample.
+        let look = self.crit.look().is_some()
+            && *pairs == 1
+            && self.config.max_depth > 1
+            && *total >= 16 * RUN
+            && looks.due();
+        let mut found = false;
         settle(root, &mut open, &mut done, pool, &mut held, max_held);
 
         let best_first = self.config.max_leaves != usize::MAX;
@@ -710,7 +744,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
                 // Hand each parent its rows and its buffers.
                 let (mut idx_rest, mut tmp_rest) = (&mut idx[..], &mut tmp[..]);
                 let mut off = 0;
-                for parent in batch.drain(..) {
+                for mut parent in batch.drain(..) {
                     let (s, e) = (parent.start, parent.end);
                     let (_, t) = std::mem::take(&mut idx_rest).split_at_mut(s - off);
                     let (i, t) = t.split_at_mut(e - s);
@@ -719,6 +753,9 @@ impl<C: Criterion> QuantGrower<'_, C> {
                     let (w, t) = t.split_at_mut(e - s);
                     tmp_rest = t;
                     off = e;
+                    if look && parent.depth < DEPTH && parent.depth + 1 < self.config.max_depth {
+                        found |= self.look(r, shape, i, &mut parent, looks, importance)?;
+                    }
                     let mut spare = [None, None];
                     if parent.depth + 1 < self.config.max_depth {
                         spare[0] = Some(take(pool, hist_len)?);
@@ -803,6 +840,9 @@ impl<C: Criterion> QuantGrower<'_, C> {
             }
             open.append(&mut next);
         }
+        if look {
+            looks.done(found);
+        }
         for mut c in open {
             pool.extend(c.hist.take());
             done.push(c);
@@ -827,6 +867,161 @@ impl<C: Criterion> QuantGrower<'_, C> {
             spans,
             bounds: done.iter().map(|c| (c.lo, c.hi)).collect(),
         })
+    }
+
+    /// Gives a node near the top the split that does best with those after
+    /// it, if that is clearly better than the one that does best alone, and
+    /// returns whether it did.
+    fn look(
+        &self,
+        r: Recs<'_>,
+        shape: Shape,
+        rows: &[u32],
+        c: &mut Cand,
+        looks: &Looks,
+        importance: &[f64],
+    ) -> Result<bool> {
+        let (Some(split), Some(hist), Some(ridge)) = (&c.split, &c.hist, self.crit.look()) else {
+            return Ok(false);
+        };
+        let bins = self.bins;
+        // Where in the records the features are that vary.
+        let mut feats: Vec<usize> = (0..r.features.len())
+            .filter(|&p| {
+                let f = r.features[p] as usize;
+                !bins.cuts[f].is_empty() || bins.kinds.missing[f]
+            })
+            .collect();
+        looks.draw(&mut feats, |p| {
+            let f = r.features[p] as usize;
+            if f == split.feature {
+                f64::INFINITY
+            } else {
+                importance[f]
+            }
+        });
+        let now = feats
+            .iter()
+            .position(|&p| r.features[p] as usize == split.feature);
+        // Whole runs of rows, spread evenly.
+        let runs = (rows.len() / RUN).min((SAMPLE / RUN).div_ceil(self.shared.size()));
+        let mut seen = [(runs * RUN) as f64, rows.len() as f64];
+        self.shared.sum(&mut seen)?;
+        let (Some(now), true) = (now, seen[0] >= (16 * RUN) as f64) else {
+            return Ok(false);
+        };
+        let (d, m) = (feats.len(), runs * RUN);
+        let run = |k: usize| {
+            let at = (k as u64 * (rows.len() / RUN) as u64 / runs.max(1) as u64) as usize * RUN;
+            rows[at..at + RUN]
+                .iter()
+                .map(|&i| &r.recs[i as usize * r.stride..(i as usize + 1) * r.stride])
+        };
+        let (dim, fl) = (self.crit.dim(), shape.slots * shape.lanes);
+        let mut h = try_vec(bins.max_bins * dim, 0.0)?;
+        let mut groups = try_vec(d, [0u8; 256])?;
+        for (to, &p) in groups.iter_mut().zip(&feats) {
+            let f = r.features[p] as usize;
+            // Missing values come last, so that a split sends them right.
+            let n = (bins.cuts[f].len() + 1 + usize::from(bins.kinds.missing[f])).min(256);
+            let mut order: [u8; 256] = std::array::from_fn(|c| c as u8);
+            if bins.kinds.is_cat(f) {
+                // Categories are in the order that splits cut them in.
+                r.widen_all(&hist[p * fl..(p + 1) * fl], shape.lanes, &mut h, dim);
+                let key = |c: u8| {
+                    let at = usize::from(c) * dim;
+                    self.crit.cat_key(&h[at..at + dim], 0)
+                };
+                order[..n].sort_by(|&a, &b| key(a).total_cmp(&key(b)));
+            }
+            for (rank, &c) in order[..n].iter().enumerate() {
+                to[usize::from(c)] = (rank * CELLS / n) as u8;
+            }
+        }
+        let mut cells = try_vec(d * m, 0u8)?;
+        let mut stats = try_vec(m, 0i64)?;
+        cells
+            .par_chunks_mut(d * RUN)
+            .zip(stats.par_chunks_mut(RUN))
+            .enumerate()
+            .for_each(|(k, (cells, stats))| {
+                for (j, (rec, s)) in run(k).zip(stats).enumerate() {
+                    let v = |k: usize| i16::from_le_bytes([rec[r.at + k], rec[r.at + k + 1]]);
+                    *s = pack(v(0), v(2));
+                    let cells = cells.as_chunks_mut::<RUN>().0;
+                    for ((c, to), &p) in cells.iter_mut().zip(&groups).zip(&feats) {
+                        c[j] = to[usize::from(rec[p])];
+                    }
+                }
+            });
+        // A few huge gradients would drown the rest.
+        let mut all = [stats.iter().map(|&s| open(s)[1].abs()).sum::<f64>()];
+        self.shared.sum(&mut all)?;
+        let most = (5.0 * all[0] / seen[0]).min(f64::from(i16::MAX)) as i16;
+        let [mut gg, mut hh, mut g_, mut h_] = [0.0; 4];
+        for s in &mut stats {
+            let [h, g] = open(*s).map(|v| v as i16);
+            let g = g.clamp(-most, most);
+            *s = pack(h, g);
+            let (h, g) = (f64::from(h) * r.unit[0], f64::from(g) * r.unit[1]);
+            (gg, hh, g_, h_) = (gg + g * g, hh + h, g_ + g, h_ + h);
+        }
+        let mut parts = [gg, hh, g_, h_];
+        self.shared.sum(&mut parts)?;
+        let [gg, hh, g_, h_] = parts;
+        let share = seen[0] / seen[1];
+        let look = Look {
+            d,
+            cells: &cells,
+            stats: &stats,
+            unit: r.unit,
+            ridge: Ridge {
+                lambda: ridge.lambda * share,
+                least: ridge.least * share,
+            },
+            shared: self.shared,
+        };
+        let all = look.all()?;
+        let mut best = all[now];
+        for p in &all {
+            let f = r.features[feats[p.feature]] as usize;
+            // Only a feature free to be cut anywhere may take the place.
+            let free = !bins.kinds.is_cat(f) && self.crit.monotone(f) == 0;
+            if free && p.score > best.score {
+                best = *p;
+            }
+        }
+        // By more than chance gives the best of so many pairs.
+        let (old, chance) = (all[now].score, gg / hh);
+        let base = g_ * g_ / (h_ + look.ridge.lambda);
+        if best.feature == now
+            || !(best.score - old > 10.0 * chance && best.score - base > 1.03 * (old - base))
+        {
+            return Ok(false);
+        }
+        let p = feats[best.feature];
+        let mut codes = try_vec(m, 0u8)?;
+        for (k, o) in codes.as_chunks_mut::<RUN>().0.iter_mut().enumerate() {
+            for (o, rec) in o.iter_mut().zip(run(k)) {
+                *o = rec[p];
+            }
+        }
+        let Some(bin) = look.refine(best, &codes)? else {
+            return Ok(false);
+        };
+        let f = r.features[p] as usize;
+        r.widen_all(&hist[p * fl..(p + 1) * fl], shape.lanes, &mut h, dim);
+        let mut split = super::grow::read_split(self.crit, bins, f, &h, 0.0, 2 * bin)?;
+        let right = self.right_sums(c, &split);
+        if !self.crit.valid(&split.left) || !self.crit.valid(&right) {
+            return Ok(false);
+        }
+        // Alone it may gain nothing; the feature counts for what it adds.
+        let score = |s: &[f64]| self.crit.score(s, c.lo, c.hi);
+        let own = score(&split.left) + score(&right) - score(&c.sums);
+        split.gain = own.max((best.score - old) / share);
+        c.split = Some(split);
+        Ok(true)
     }
 
     /// Whether `parent`'s children end the tree and may keep its rows
@@ -854,7 +1049,9 @@ impl<C: Criterion> QuantGrower<'_, C> {
         let total: usize = jobs.iter().filter(|j| busy(j)).map(|j| j.idx.len()).sum();
         let d = r.features.len();
         let threads = looma::current_num_threads();
-        if threads <= 1 || total * d < par::MIN_PARALLEL_WORK / 4 {
+        // A group adds up a whole level's histograms at once.
+        let group = self.shared.on();
+        if !group && (threads <= 1 || total * d < par::MIN_PARALLEL_WORK / 4) {
             for j in jobs {
                 self.run(r, shape, j);
             }
@@ -884,7 +1081,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
             let Some(split) = &j.parent.split else {
                 continue;
             };
-            if !busy(j) || m <= per {
+            if !busy(j) || !group && m <= per {
                 continue;
             }
             // Whether a child may be split again, by all but its rows.
@@ -896,7 +1093,11 @@ impl<C: Criterion> QuantGrower<'_, C> {
                 Fill::Neither
             } else if j.parent.hist.is_none() {
                 Fill::Both
-            } else if self.way(r, split).left_smaller(j.idx) {
+            } else if if group {
+                split.left[0] <= self.right_sums(&j.parent, split)[0]
+            } else {
+                self.way(r, split).left_smaller(j.idx)
+            } {
                 Fill::Left
             } else {
                 Fill::Right
@@ -907,7 +1108,8 @@ impl<C: Criterion> QuantGrower<'_, C> {
             } else {
                 usize::MAX
             };
-            let cuts = m.div_ceil(per).min(most);
+            // A member of a group may have none of the node's rows.
+            let cuts = m.div_ceil(per).min(most).max(1);
             let own = match fill {
                 Fill::Neither => 0,
                 Fill::Both => 2 * hl,
@@ -915,7 +1117,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
             };
             plans.push(Plan {
                 job: k,
-                len: m.div_ceil(cuts),
+                len: m.div_ceil(cuts).max(1),
                 fill,
                 at: held,
                 held: cuts * own,
@@ -947,6 +1149,10 @@ impl<C: Criterion> QuantGrower<'_, C> {
                 };
                 let way = self.way(r, split);
                 let cuts = j.idx.len().div_ceil(p.len);
+                if cuts == 0 {
+                    mine.fill(0);
+                    continue;
+                }
                 let each = p.held / cuts;
                 for (rows, out) in j.idx.chunks(p.len).zip(j.tmp.chunks_mut(p.len)) {
                     let (hist, after) = std::mem::take(&mut mine).split_at_mut(each);
@@ -994,6 +1200,26 @@ impl<C: Criterion> QuantGrower<'_, C> {
         }
         if plans.is_empty() {
             return Ok(());
+        }
+
+        if group {
+            // Each node's runs into its first, then those across the group.
+            let mut to = 0;
+            for p in &mut plans {
+                let own = match p.fill {
+                    Fill::Neither => continue,
+                    Fill::Both => 2 * hl,
+                    _ => hl,
+                };
+                let (first, rest) = runs[p.at..p.at + p.held].split_at_mut(own);
+                for run in rest.chunks_exact(own) {
+                    first.iter_mut().zip(run).for_each(|(a, b)| *a += b);
+                }
+                runs.copy_within(p.at..p.at + own, to);
+                (p.at, p.held) = (to, own);
+                to += own;
+            }
+            self.shared.sum_whole(&mut runs[..to])?;
         }
 
         // The children, now that their rows are counted.
@@ -1142,15 +1368,22 @@ impl<C: Criterion> QuantGrower<'_, C> {
             runs.par_chunks_mut(hl)
                 .zip(idx.par_chunks(len))
                 .for_each(|(h, rows)| shape.fill(r, rows, h));
-            &runs[..]
+            if self.shared.on() {
+                add_up(&mut hist, runs, hl, 0);
+                &[]
+            } else {
+                &runs[..]
+            }
         } else {
             shape.fill(r, idx, &mut hist);
             &[]
         };
+        self.shared
+            .sum_whole(if self.shared.on() { &mut hist } else { &mut [] })?;
         // Every row is in some bin of the first feature.
         let mut sums = try_vec(self.crit.dim(), 0.0)?;
         let mut tot = [0i64; 2 * MAX_CLASSES];
-        let whole = if cuts > 1 { runs } else { &hist };
+        let whole = if runs.is_empty() { &hist } else { runs };
         for h in whole.chunks_exact(hl) {
             for e in h[..fl].chunks_exact(shape.lanes) {
                 for (t, &v) in tot.iter_mut().zip(e) {
@@ -1364,7 +1597,8 @@ impl<C: Criterion> QuantGrower<'_, C> {
     }
 
     fn splittable(&self, c: &Cand) -> bool {
-        c.depth < self.config.max_depth && c.end - c.start >= 2 && self.worth(&c.sums)
+        let rows = self.shared.on() || c.end - c.start >= 2;
+        c.depth < self.config.max_depth && rows && self.worth(&c.sums)
     }
 
     /// Whether a node of these statistics may be split.

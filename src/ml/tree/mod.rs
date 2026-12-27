@@ -31,6 +31,7 @@ mod grow;
 mod isolation;
 mod linear;
 mod packed;
+mod pairs;
 mod quant;
 mod sampled;
 pub(crate) mod simd;
@@ -95,5 +96,6 @@ pub use decision::{
     MaxFeatures, RandomForestClassifier, RandomForestRegressor,
 };
 pub use group::Group;
+pub(crate) use group::Shared;
 pub use isolation::{FittedIsolationForest, IsolationForest};
 pub use xgboost::{load_xgboost, xgboost_params, XgboostConfig, XgboostEstimator, XgboostModel};

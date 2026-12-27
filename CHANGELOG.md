@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased: networks for rare classes
+
+- `MlpClassifier` chooses its weight decay by how much the classes of the rows
+  tell, not by the number of rows alone. With one row in 300 of the second
+  class, the error on 1,000,000 rows falls by more than a quarter; tables whose classes are
+  spread evenly train as before.
+
+## Unreleased: training across processes and machines
+
+- `TcpGroup` links the members of a `Group` by TCP. A member that dies or
+  stalls ends the training of the others with an error, never a hang.
+- `MlpClassifier::fit_shared` and `MlpRegressor::fit_shared` train the
+  networks for tables on rows that are spread over a group. The networks move
+  from member to member rather than their gradients at every step, so members
+  hardly ever wait for each other.
+- Boosting in a group now grows trees as fast, and as well, as one process
+  does: with whole-number histograms added up a level at a time, a sample of
+  rows for losses other than the squared error, bin edges from all members'
+  rows, the look at pairs of features, and `linear_leaves`.
+- `Group::sum_whole` adds whole numbers; it has a default.
+
+## Unreleased: boosted trees that see pairs of features
+
+- On tables of more than 16,384 rows both boosters now look at pairs of
+  features for the splits near the top of a tree. A feature that only flips
+  the sign of another's effect, or multiplies it, gains nothing when split on
+  alone and used to be found late or by luck. On 1,000,000 rows of such a
+  target the error falls from 0.043 to 0.015, and from 0.10 to 0.008 with
+  linear leaves; two classes that depend on a product go from 0.0021 to
+  0.0005. Training takes up to 0.4 s longer. Trees grown on a GPU or
+  with one tree for all classes don't have this yet.
+
+## Unreleased: faster nearest neighbours
+
+- `KnnClassifier` and `KnnRegressor` rule most rows out by distances in single
+  precision and measure the rest exactly, so answers are the same to the bit:
+  10,000 queries among 100,000 rows of 20 columns take 0.5 s in place of 3.5 s.
+  With up to 8 columns they search a k-d tree.
+
 ## Unreleased: faster and better neural networks for tables
 
 - `MlpClassifier` and `MlpRegressor` are now a few small networks (8 of three

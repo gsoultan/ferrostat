@@ -159,9 +159,9 @@ impl Dense {
         let count = (widths.windows(2)).map(|w| (w[0] + 1) * w[1]).sum();
         let mut params = try_vec(count, 0.0f32)?;
         for (w, &s) in widths.windows(2).zip(&starts) {
-            // Twice PyTorch's: from smaller weights a network takes long to
-            // find products of its inputs.
-            let reach = 2.0 / (w[0] as f64).sqrt();
+            // Three times and twice PyTorch's: from smaller weights a network
+            // takes long to find products of its inputs.
+            let reach = if s == 0 { 3.0 } else { 2.0 } / (w[0] as f64).sqrt();
             for p in &mut params[s..s + (w[0] + 1) * w[1]] {
                 *p = ((2.0 * rng.next_f64() - 1.0) * reach) as f32;
             }
@@ -349,6 +349,29 @@ impl Dense {
                     },
                 );
             });
+    }
+
+    /// How many numbers [`save`](Self::save) writes.
+    pub fn len(&self) -> usize {
+        3 * self.params.len()
+    }
+
+    /// Writes the bits of all that training has changed.
+    pub fn save(&self, to: &mut [i32]) {
+        let all = self.params.iter().chain(&self.first).chain(&self.second);
+        for (t, v) in to.iter_mut().zip(all) {
+            *t = v.to_bits().cast_signed();
+        }
+    }
+
+    /// Goes on from what another network of this shape saved after `steps`
+    /// steps.
+    pub fn load(&mut self, from: &[i32], steps: usize) {
+        let all = (self.params.iter_mut()).chain(&mut self.first);
+        for (v, f) in all.chain(&mut self.second).zip(from) {
+            *v = f32::from_bits(f.cast_unsigned());
+        }
+        self.steps = i32::try_from(steps).unwrap_or(i32::MAX);
     }
 
     #[cfg(test)]

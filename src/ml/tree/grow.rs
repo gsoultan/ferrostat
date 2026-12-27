@@ -35,6 +35,11 @@ pub(crate) trait Criterion: Sync {
     fn ridge(&self) -> Option<Ridge> {
         None
     }
+    /// The ridge that a look at pairs of features scores by; `None` takes
+    /// no look.
+    fn look(&self) -> Option<Ridge> {
+        None
+    }
     /// Whether a child with these statistics is allowed.
     fn valid(&self, s: &[f64]) -> bool;
     /// The leaf's output values.

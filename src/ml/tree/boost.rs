@@ -245,6 +245,12 @@ impl Criterion for BoostCrit<'_> {
             least: self.min_child_weight,
         })
     }
+    fn look(&self) -> Option<Ridge> {
+        Some(Ridge {
+            lambda: self.lambda,
+            least: self.min_child_weight,
+        })
+    }
     /// Gradient over smoothed Hessian, as LightGBM orders categories.
     fn cat_key(&self, s: &[f64], _o: usize) -> f64 {
         s[1] / (s[0] + CAT_SMOOTH)
@@ -622,7 +628,7 @@ macro_rules! boost_setters {
         ///
         /// `usize::MAX` always takes every row, as do `subsample` below 1,
         /// quantile loss, `colsample_bylevel` or `colsample_bynode` below 1,
-        /// more than 32 classes, and training in a group.
+        /// and more than 32 classes.
         pub fn split_rows(mut self, rows: usize) -> Self {
             self.params.split_rows = Some(rows);
             self
@@ -641,7 +647,7 @@ macro_rules! boost_setters {
         /// classes, Poisson, Gamma and Tweedie losses if that is not set.
         ///
         /// Fitting with quantile or absolute-error losses, monotone
-        /// constraints, one tree for all classes, or a group is an error.
+        /// constraints, or one tree for all classes is an error.
         /// The processor grows such trees, whatever the
         /// [`device`](Self::device).
         pub fn linear_leaves(mut self, on: bool) -> Self {
@@ -659,9 +665,11 @@ macro_rules! boost_setters {
         /// numbers) the processor grows the trees as if no GPU was set.
         /// The table must fit in the GPU's memory.
         ///
-        /// A GPU's model predicts as well as the processor's but is not
-        /// the same to the bit: it rounds and draws rows differently. A
-        /// GPU that the system does not have is an error.
+        /// A GPU's model is not the same as the processor's: it rounds and
+        /// draws rows differently, and does not look at pairs of features,
+        /// so where the target depends on products or on one feature
+        /// flipping another's effect it predicts less well. A GPU that the
+        /// system does not have is an error.
         pub fn device(mut self, device: Device) -> Self {
             self.params.device = device;
             self
@@ -860,10 +868,16 @@ impl Booster {
     }
 }
 
-/// Member 0's bin cuts, given to every member: every member must bin alike
-/// for the sums of a bin to be of the same values. A feature has missing
+/// Bins cut where a sample of all members' rows says, the same for every
+/// member, or the sums of a bin would be of different values. A feature has missing
 /// values, and as many categories, as the group's rows have.
-fn shared_bins(x: &Matrix, max_bins: usize, kinds: &Kinds, shared: Shared<'_>) -> Result<Bins> {
+fn shared_bins(
+    x: &Matrix,
+    y: &[f64],
+    max_bins: usize,
+    kinds: &Kinds,
+    shared: Shared<'_>,
+) -> Result<Bins> {
     let mut kinds = kinds.clone();
     let mut miss: Vec<f64> = kinds
         .missing
@@ -877,8 +891,10 @@ fn shared_bins(x: &Matrix, max_bins: usize, kinds: &Kinds, shared: Shared<'_>) -
     for c in kinds.cats.iter_mut().filter(|c| **c > 0) {
         *c = shared.max(*c as usize)?.min(super::bins::MAX_CATEGORIES) as u16;
     }
-    let cuts = Bins::cuts(x, None, max_bins, &kinds)?;
+    let (xs, ys) = shared.sample(x, y, super::bins::CUT_SAMPLE)?;
+    let cuts = Bins::cuts(&xs, Some(&ys), max_bins, &kinds)?;
     let mut lens: Vec<f64> = cuts.iter().map(|c| c.len() as f64).collect();
+    // Another kind of processor may round otherwise.
     shared.broadcast(&mut lens)?;
     let lens: Vec<usize> = lens
         .iter()
@@ -1200,10 +1216,12 @@ fn boost(
         _ => None,
     };
     let k = obj.outputs();
+    // The rows of all members.
+    let total = shared.rows(n)?;
     let mut buf = Vec::new();
     let (bins, base) = if shared.on() {
         (
-            shared_bins(&prep.x, params.max_bins, &prep.kinds, shared)?,
+            shared_bins(&prep.x, y, params.max_bins, &prep.kinds, shared)?,
             shared_base(obj, y, shared)?,
         )
     } else {
@@ -1266,14 +1284,11 @@ fn boost(
         ));
     }
     if params.linear
-        && (multi
-            || shared.on()
-            || matches!(obj, Obj::Quantile(_))
-            || params.monotone.iter().any(|&m| m != 0))
+        && (multi || matches!(obj, Obj::Quantile(_)) || params.monotone.iter().any(|&m| m != 0))
     {
         return Err(StatError::InvalidParameter(
             "linear leaves can't be used with quantile or absolute-error losses, monotone \
-             constraints, one tree for all classes, or a group",
+             constraints, or one tree for all classes",
         ));
     }
     let multi_crit = MultiCrit {
@@ -1307,6 +1322,7 @@ fn boost(
         .unwrap_or(usual)
         .max(leaves.saturating_mul(1024));
     let far = y.iter().any(|y| (y - base[0]).abs() >= MOST);
+    let far = shared.max(usize::from(far))? > 0;
     let simple = n > EXACT_ROWS
         && !far
         && !shared.on()
@@ -1355,16 +1371,13 @@ fn boost(
     }
     // The fast grower takes whole-number statistics; the general one small
     // tables, whose fits it makes exact, and the settings the fast one
-    // leaves, groups' shared sums among them.
-    let mut quant = if n > EXACT_ROWS
-        && !far
-        && !shared.on()
-        && QuantGrower::<BoostCrit<'_>>::takes(&config, pairs)
-    {
-        Some(QuantWork::new(n, pairs)?)
-    } else {
-        None
-    };
+    // leaves.
+    let mut quant =
+        if total > EXACT_ROWS && !far && QuantGrower::<BoostCrit<'_>>::takes(&config, pairs) {
+            Some(QuantWork::new(n, pairs)?)
+        } else {
+            None
+        };
     let grads_len = n
         .checked_mul(2 * pairs)
         .ok_or(StatError::InvalidParameter("allocation too large"))?;
@@ -1374,14 +1387,16 @@ fn boost(
         && sample_rows == n
         && !matches!(obj, Obj::Quantile(_))
         && k <= MAX_OUTPUTS
-        && want < n / 2;
+        && want < total / 2;
+    // This member's part of them.
+    let want = (want as u128 * n as u128 / total.max(1) as u128) as usize;
     let mut rounds = if sampling {
         Some(Rounds::new(n, &base, multi)?)
     } else {
         None
     };
     let mut liner = if params.linear {
-        Some(Liner::new(&prep.x, &bins)?)
+        Some(Liner::new(&prep.x, &bins, shared)?)
     } else {
         None
     };
@@ -1433,7 +1448,8 @@ fn boost(
             for g in 0..k / pairs {
                 r.gather(g)?;
                 let seed = seed.wrapping_add((g as u64) << 24);
-                let fit = if q.load(&bins, &features, Some(&r.rows), &r.drawn, seed)? {
+                let fit = if q.load(&bins, &features, Some(&r.rows), &r.drawn, seed, shared)? {
+                    q.looks.output = g;
                     q.idx.clear();
                     q.idx.extend(0..r.rows.len() as u32);
                     let grown = if multi {
@@ -1442,6 +1458,7 @@ fn boost(
                             crit: &multi_crit,
                             config,
                             leaf_ranges: false,
+                            shared,
                         }
                         .grow(q, &mut importance)?
                     } else {
@@ -1450,18 +1467,21 @@ fn boost(
                             crit: &crit,
                             config,
                             leaf_ranges: false,
+                            shared,
                         }
                         .grow(q, &mut importance)?
                     };
                     let mut tree = grown.tree;
                     if let Some(liner) = &mut liner {
-                        liner.fit(&mut tree, &bins, params.lambda, cap, |i| r.stat(g, i))?;
+                        liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
+                            r.stat(g, i)
+                        })?;
                         tree.scale(params.learning_rate);
                         r.add_lines(g, &tree, &bins, liner);
                         round_trees.push(tree);
                         continue;
                     }
-                    let sums = r.place(g, &tree, &bins)?;
+                    let sums = r.place(g, &tree, &bins, shared)?;
                     for ((s, v), &(lo, hi)) in sums
                         .chunks_exact(2 * pairs)
                         .zip(tree.values.chunks_exact_mut(pairs))
@@ -1493,13 +1513,15 @@ fn boost(
                     )?;
                     if let Some(liner) = &mut liner {
                         let mut tree = tree;
-                        liner.fit(&mut tree, &bins, params.lambda, cap, |i| r.stat(g, i))?;
+                        liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
+                            r.stat(g, i)
+                        })?;
                         tree.scale(params.learning_rate);
                         r.add_lines(g, &tree, &bins, liner);
                         round_trees.push(tree);
                         continue;
                     }
-                    r.place(g, &tree, &bins)?;
+                    r.place(g, &tree, &bins, shared)?;
                     tree
                 };
                 let mut tree = fit;
@@ -1550,9 +1572,10 @@ fn boost(
             let mut quantized = false;
             if let Some(q) = quant.as_mut() {
                 let seed = ((round * k + class) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 16;
-                quantized = q.load(&bins, &features, None, &grads, seed)?;
+                quantized = q.load(&bins, &features, None, &grads, seed, shared)?;
             }
             let tree = if let (true, Some(q)) = (quantized, quant.as_mut()) {
+                q.looks.output = class;
                 q.idx.clear();
                 q.idx.extend_from_slice(&rows);
                 let mut grown = if multi {
@@ -1561,6 +1584,7 @@ fn boost(
                         crit: &multi_crit,
                         config,
                         leaf_ranges: false,
+                        shared,
                     }
                     .grow(q, &mut importance)?
                 } else {
@@ -1569,6 +1593,7 @@ fn boost(
                         crit: &crit,
                         config,
                         leaf_ranges: refit,
+                        shared,
                     }
                     .grow(q, &mut importance)?
                 };
@@ -1581,7 +1606,7 @@ fn boost(
                 }
                 if let Some(liner) = &mut liner {
                     let gr = &grads;
-                    liner.fit(&mut grown.tree, &bins, params.lambda, cap, |i| {
+                    liner.fit(&mut grown.tree, &bins, params.lambda, cap, shared, |i| {
                         [gr[2 * i], gr[2 * i + 1]]
                     })?;
                     grown.tree.scale(params.learning_rate);
@@ -1634,7 +1659,7 @@ fn boost(
                 }
                 if let Some(liner) = &mut liner {
                     let st = &general.stats;
-                    liner.fit(&mut tree, &bins, params.lambda, cap, |i| {
+                    liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
                         [st[2 * i] as f32, st[2 * i + 1] as f32]
                     })?;
                     tree.scale(params.learning_rate);
@@ -1713,7 +1738,8 @@ macro_rules! booster_accessors {
         }
 
         /// Each feature's share of the total split gain; sums to 1 unless
-        /// no split was made.
+        /// no split was made. A split made for the sake of those after it
+        /// counts for what they gain by it.
         pub fn feature_importances(&self) -> &[f64] {
             &self.b.importances
         }
@@ -1726,6 +1752,11 @@ macro_rules! booster_accessors {
 /// score: L1/L2 leaf penalties, minimum split gain, minimum child Hessian,
 /// row and column subsampling, monotone constraints and early stopping, on
 /// histogram (binned) split search.
+///
+/// On more than 16,384 rows the splits near the top of a tree are chosen
+/// with those that would follow them, by a look at pairs of features on a
+/// sample of the rows. That finds a feature that only multiplies another's
+/// effect or flips its sign, which no search one feature at a time sees.
 ///
 /// Leaves of [`Loss::AbsoluteError`] and [`Loss::Quantile`] trees are
 /// refitted to the quantile of their rows' residuals, as scikit-learn does.
@@ -1830,9 +1861,7 @@ impl GradientBoostingRegressor {
     /// Boosts one model together with the other members of `group`, each
     /// from its own share of the rows, as XGBoost and LightGBM train
     /// across machines (see [`Group`]): every member gets the same model,
-    /// the one boosting all the rows at once, with
-    /// [`split_rows`](Self::split_rows) at `usize::MAX`, would give up to
-    /// rounding.
+    /// which is as good as the one from all the rows at once.
     /// Every member must use the same settings and an `rng` seeded alike.
     /// `val` is this member's share of a validation set for early
     /// stopping (all or none of the members give one). Quantile and
@@ -2040,9 +2069,8 @@ impl GradientBoostingClassifier {
 
     /// Boosts one model together with the other members of `group`, each
     /// from its own share of the rows (see [`Group`]): every member gets
-    /// the same model, the one boosting all the rows at once, with
-    /// [`split_rows`](Self::split_rows) at `usize::MAX`, would give up to
-    /// rounding. Every member must use the same settings and an
+    /// the same model, which is as good as the one from all the rows at
+    /// once. Every member must use the same settings and an
     /// `rng` seeded alike. The classes are the group's: labels `0..k`
     /// for the largest label any member holds. `val` is this member's
     /// share of a validation set for early stopping (all or none of the

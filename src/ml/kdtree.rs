@@ -20,7 +20,7 @@ const MAX_DEPTH: usize = 64;
 
 const NONE: u32 = u32::MAX;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct KdNode {
     start: u32,
     end: u32,
@@ -29,7 +29,7 @@ struct KdNode {
 }
 
 /// A k-d tree over `n` points of dimension `d`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct KdTree {
     pub d: usize,
     /// Points in tree order, row-major.
@@ -150,7 +150,7 @@ impl KdTree {
     /// `skip`, as `(reduced distance, row)` pairs in increasing order (ties
     /// by row). Returns how many were found (fewer than `k` only when the
     /// tree holds fewer points). Never allocates.
-    pub fn nearest(&self, q: &[f64], skip: Option<u32>, best: &mut [(f64, u32)]) -> usize {
+    pub fn nearest(&self, q: &[f64], skip: Option<u32>, best: &mut [(f64, usize)]) -> usize {
         let k = best.len();
         if k == 0 {
             return 0;
@@ -174,10 +174,10 @@ impl KdTree {
                     }
                     let dist = self.metric.reduced(q, self.point(p));
                     if found < k {
-                        insert(&mut best[..=found], (dist, row));
+                        insert(&mut best[..=found], (dist, row as usize));
                         found += 1;
-                    } else if (dist, row) < best[k - 1] {
-                        insert(best, (dist, row));
+                    } else if (dist, row as usize) < best[k - 1] {
+                        insert(best, (dist, row as usize));
                     }
                 }
                 continue;
@@ -229,7 +229,7 @@ impl KdTree {
 
 /// Inserts `v` into the sorted slice `s`, dropping its last element.
 #[inline]
-fn insert(s: &mut [(f64, u32)], v: (f64, u32)) {
+fn insert(s: &mut [(f64, usize)], v: (f64, usize)) {
     let mut j = s.len() - 1;
     while j > 0 && v < s[j - 1] {
         s[j] = s[j - 1];

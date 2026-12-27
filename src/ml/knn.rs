@@ -1,9 +1,11 @@
-//! k-nearest-neighbour classification and regression (brute force).
+//! k-nearest-neighbour classification and regression .
 
+use super::kdtree::KdTree;
 use super::{
     argmax, check_finite, check_len, check_out, check_predict, check_train, count_classes, par,
     with_scratch, Predict, PredictProba,
 };
+use crate::engine::wide;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -121,32 +123,277 @@ impl Config {
     }
 }
 
-/// The `k` nearest training rows of a query, kept sorted by distance (ties
-/// by index) in a caller-provided buffer: no allocation per query.
+/// Puts row `j` in its place among the first `filled` of the nearest rows
+/// found so far, sorted by distance with ties by index, if it belongs there.
+/// Rows come in the order of their indices.
 #[inline]
-fn nearest(train: &Matrix, query: &[f64], distance: Distance, best: &mut [(f64, usize)]) {
+fn offer(best: &mut [(f64, usize)], filled: &mut usize, dist: f64, j: usize) {
     let k = best.len();
-    let mut filled = 0;
-    for j in 0..train.rows() {
-        let dist = distance.reduced(query, train.row(j));
-        if filled == k && !(dist < best[k - 1].0) {
-            continue;
+    if *filled == k {
+        if !(dist < best[k - 1].0) {
+            return;
         }
-        // Insertion into the sorted prefix; later indices lose ties.
-        let mut pos = if filled < k { filled } else { k - 1 };
-        while pos > 0 && best[pos - 1].0 > dist {
-            if pos < k {
-                best[pos] = best[pos - 1];
+    } else {
+        *filled += 1;
+    }
+    let mut pos = *filled - 1;
+    while pos > 0 && best[pos - 1].0 > dist {
+        best[pos] = best[pos - 1];
+        pos -= 1;
+    }
+    best[pos] = (dist, j);
+}
+
+/// Rows whose distances from a query are computed together.
+const GROUP: usize = 32;
+
+/// Groups that several queries go through before the next, to stay in cache.
+const GROUPS: usize = 16;
+
+/// Queries that go through them together, at most.
+const QUERIES: usize = 32;
+
+/// Up to this many columns a k-d tree leaves out most rows.
+const TREE_COLS: usize = 8;
+
+/// The training rows in single precision, shifted and scaled into the unit
+/// ball, by groups and in each by column. Distances computed from them say
+/// which rows cannot be among the nearest; the others are measured exactly.
+#[derive(Debug, Clone, PartialEq)]
+struct Flat {
+    shift: Vec<f64>,
+    scale: f64,
+    cols: Vec<[f32; GROUP]>,
+}
+
+impl Flat {
+    fn new(x: &Matrix) -> Result<Self> {
+        let (n, d) = x.shape();
+        let mut shift = super::try_vec(d, 0.0)?;
+        for row in x.as_slice().chunks_exact(d) {
+            for (s, v) in shift.iter_mut().zip(row) {
+                *s += v / n as f64;
             }
-            pos -= 1;
         }
-        best[pos] = (dist, j);
-        if filled < k {
-            filled += 1;
+        let far = (x.as_slice().chunks_exact(d))
+            .map(|r| super::sq_dist(r, &shift))
+            .fold(0.0, f64::max)
+            .sqrt();
+        let scale = if far > 0.0 { 1.0 / far } else { 1.0 };
+        // The places after the last row are never the nearest.
+        let mut cols = super::try_vec(n.div_ceil(GROUP) * d, [f32::INFINITY; GROUP])?;
+        for (j, row) in x.as_slice().chunks_exact(d).enumerate() {
+            for ((c, v), s) in cols[j / GROUP * d..].iter_mut().zip(row).zip(&shift) {
+                c[j % GROUP] = ((v - s) * scale) as f32;
+            }
+        }
+        Ok(Self { shift, scale, cols })
+    }
+
+    /// Whether distances from a query can be told in single precision, for
+    /// which it is written to `to`.
+    fn query(&self, q: &[f64], to: &mut [f32]) -> bool {
+        let mut size = 0.0;
+        for ((t, v), s) in to.iter_mut().zip(q).zip(&self.shift) {
+            let v = (v - s) * self.scale;
+            size += v * v;
+            *t = v as f32;
+        }
+        size < 1e24 && self.scale.is_finite()
+    }
+}
+
+/// The least square of a distance in single precision that a row beyond
+/// `bound`, a square too, can have: a query of size `size` and a row of at most
+/// 1 are each rounded, and so is each sum.
+#[inline]
+fn limit(bound: f64, size: f64, d: usize) -> f32 {
+    let unit = f64::from(f32::EPSILON);
+    let far = bound.sqrt() * (1.0 + (d as f64 + 8.0) * unit) + 2.0 * unit * (size + 1.0);
+    (far * far * (1.0 + 4.0 * unit)) as f32
+}
+
+/// The squares of the distances from `q` to a group's rows, and whether one is
+/// at most `limit`.
+#[inline(always)]
+fn squares(q: &[f32], group: &[[f32; GROUP]], limit: f32) -> ([f32; GROUP], bool) {
+    const HALF: usize = GROUP / 2;
+    let (mut a, mut b) = ([0.0f32; HALF], [0.0f32; HALF]);
+    for (&q, c) in q.iter().zip(group) {
+        for i in 0..HALF {
+            let off = q - c[i];
+            a[i] += off * off;
+        }
+        for i in 0..HALF {
+            let off = q - c[HALF + i];
+            b[i] += off * off;
         }
     }
-    for b in best.iter_mut() {
-        b.0 = distance.finish(b.0);
+    let mut sums = [0.0f32; GROUP];
+    sums[..HALF].copy_from_slice(&a);
+    sums[HALF..].copy_from_slice(&b);
+    let near = sums.iter().fold(0u32, |n, s| n | u32::from(*s <= limit));
+    (sums, near > 0)
+}
+
+/// How the nearest rows are found.
+#[derive(Debug, Clone, PartialEq)]
+enum By {
+    /// By comparing with every row.
+    Rows,
+    Flat(Flat),
+    Tree(KdTree),
+}
+
+/// The training rows, to find those nearest a query.
+#[derive(Debug, Clone, PartialEq)]
+struct Search {
+    x: Matrix,
+    distance: Distance,
+    by: By,
+}
+
+impl Search {
+    fn new(x: &Matrix, distance: Distance) -> Result<Self> {
+        let (n, d) = x.shape();
+        let by = if n < 4 * GROUP {
+            By::Rows
+        } else if d <= TREE_COLS && n < u32::MAX as usize {
+            By::Tree(KdTree::new(x, distance)?)
+        } else if distance == Distance::Euclidean {
+            By::Flat(Flat::new(x)?)
+        } else {
+            By::Rows
+        };
+        Ok(Self {
+            x: x.clone(),
+            distance,
+            by,
+        })
+    }
+
+    /// Writes the rows nearest each of the queries `from..`, as many as
+    /// `best` holds `k` for: distance and index, nearest first.
+    fn nearest<'q>(&self, query: impl Fn(usize) -> &'q [f64], k: usize, best: &mut [(f64, usize)]) {
+        match &self.by {
+            By::Flat(flat) => {
+                for (b, best) in best.chunks_mut(k * QUERIES).enumerate() {
+                    self.through(flat, |i| query(b * QUERIES + i), k, best);
+                }
+            }
+            By::Tree(tree) => {
+                for (i, best) in best.chunks_exact_mut(k).enumerate() {
+                    tree.nearest(query(i), None, best);
+                }
+            }
+            By::Rows => {
+                for (i, best) in best.chunks_exact_mut(k).enumerate() {
+                    self.rows(query(i), best);
+                }
+            }
+        }
+        for b in best {
+            b.0 = self.distance.finish(b.0);
+        }
+    }
+
+    fn rows(&self, q: &[f64], best: &mut [(f64, usize)]) {
+        let mut filled = 0;
+        for j in 0..self.x.rows() {
+            let dist = self.distance.reduced(q, self.x.row(j));
+            offer(best, &mut filled, dist, j);
+        }
+    }
+
+    /// For at most [`QUERIES`] queries.
+    fn through<'q>(
+        &self,
+        flat: &Flat,
+        query: impl Fn(usize) -> &'q [f64],
+        k: usize,
+        best: &mut [(f64, usize)],
+    ) {
+        const COLS: usize = 64;
+        let (n, d) = self.x.shape();
+        let count = best.len() / k;
+        let mut small = [0.0f32; QUERIES * COLS];
+        let mut large = Vec::new();
+        let qs = if d <= COLS {
+            &mut small[..count * d]
+        } else {
+            large.resize(count * d, 0.0f32);
+            &mut large[..]
+        };
+        let mut sizes = [0.0f64; QUERIES];
+        let mut filled = [0usize; QUERIES];
+        for (i, (q, best)) in (qs.chunks_exact_mut(d))
+            .zip(best.chunks_exact_mut(k))
+            .enumerate()
+        {
+            if flat.query(query(i), q) {
+                sizes[i] = q.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt();
+            } else {
+                sizes[i] = f64::INFINITY;
+                self.rows(query(i), best);
+            }
+        }
+        for (p, part) in flat.cols.chunks(GROUPS * d).enumerate() {
+            for (i, (q, best)) in (qs.chunks_exact(d))
+                .zip(best.chunks_exact_mut(k))
+                .enumerate()
+            {
+                let size = sizes[i];
+                if size == f64::INFINITY {
+                    continue;
+                }
+                let row = query(i);
+                let filled = &mut filled[i];
+                let square = flat.scale * flat.scale;
+                wide(
+                    #[inline(always)]
+                    || {
+                        let mut most = if *filled < k {
+                            f32::MAX
+                        } else {
+                            limit(best[k - 1].0 * square, size, d)
+                        };
+                        for (g, group) in part.chunks_exact(d).enumerate() {
+                            let (sums, near) = squares(q, group, most);
+                            if !near {
+                                continue;
+                            }
+                            let from = (p * GROUPS + g) * GROUP;
+                            for (j, &s) in (from..n).zip(&sums) {
+                                if s <= most {
+                                    let dist = super::sq_dist(row, self.x.row(j));
+                                    offer(best, filled, dist, j);
+                                    if *filled == k {
+                                        most = limit(best[k - 1].0 * square, size, d);
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Queries to search for at a time so that `k` rows for each fit
+/// [`with_places`]'s stack.
+fn at_once(k: usize) -> usize {
+    (PLACES / k).clamp(1, QUERIES)
+}
+
+const PLACES: usize = 1024;
+
+/// Runs `f` with room for `n` found rows, on the stack if they fit.
+fn with_places<R>(n: usize, f: impl FnOnce(&mut [(f64, usize)]) -> R) -> Result<R> {
+    if n <= PLACES {
+        Ok(f(&mut [(0.0, 0); PLACES][..n]))
+    } else {
+        Ok(f(&mut super::try_vec(n, (0.0, 0))?))
     }
 }
 
@@ -219,8 +466,9 @@ macro_rules! builder {
 /// k-nearest-neighbour classifier: the weighted share of each class among
 /// the `k` training rows nearest a query.
 ///
-/// Fitting keeps a copy of the training rows; each query compares with all
-/// of them in `O(n·d)` time. Prediction allocates nothing for `k` and the
+/// Fitting keeps a copy of the training rows. With up to 8 columns a query
+/// searches a k-d tree of them; with more it compares with all, in `O(n·d)`
+/// time. Prediction allocates nothing for `k` and the
 /// class count up to 64.
 ///
 /// ```
@@ -246,7 +494,7 @@ impl KnnClassifier {
         let n_classes = count_classes(y)?;
         Ok(FittedKnnClassifier {
             config: self.config,
-            x: x.clone(),
+            search: Search::new(x, self.config.distance)?,
             y: y.to_vec(),
             n_classes,
         })
@@ -257,7 +505,7 @@ impl KnnClassifier {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedKnnClassifier {
     config: Config,
-    x: Matrix,
+    search: Search,
     y: Vec<usize>,
     n_classes: usize,
 }
@@ -266,15 +514,14 @@ impl FittedKnnClassifier {
     /// The `k` nearest training rows of `query` as `(distance, row index)`,
     /// nearest first, written into `out` (length `k`). Never allocates.
     pub fn kneighbors(&self, query: &[f64], out: &mut [(f64, usize)]) -> Result<()> {
-        check_len(self.x.cols(), query.len())?;
+        check_len(self.search.x.cols(), query.len())?;
         check_len(self.config.k, out.len())?;
         check_finite(query)?;
-        nearest(&self.x, query, self.config.distance, out);
+        (self.search).nearest(|_| query, self.config.k, out);
         Ok(())
     }
 
-    fn votes(&self, row: &[f64], best: &mut [(f64, usize)], weights: &mut [f64], out: &mut [f64]) {
-        nearest(&self.x, row, self.config.distance, best);
+    fn votes(&self, best: &[(f64, usize)], weights: &mut [f64], out: &mut [f64]) {
         let total = neighbour_weights(best, self.config.weights, weights);
         out.iter_mut().for_each(|v| *v = 0.0);
         for (b, w) in best.iter().zip(weights.iter()) {
@@ -285,29 +532,61 @@ impl FittedKnnClassifier {
     }
 }
 
+/// Calls `each` with the parts of `out`, of `width` for each row of `x`, and
+/// the nearest rows found for it.
+fn search_all<T: Send>(
+    search: &Search,
+    k: usize,
+    x: &Matrix,
+    out: &mut [T],
+    width: usize,
+    each: impl Fn(&mut [T], &[(f64, usize)], &mut [f64]) + Sync,
+) -> Result<()> {
+    check_predict(x, search.x.cols())?;
+    let failed = AtomicBool::new(false);
+    let work = search.x.rows() * search.x.cols();
+    par::rows(out, width, work, |first, block| {
+        let q = at_once(k);
+        let r = with_places(q * k, |best| {
+            with_scratch(k, 0.0, |weights| {
+                for (b, outs) in block.chunks_mut(q * width).enumerate() {
+                    let best = &mut best[..outs.len() / width * k];
+                    search.nearest(|i| x.row(first + b * q + i), k, best);
+                    for (o, best) in outs.chunks_exact_mut(width).zip(best.chunks_exact(k)) {
+                        each(o, best, weights);
+                    }
+                }
+            })
+        });
+        if !matches!(r, Ok(Ok(()))) {
+            failed.store(true, Ordering::Relaxed);
+        }
+    });
+    alloc_result(failed)
+}
+
 impl Predict for FittedKnnClassifier {
     type Output = usize;
 
     fn predict_into(&self, x: &Matrix, out: &mut [usize]) -> Result<()> {
-        check_predict(x, self.x.cols())?;
         check_len(x.rows(), out.len())?;
-        let k = self.config.k;
         let failed = AtomicBool::new(false);
-        par::rows(out, 1, self.x.rows() * self.x.cols(), |first, block| {
-            let r = with_scratch(k, (0.0, 0), |best| {
-                with_scratch(k, 0.0, |weights| {
-                    with_scratch(self.n_classes, 0.0, |votes| {
-                        for (j, o) in block.iter_mut().enumerate() {
-                            self.votes(x.row(first + j), best, weights, votes);
-                            *o = argmax(votes);
-                        }
-                    })
-                })
-            });
-            if !matches!(r, Ok(Ok(Ok(())))) {
-                failed.store(true, Ordering::Relaxed);
-            }
-        });
+        search_all(
+            &self.search,
+            self.config.k,
+            x,
+            out,
+            1,
+            |o, best, weights| {
+                let r = with_scratch(self.n_classes, 0.0, |votes| {
+                    self.votes(best, weights, votes);
+                    o.fill(argmax(votes));
+                });
+                if r.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+            },
+        )?;
         alloc_result(failed)
     }
 }
@@ -318,29 +597,16 @@ impl PredictProba for FittedKnnClassifier {
     }
 
     fn predict_proba_into(&self, x: &Matrix, out: &mut Matrix) -> Result<()> {
-        check_predict(x, self.x.cols())?;
         check_out(out, x.rows(), self.n_classes)?;
-        let k = self.config.k;
-        let classes = self.n_classes;
-        let failed = AtomicBool::new(false);
-        par::rows(
-            out.as_mut_slice(),
-            classes,
-            self.x.rows() * self.x.cols(),
-            |first, block| {
-                let r = with_scratch(k, (0.0, 0), |best| {
-                    with_scratch(k, 0.0, |weights| {
-                        for (j, row) in block.chunks_exact_mut(classes).enumerate() {
-                            self.votes(x.row(first + j), best, weights, row);
-                        }
-                    })
-                });
-                if !matches!(r, Ok(Ok(()))) {
-                    failed.store(true, Ordering::Relaxed);
-                }
-            },
-        );
-        alloc_result(failed)
+        let out = out.as_mut_slice();
+        search_all(
+            &self.search,
+            self.config.k,
+            x,
+            out,
+            self.n_classes,
+            |o, best, weights| self.votes(best, weights, o),
+        )
     }
 }
 
@@ -361,7 +627,7 @@ impl KnnRegressor {
         self.config.check(x.rows())?;
         Ok(FittedKnnRegressor {
             config: self.config,
-            x: x.clone(),
+            search: Search::new(x, self.config.distance)?,
             y: y.to_vec(),
         })
     }
@@ -371,7 +637,7 @@ impl KnnRegressor {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedKnnRegressor {
     config: Config,
-    x: Matrix,
+    search: Search,
     y: Vec<f64>,
 }
 
@@ -379,28 +645,66 @@ impl Predict for FittedKnnRegressor {
     type Output = f64;
 
     fn predict_into(&self, x: &Matrix, out: &mut [f64]) -> Result<()> {
-        check_predict(x, self.x.cols())?;
         check_len(x.rows(), out.len())?;
-        let k = self.config.k;
-        let failed = AtomicBool::new(false);
-        par::rows(out, 1, self.x.rows() * self.x.cols(), |first, block| {
-            let r = with_scratch(k, (0.0, 0), |best| {
-                with_scratch(k, 0.0, |weights| {
-                    for (j, o) in block.iter_mut().enumerate() {
-                        nearest(&self.x, x.row(first + j), self.config.distance, best);
-                        let total = neighbour_weights(best, self.config.weights, weights);
-                        let mut sum = 0.0;
-                        for (b, w) in best.iter().zip(weights.iter()) {
-                            sum += w * self.y[b.1];
-                        }
-                        *o = sum / total;
-                    }
-                })
-            });
-            if !matches!(r, Ok(Ok(()))) {
-                failed.store(true, Ordering::Relaxed);
+        search_all(
+            &self.search,
+            self.config.k,
+            x,
+            out,
+            1,
+            |o, best, weights| {
+                let total = neighbour_weights(best, self.config.weights, weights);
+                let sum: f64 = (best.iter().zip(weights.iter()))
+                    .map(|(b, w)| w * self.y[b.1])
+                    .sum();
+                o.fill(sum / total);
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::random::Rng;
+
+    /// Every way to search finds the same rows as comparing with all.
+    #[test]
+    fn searches_agree() {
+        let mut r = Rng::seed_from_u64(3);
+        for (n, d, size) in [
+            (3000, 20, 1.0),
+            (700, 70, 1e150),
+            (700, 9, 1e-170),
+            (3000, 3, 1.0),
+        ] {
+            for even in [false, true] {
+                let mut draw = |n: usize, about: f64| {
+                    let v = (0..n * d).map(|_| {
+                        let v = r.standard_normal();
+                        // Whole numbers have ties, and far from 0 little is
+                        // left of them in single precision.
+                        size * (about + if even { v.round() } else { v })
+                    });
+                    Matrix::from_vec(n, d, v.collect()).unwrap()
+                };
+                let (x, mut q) = (draw(n, 1e6), draw(100, 1e6));
+                q.row_mut(0).fill(size * 1e40);
+                q.row_mut(1).copy_from_slice(x.row(5));
+                let fast = Search::new(&x, Distance::Euclidean).unwrap();
+                assert!(fast.by != By::Rows);
+                let slow = Search {
+                    by: By::Rows,
+                    ..fast.clone()
+                };
+                for k in [1, 17, 100] {
+                    let mut a = vec![(0.0, 0); 100 * k];
+                    let mut b = a.clone();
+                    fast.nearest(|i| q.row(i), k, &mut a);
+                    slow.nearest(|i| q.row(i), k, &mut b);
+                    assert_eq!(a, b, "{n}x{d} {even} {k}");
+                }
             }
-        });
-        alloc_result(failed)
+        }
     }
 }

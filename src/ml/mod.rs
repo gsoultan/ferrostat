@@ -45,6 +45,9 @@
 //! | [`LinearSvc`] | linear SVM (dual coordinate descent) | `LinearSVC` |
 //! | [`MlpClassifier`], [`MlpRegressor`] | neural network for tables | `MLPClassifier`, `MLPRegressor` |
 //!
+//! Boosted trees and the networks for tables can train across processes and
+//! machines, linked by a [`TcpGroup`] or any other [`Group`].
+//!
 //! Trees grow on histograms of binned features; see the tree types' docs for
 //! the details.
 
@@ -64,6 +67,7 @@ mod naive_bayes;
 pub(crate) mod par;
 mod pca;
 mod svm;
+mod tcp;
 mod tree;
 
 pub use agglomerative::{AgglomerativeClustering, FittedAgglomerative, Linkage, Merge};
@@ -86,6 +90,7 @@ pub use svm::{
     FittedLinearSvc, FittedSvc, FittedSvr, Gamma, Kernel, LinearSvc, LinearSvcSolver, Svc, SvcLoss,
     Svr,
 };
+pub use tcp::TcpGroup;
 pub use tree::{
     load_xgboost, xgboost_params, Category, ClassCriterion, DecisionTreeClassifier,
     DecisionTreeRegressor, FittedDecisionTreeClassifier, FittedDecisionTreeRegressor,

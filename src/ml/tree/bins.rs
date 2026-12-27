@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const ROWS: usize = 512;
 
 /// Rows used to place the cuts; larger tables are sampled evenly.
-const CUT_SAMPLE: usize = 200_000;
+pub(super) const CUT_SAMPLE: usize = 200_000;
 
 /// The most categories a categorical feature may have: codes `0..=254`,
 /// so that with a code for missing values every code fits in a byte.

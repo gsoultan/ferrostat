@@ -1744,3 +1744,38 @@ fn steps_that_leave_one_class_far_behind_are_kept_short() {
         assert!(short < 0.9 * free, "lines {lines}: {short}, not {free}");
     }
 }
+
+#[test]
+fn boosting_finds_a_feature_that_only_flips_others() {
+    // Column 4's sign picks which of two columns counts, so that splitting
+    // on it gains nothing by itself.
+    let table = |n: usize, seed: u64, holes: bool| {
+        let mut rng = Rng::seed_from_u64(seed);
+        let mut x: Vec<f64> = (0..n * 8).map(|_| rng.standard_normal()).collect();
+        let mut y = Vec::new();
+        for (i, r) in x.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            y.push(r[0] + if r[4] > 0.0 { r[2] } else { -r[6] });
+            // The column that shows by itself, and one that means nothing.
+            if holes && i % 50 == 0 {
+                (r[0], r[7]) = (f64::NAN, f64::NAN);
+            }
+        }
+        (Matrix::from_vec(n, 8, x).unwrap(), y)
+    };
+    for (holes, lines, most) in [
+        (false, false, 0.05),
+        (false, true, 0.01),
+        (true, true, 0.05),
+    ] {
+        let ((x, y), (xt, yt)) = (table(40_000, 1, holes), table(5_000, 2, holes));
+        let m = GradientBoostingRegressor::new(50)
+            .max_depth(4)
+            .linear_leaves(lines)
+            .fit(&x, &y, &mut Rng::seed_from_u64(0))
+            .unwrap();
+        let error = squares(&m.predict(&xt).unwrap(), &yt);
+        assert!(error < most, "lines {lines}, holes {holes}: {error}");
+        let share = m.feature_importances();
+        assert!(share[4] > 5.0 * share[5], "{share:?}");
+    }
+}
