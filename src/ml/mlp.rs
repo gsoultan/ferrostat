@@ -123,7 +123,7 @@ macro_rules! setters {
             }
 
             /// Decoupled weight decay. Unset, it is 0.2 for few rows and falls
-            /// to 0.006 for a million: `0.2 / (1 + rows / 30000)`.
+            /// to 0.011 for a million: `0.2 / (1 + rows / 60000)`.
             pub fn weight_decay(mut self, wd: f64) -> Self {
                 self.config.weight_decay = Some(wd);
                 self
@@ -144,7 +144,8 @@ macro_rules! setters {
             }
 
             /// The share of the rows that each network holds back, other rows
-            /// for each, to choose the epoch it keeps. Unset, it is a tenth
+            /// for each, to choose the epoch it keeps: the last, unless an earlier
+            /// one was better by more than chance. Unset, it is a tenth
             /// but at most 10,000 rows. With 0 the last epoch is kept.
             pub fn validation_fraction(mut self, f: f64) -> Self {
                 self.config.validation = Some(f);
@@ -163,8 +164,8 @@ macro_rules! setters {
 /// [`validation_fraction`](Self::validation_fraction) of the rows with
 /// softmax cross-entropy, its weights moved by Muon and its last layer by
 /// AdamW, at a rate that rises and then falls to nothing over
-/// [`max_epochs`](Self::max_epochs). The epoch with the lowest loss on the
-/// rows held back is kept.
+/// [`max_epochs`](Self::max_epochs). The last epoch is kept, unless an
+/// earlier one did better on the rows held back by more than chance.
 ///
 /// ```
 /// use ferrostat::linalg::Matrix;
@@ -533,7 +534,7 @@ fn train(c: &Config, x: &Matrix, target: Target<'_>, out: usize, rng: &mut Rng) 
         batch,
         epochs,
         rate: c.learning_rate,
-        decay: (c.weight_decay).unwrap_or(0.2 / (1.0 + n as f64 / 30_000.0)),
+        decay: (c.weight_decay).unwrap_or(0.2 / (1.0 + n as f64 / 60_000.0)),
     };
     // Each network draws from its own stream, so that they can train side by
     // side.
@@ -564,6 +565,19 @@ fn train(c: &Config, x: &Matrix, target: Target<'_>, out: usize, rng: &mut Rng) 
         epochs,
         lanes: Mutex::new(lanes),
     })
+}
+
+/// Whether an epoch with the losses `now` is to be kept rather than one with
+/// those `then`. The last epoch, at the end of the learning rate's fall, is
+/// kept unless it is worse by more than chance would make it.
+fn better(now: &[f64], then: &[f64], last: bool) -> bool {
+    let n = now.len() as f64;
+    let mean = now.iter().zip(then).map(|(a, b)| a - b).sum::<f64>() / n;
+    if !last || now.len() < 2 || !mean.is_finite() {
+        return mean < 0.0;
+    }
+    let square = (now.iter().zip(then)).map(|(a, b)| (a - b - mean) * (a - b - mean));
+    mean < 2.0 * (square.sum::<f64>() / (n - 1.0) / n).sqrt()
 }
 
 /// What all networks of a model train on, and how.
@@ -611,7 +625,12 @@ impl Task<'_> {
             params: Vec::new(),
             kept: 0,
         };
-        let (mut least, mut at) = (f64::INFINITY, 0);
+        // The loss on each of about ten parts of the rows held back, now and in
+        // the epoch kept.
+        let part = self.held.div_ceil(10).clamp(1, self.batch);
+        let mut now = try_vec(self.held.div_ceil(part), 0.0f64)?;
+        let mut then = try_vec(now.len(), f64::INFINITY)?;
+        let mut at = 0;
         for epoch in 1..=self.epochs {
             rng.shuffle(fit);
             for rows in fit.chunks(self.batch) {
@@ -622,17 +641,17 @@ impl Task<'_> {
                 net.step(rows.len(), rate, self.decay)?;
                 at += 1;
             }
-            let mut loss = 0.0;
-            for rows in held.chunks(self.batch) {
+            for (loss, rows) in now.iter_mut().zip(held.chunks(part)) {
                 let fill =
                     |i: usize, o: &mut [f32]| o.copy_from_slice(&self.xs[rows[i] * d..][..d]);
-                loss += goal(rows, &mut |g| net.loss(rows.len(), g, fill))? * rows.len() as f64;
+                *loss = goal(rows, &mut |g| net.loss(rows.len(), g, fill))? * rows.len() as f64;
             }
             if net.params.iter().any(|p| !p.is_finite()) {
                 break;
             }
-            if loss < least || (held.is_empty() && epoch == self.epochs) {
-                least = loss;
+            let last = epoch == self.epochs;
+            if better(&now, &then, last) || (held.is_empty() && last) {
+                then.copy_from_slice(&now);
                 best.kept = epoch;
                 best.params.clone_from(&net.params);
             }

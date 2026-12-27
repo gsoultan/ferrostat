@@ -173,7 +173,12 @@ func trainNetwork(ctx context.Context, t table) (tabular.Model, error) {
 
 func main() {
 	if len(os.Args) < 2 {
-		check(fmt.Errorf("bench DIR [REPEATS]"))
+		check(fmt.Errorf("bench DIR [REPEATS] | bench classify DIR [MODEL ...]"))
+	}
+	ctx := context.Background()
+	if os.Args[1] == "classify" && len(os.Args) > 2 {
+		classify(ctx, os.Args[2], os.Args[3:])
+		return
 	}
 	repeats := 3
 	if len(os.Args) > 2 {
@@ -181,7 +186,6 @@ func main() {
 		check(err)
 		repeats = n
 	}
-	ctx := context.Background()
 	for _, name := range []string{"friedman", "additive", "interaction", "steps", "heavy_noise",
 		"counts", "two_classes", "rare_class", "three_classes"} {
 		t := read(os.Args[1] + "/" + name + ".bin")
