@@ -9,7 +9,11 @@
   as before. The line keeps only what predicts rows it wasn't fitted on better
   than steps do, so targets that jump lose nothing. Boosters that can't have
   lines (absolute error, quantiles, monotone constraints, one tree for all
-  classes, trees grown on a GPU) train as before.
+  classes) train as before.
+- With a GPU the processor grows the first 10 trees, with lines, and the GPU
+  goes on from what they predict. It also looks at pairs of features now, as
+  the processor does. Its errors, up to 6 times the processor's before, are
+  now close to them.
 - Importances count what the first line gains.
 - Lines take the values themselves where a bin is wide, as at the ends of a
   feature, not its mean. Errors with heavy noise fall by almost a half, and

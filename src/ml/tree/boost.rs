@@ -402,7 +402,8 @@ const CAP: f64 = 3.0;
 /// noise and corners, for which plain leaves do as well in less time.
 const LINED: [f64; 2] = [3.0, 2.0];
 
-/// The same before a GPU goes on.
+/// The same before a GPU goes on, whose trees have none. The first few lines
+/// do most of the good.
 const HANDED: f64 = 1.0;
 
 /// The line over all rows that each output's scores start with. Where whole
@@ -748,8 +749,9 @@ macro_rules! boost_setters {
         /// Quantile and absolute-error losses, monotone constraints and one
         /// tree for all classes leave no room for lines: `true` is an error
         /// with them. Lines are for the processor: `true` grows trees there
-        /// whatever the [`device`](Self::device), and trees for a GPU have
-        /// none unless asked for.
+        /// whatever the [`device`](Self::device), and a GPU goes on from
+        /// fewer trees with lines (those of the first 10 rounds at a learning
+        /// rate of 0.1).
         pub fn linear_leaves(mut self, on: bool) -> Self {
             self.params.linear = Some(on);
             self
@@ -766,12 +768,12 @@ macro_rules! boost_setters {
         /// numbers) the processor grows the trees as if no GPU was set.
         /// The table must fit in the GPU's memory.
         ///
-        /// A GPU's model is not the same as the processor's: it rounds and
-        /// draws rows differently, has no lines in its leaves and does not
-        /// look at pairs of features, so where the target changes smoothly,
-        /// depends on products or on one feature flipping another's effect
-        /// it predicts less well. A GPU that the
-        /// system does not have is an error.
+        /// The processor grows the first trees, which have lines in their
+        /// leaves (see [`linear_leaves`](Self::linear_leaves)), and the GPU
+        /// goes on from what they predict. The model is not the same as the
+        /// processor's, for a GPU rounds and draws rows differently and
+        /// fewer trees have lines, but predicts about as well. A GPU that
+        /// the system does not have is an error.
         pub fn device(mut self, device: Device) -> Self {
             self.params.device = device;
             self
