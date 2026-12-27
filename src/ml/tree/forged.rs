@@ -39,11 +39,11 @@ pub(super) struct Task<'a> {
 impl Task<'_> {
     /// Whether a device can grow it.
     pub fn fits(&self) -> bool {
-        self.plan().is_some()
+        self.plan(&[]).is_some()
     }
 
     /// What the device is to grow, if it can.
-    fn plan(&self) -> Option<TreePlan> {
+    fn plan(&self, importance: &[f64]) -> Option<TreePlan> {
         let grad = match self.obj {
             Obj::Squared => Grad::Squared,
             Obj::Logistic(w) => Grad::Logistic(w as f32),
@@ -54,6 +54,10 @@ impl Task<'_> {
             Obj::Softmax(_) | Obj::Quantile(_) => return None,
         };
         let [lambda, alpha, max_delta, min_child_weight] = self.crit.map(|v| v as f32);
+        let varies = |&f: &usize| !self.bins.cuts[f].is_empty() || self.bins.kinds.missing[f];
+        let mut order: Vec<usize> = (0..self.bins.d).filter(varies).collect();
+        let gain = |f: usize| importance.get(f).copied().unwrap_or(0.0);
+        order.sort_by(|&a, &b| gain(b).total_cmp(&gain(a)));
         let plan = TreePlan {
             rows: self.bins.n,
             features: self.bins.d,
@@ -68,6 +72,7 @@ impl Task<'_> {
             min_child_weight,
             min_gain: self.min_gain as f32,
             learning_rate: self.learning_rate as f32,
+            order,
         };
         (self.depth <= MAX_DEPTH && plan.fits()).then_some(plan)
     }
@@ -85,7 +90,7 @@ impl Task<'_> {
         importance: &mut [f64],
         mut stops: impl FnMut(usize, &[Tree]) -> Result<bool>,
     ) -> Result<Option<Vec<Tree>>> {
-        let Some(plan) = self.plan() else {
+        let Some(plan) = self.plan(importance) else {
             return Ok(None);
         };
         let (n, k) = (self.bins.n, self.k);

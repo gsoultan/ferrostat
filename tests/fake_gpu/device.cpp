@@ -88,6 +88,7 @@ template <class... A> void call_(void (*f)(A...), void **a) { call_(f, a, typena
 const char *const METAL = R"(
 typedef unsigned uint; typedef unsigned short ushort; typedef unsigned char uchar;
 #define kernel extern "C"
+#define thread
 #define device
 #define constant const
 #define threadgroup static
