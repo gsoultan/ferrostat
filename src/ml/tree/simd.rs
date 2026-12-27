@@ -35,6 +35,33 @@ pub(crate) fn wide<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Calls `f` as [`wide`] does, and tells it whether the CPU multiplies and
+/// adds in one instruction, which `mul_add` then compiles to.
+#[inline]
+pub(crate) fn fused<R>(f: impl FnOnce(bool) -> R) -> R {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
+        fn avx512<R>(f: impl FnOnce(bool) -> R) -> R {
+            f(true)
+        }
+        #[target_feature(enable = "avx2,fma")]
+        fn avx2<R>(f: impl FnOnce(bool) -> R) -> R {
+            f(true)
+        }
+        use std::arch::is_x86_feature_detected as has;
+        if has!("fma") && has!("avx512f") && has!("avx512vl") {
+            // SAFETY: the CPU has the features.
+            return unsafe { avx512(f) };
+        }
+        if has!("fma") && has!("avx2") {
+            // SAFETY: the CPU has the features.
+            return unsafe { avx2(f) };
+        }
+    }
+    f(cfg!(target_arch = "aarch64"))
+}
+
 /// Asks the CPU to start loading the cache line holding `v`, a row about
 /// to be read: row indices after a split jump about memory, and a load
 /// started a few rows early overlaps its wait with the work on the rows

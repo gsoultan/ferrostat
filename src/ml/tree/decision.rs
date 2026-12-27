@@ -4,11 +4,11 @@ use super::bins::Bins;
 use super::category::{check_tree_predict, check_tree_rows, prepare, tag_widths, Category};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Tree};
 use super::packed::{self, Amounts, Classes, PackedGrower, Target};
+use super::walk::{each_leaf, with_block};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{
-    argmax, check_finite, check_len, check_out, count_classes, par, try_vec, with_scratch, Predict,
-    PredictProba,
+    argmax, check_finite, check_len, check_out, count_classes, par, try_vec, Predict, PredictProba,
 };
 use crate::random::Rng;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -512,37 +512,47 @@ fn reg_stats(y: &[f64]) -> Result<(Vec<f64>, f64)> {
 /// Averages the leaf values of `trees` for each row of `x` into `out`
 /// (`width` values per row).
 fn predict_mean(trees: &[Tree], x: &Matrix, width: usize, out: &mut [f64]) {
-    let scale = 1.0 / trees.len().max(1) as f64;
     par::rows(out, width, trees.len() * 16, |first, block| {
-        for (j, o) in block.chunks_exact_mut(width).enumerate() {
-            let row = x.row(first + j);
-            o.iter_mut().for_each(|v| *v = 0.0);
-            for t in trees {
-                for (a, v) in o.iter_mut().zip(t.predict(row)) {
-                    *a += v;
-                }
+        mean_rows(trees, x, width, first, block);
+    });
+}
+
+/// Those of the rows from `first` on.
+fn mean_rows(trees: &[Tree], x: &Matrix, width: usize, first: usize, out: &mut [f64]) {
+    out.fill(0.0);
+    let to = first + out.len() / width.max(1);
+    each_leaf(trees, x, first, to, |t, at, leaves| {
+        let tree = &trees[t];
+        let out = &mut out[(at - first) * width..];
+        if let [_] = tree.values(0) {
+            for (o, &l) in out.iter_mut().zip(leaves) {
+                *o += tree.values[l as usize];
             }
-            if trees.len() > 1 {
-                o.iter_mut().for_each(|v| *v *= scale);
+            return;
+        }
+        for (o, &l) in out.chunks_exact_mut(width).zip(leaves) {
+            for (a, v) in o.iter_mut().zip(tree.values(l as usize)) {
+                *a += v;
             }
         }
     });
+    if trees.len() > 1 {
+        let scale = 1.0 / trees.len() as f64;
+        out.iter_mut().for_each(|v| *v *= scale);
+    }
 }
 
 fn predict_class(trees: &[Tree], k: usize, x: &Matrix, out: &mut [usize]) -> Result<()> {
     let failed = AtomicBool::new(false);
-    let scale = 1.0 / trees.len().max(1) as f64;
     par::rows(out, 1, trees.len() * 16, |first, block| {
-        let done = with_scratch(k, 0.0, |p| {
-            for (j, o) in block.iter_mut().enumerate() {
-                let row = x.row(first + j);
-                p.iter_mut().for_each(|v| *v = 0.0);
-                for t in trees {
-                    for (a, v) in p.iter_mut().zip(t.predict(row)) {
-                        *a += v * scale;
-                    }
+        let done = with_block(k, |p| {
+            let rows = p.len() / k;
+            for (b, out) in block.chunks_mut(rows).enumerate() {
+                let p = &mut p[..out.len() * k];
+                mean_rows(trees, x, k, first + b * rows, p);
+                for (o, p) in out.iter_mut().zip(p.chunks_exact(k)) {
+                    *o = argmax(p);
                 }
-                *o = argmax(p);
             }
         });
         if done.is_err() {
@@ -579,9 +589,10 @@ macro_rules! impl_classifier {
                 let scale = 1.0 / self.trees().len() as f64;
                 for t in self.trees() {
                     for (a, v) in out.iter_mut().zip(t.predict(row)) {
-                        *a += v * scale;
+                        *a += v;
                     }
                 }
+                out.iter_mut().for_each(|v| *v *= scale);
                 Ok(())
             }
         }
@@ -628,7 +639,7 @@ macro_rules! impl_regressor {
                 check_len(self.n_features, row.len())?;
                 check_tree_rows(row)?;
                 let s: f64 = self.trees().iter().map(|t| t.predict(row)[0]).sum();
-                Ok(s / self.trees().len() as f64)
+                Ok(s * (1.0 / self.trees().len() as f64))
             }
         }
 

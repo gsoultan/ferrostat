@@ -5,6 +5,7 @@
 use super::bins::{midpoint, Bins};
 use super::group::Shared;
 use super::linear::Lines;
+use super::walk::Steps;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{par, try_vec, with_scratch};
@@ -200,6 +201,8 @@ pub(crate) struct Tree {
     /// No category split and no node sending missing values left, so the
     /// walk is one compare a node.
     pub plain: bool,
+    /// The nodes for walking many rows at once.
+    pub walk: Steps,
     /// Lines that the leaves of width 1 add to their values.
     pub lines: Option<Lines>,
 }
@@ -208,12 +211,14 @@ impl Tree {
     /// A tree from its parts.
     pub fn new(nodes: Vec<Node>, values: Vec<f64>, width: usize, sets: Vec<CatSet>) -> Self {
         let plain = sets.is_empty() && nodes.iter().all(|n| n.feature == LEAF || !n.miss_left);
+        let walk = Steps::new(&nodes);
         Self {
             nodes,
             values,
             width,
             sets,
             plain,
+            walk,
             lines: None,
         }
     }

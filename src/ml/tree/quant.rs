@@ -303,6 +303,12 @@ impl Shape {
     }
 }
 
+/// A Hessian and a gradient as one number, the Hessian below.
+#[inline(always)]
+fn one(slot: &[i32]) -> u64 {
+    u64::from(slot[0].cast_unsigned()) | u64::from(slot[1].cast_unsigned()) << 32
+}
+
 /// The histogram of `rows`: `S` slots a feature, `L` integers a slot, the
 /// first `R` in use.
 fn fill<const S: usize, const R: usize, const L: usize>(
@@ -333,6 +339,18 @@ fn fill<const S: usize, const R: usize, const L: usize>(
                     .zip(rec[r.at..r.at + 2 * R].as_chunks::<2>().0)
                 {
                     *a = i32::from(i16::from_le_bytes(*b));
+                }
+                if L == 2 {
+                    // Both at once: a Hessian is never negative and the sum
+                    // of a slot's fits 31 bits, so nothing carries over.
+                    let add = one(&add[..2]);
+                    for (f, &c) in feats.iter_mut().zip(&rec[..d]) {
+                        let slot = &mut f[c as usize & (S - 1)][..2];
+                        let v = one(slot).wrapping_add(add);
+                        slot[0] = (v as u32).cast_signed();
+                        slot[1] = ((v >> 32) as u32).cast_signed();
+                    }
+                    continue;
                 }
                 for (f, &c) in feats.iter_mut().zip(&rec[..d]) {
                     // `S` is 64 only when every code is below 64.

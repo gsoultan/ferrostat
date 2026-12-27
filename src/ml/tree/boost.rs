@@ -8,6 +8,7 @@ use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Ridge, Tree, CAT_SMOO
 use super::linear::Liner;
 use super::quant::{QuantGrower, QuantWork};
 use super::sampled::{Rounds, MAX_OUTPUTS};
+use super::walk::{each_leaf, with_block};
 use crate::engine::Device;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
@@ -719,20 +720,19 @@ impl<'a> Watch<'a> {
     ) -> Result<bool> {
         let (k, x) = (obj.outputs(), self.x);
         par::rows(&mut self.scores, k, 8 * k, |first, block| {
-            for (j, row) in block.chunks_exact_mut(k).enumerate() {
-                let xr = x.row(first + j);
-                if multi {
-                    for t in trees {
-                        for (s, v) in row.iter_mut().zip(t.predict(xr)) {
-                            *s += v;
-                        }
-                    }
-                } else {
-                    for (s, t) in row.iter_mut().zip(trees) {
-                        *s += t.output(xr);
-                    }
-                }
-            }
+            let to = first + block.len() / k;
+            each_leaf(trees, x, first, to, |t, at, leaves| {
+                add_leaves(
+                    &trees[t],
+                    multi,
+                    t,
+                    x,
+                    at,
+                    leaves,
+                    &mut block[(at - first) * k..],
+                    k,
+                );
+            });
         });
         let mut sum = [
             (self.scores.chunks_exact(k).zip(self.y))
@@ -764,6 +764,39 @@ pub(super) struct Booster {
     pub vector: bool,
 }
 
+/// Adds what `tree` answers for the rows of `x` from `first` on, which end in
+/// `leaves`, to their `k` scores: to all of them (`multi`), or to `class`'s.
+#[allow(clippy::too_many_arguments)]
+fn add_leaves(
+    tree: &Tree,
+    multi: bool,
+    class: usize,
+    x: &Matrix,
+    first: usize,
+    leaves: &[u32],
+    out: &mut [f64],
+    k: usize,
+) {
+    if multi {
+        for (o, &l) in out.chunks_exact_mut(k).zip(leaves) {
+            for (o, v) in o.iter_mut().zip(tree.values(l as usize)) {
+                *o += v;
+            }
+        }
+        return;
+    }
+    let out = out[class..].iter_mut().step_by(k).zip(leaves);
+    match &tree.lines {
+        None => out.for_each(|(o, &l)| *o += tree.values[l as usize * tree.width]),
+        Some(lines) => {
+            for (j, (o, &l)) in out.enumerate() {
+                let l = l as usize;
+                *o += tree.values[l * tree.width] + lines.add(l, x.row(first + j));
+            }
+        }
+    }
+}
+
 impl Booster {
     /// Raw scores of one row into `out` (`outputs` values).
     #[inline]
@@ -790,12 +823,26 @@ impl Booster {
         }
     }
 
-    fn raw_into(&self, x: &Matrix, out: &mut [f64]) {
+    /// Raw scores of the rows of `x` from `first` on into `out`.
+    fn raw_rows(&self, x: &Matrix, first: usize, out: &mut [f64]) {
         let k = self.outputs;
-        par::rows(out, k, self.trees.len() * 8, |first, block| {
-            for (j, o) in block.chunks_exact_mut(k).enumerate() {
-                self.raw_row(x.row(first + j), o);
-            }
+        for o in out.chunks_exact_mut(k) {
+            o.copy_from_slice(&self.base);
+        }
+        let to = first + out.len() / k;
+        each_leaf(&self.trees, x, first, to, |t, at, leaves| {
+            let class = match &self.groups {
+                Some(g) => g[t] as usize,
+                None => t % k,
+            };
+            let out = &mut out[(at - first) * k..];
+            add_leaves(&self.trees[t], self.vector, class, x, at, leaves, out, k);
+        });
+    }
+
+    fn raw_into(&self, x: &Matrix, out: &mut [f64]) {
+        par::rows(out, self.outputs, self.trees.len() * 8, |first, block| {
+            self.raw_rows(x, first, block);
         });
     }
 }
@@ -2150,6 +2197,25 @@ impl FittedGradientBoostingClassifier {
         Ok(())
     }
 
+    /// The probabilities of the rows of `x` from `first` on.
+    fn proba_rows(&self, x: &Matrix, first: usize, out: &mut [f64]) {
+        if self.b.outputs > 1 {
+            self.b.raw_rows(x, first, out);
+            out.chunks_exact_mut(self.n_classes)
+                .for_each(softmax_in_place);
+            return;
+        }
+        let mut raw = [0.0; 64];
+        for (b, out) in out.chunks_mut(2 * raw.len()).enumerate() {
+            let raw = &mut raw[..out.len() / 2];
+            self.b.raw_rows(x, first + 64 * b, raw);
+            for (o, f) in out.as_chunks_mut::<2>().0.iter_mut().zip(raw) {
+                let p = sigmoid(*f);
+                *o = [1.0 - p, p];
+            }
+        }
+    }
+
     #[inline]
     fn proba_row(&self, row: &[f64], out: &mut [f64]) {
         if self.b.outputs == 1 {
@@ -2173,10 +2239,14 @@ impl Predict for FittedGradientBoostingClassifier {
         let k = self.n_classes;
         let failed = std::sync::atomic::AtomicBool::new(false);
         par::rows(out, 1, self.b.trees.len() * 8, |first, block| {
-            let r = crate::ml::with_scratch(k, 0.0, |p| {
-                for (j, o) in block.iter_mut().enumerate() {
-                    self.proba_row(x.row(first + j), p);
-                    *o = argmax(p);
+            let r = with_block(k, |p| {
+                let rows = p.len() / k;
+                for (b, out) in block.chunks_mut(rows).enumerate() {
+                    let p = &mut p[..out.len() * k];
+                    self.proba_rows(x, first + b * rows, p);
+                    for (o, p) in out.iter_mut().zip(p.chunks_exact(k)) {
+                        *o = argmax(p);
+                    }
                 }
             });
             if r.is_err() {
@@ -2203,9 +2273,7 @@ impl PredictProba for FittedGradientBoostingClassifier {
             k,
             self.b.trees.len() * 8,
             |first, block| {
-                for (j, o) in block.chunks_exact_mut(k).enumerate() {
-                    self.proba_row(x.row(first + j), o);
-                }
+                self.proba_rows(x, first, block);
             },
         );
         Ok(())
