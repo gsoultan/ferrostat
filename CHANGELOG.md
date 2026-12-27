@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased: faster and better neural networks for tables
+
+- `MlpClassifier` and `MlpRegressor` are now a few small networks (8 of three
+  hidden layers of 64, `networks` and `hidden_layers` say otherwise), trained
+  side by side, whose answers are averaged. A new training loop keeps each
+  piece of a batch in one core's cache, moves the weights by a cheaper form of
+  Muon and allocates nothing per step.
+- `MlpRegressor::counts(true)` trains with the Poisson loss.
+- Epochs, batch size and weight decay follow the number of rows unless set.
+- Changed: `patience` and `plateau` are gone, since the learning rate now rises
+  and falls over a fixed number of epochs, of which each network keeps its
+  best. `epochs()` returns the epochs trained and the one that each network
+  kept. Hidden layers are followed by SiLU, not ReLU.
+
 ## Unreleased: boosted trees that see jumps and rare classes
 
 - Before boosting, each feature's bin edges move to where the targets jump, if

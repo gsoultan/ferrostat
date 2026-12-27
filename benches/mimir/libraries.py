@@ -1,12 +1,11 @@
 """Trains other libraries on the tables of `examples/against_mimir.rs`.
 
-    pip install numpy xgboost lightgbm ydf torch
+    pip install numpy xgboost lightgbm ydf torch tensorflow-cpu
     python libraries.py DIR [REPEATS] [LIBRARY ...]
 
 The boosted trees have the settings of the other programs: 100 rounds, depth
 6, learning rate 0.1, an L2 penalty of 1, 256 bins. YDF is the library behind
-TensorFlow's decision forests. PyTorch has no boosted trees; a neural network
-stands for it. Every line is the library, the table, the model, the fastest
+TensorFlow's decision forests. PyTorch and TensorFlow train a neural network. Every line is the library, the table, the model, the fastest
 fit's seconds, the error, and that fit's seconds of processor time over all
 cores. The error is the mean squared distance from the truth, on rows no
 library has seen.
@@ -23,6 +22,7 @@ TABLES = [
     "counts", "two_classes", "rare_class", "three_classes",
 ]
 ROUNDS, DEPTH, RATE = 100, 6, 0.1
+NETWORKS = ("pytorch", "pytorch_muon", "tensorflow")
 
 
 def read(path):
@@ -74,8 +74,9 @@ def ydf(kind, x, y):
     return lambda t: m.predict({"x": t})
 
 
-def pytorch(kind, x, y):
-    """Three hidden layers of 256, ten passes with Adam on a one-cycle rate."""
+def pytorch(kind, x, y, muon=False):
+    """Three hidden layers of 256: ten passes with AdamW on a one-cycle rate,
+    the usual recipe, or five with Muon for the hidden weights."""
     import torch
     from torch import nn
 
@@ -89,17 +90,22 @@ def pytorch(kind, x, y):
         width = 256
     net = nn.Sequential(*layers, nn.Linear(width, kind if kind > 2 else 1))
     loss = {0: nn.MSELoss(), 1: nn.PoissonNLLLoss(), 2: nn.BCEWithLogitsLoss()}.get(kind, nn.CrossEntropyLoss())
-    batch, passes = 2048, 10
+    batch, passes = 2048, 5 if muon else 10
     steps = passes * -(-len(x) // batch)
-    opt = torch.optim.AdamW(net.parameters(), weight_decay=1e-4)
-    rate = torch.optim.lr_scheduler.OneCycleLR(opt, 4e-3, total_steps=steps)
+    hidden = [m.weight for m in net if isinstance(m, nn.Linear)][:-1] if muon else []
+    rest = [p for p in net.parameters() if all(p is not h for h in hidden)]
+    opts = [torch.optim.AdamW(rest, weight_decay=1e-4)]
+    rates = [torch.optim.lr_scheduler.OneCycleLR(opts[0], 8e-3 if muon else 4e-3, total_steps=steps)]
+    if muon:
+        opts.append(torch.optim.Muon(hidden, lr=0.01, weight_decay=1e-4))
+        rates.append(torch.optim.lr_scheduler.OneCycleLR(opts[1], 0.01, total_steps=steps, cycle_momentum=False))
     for _ in range(passes):
         for i in torch.randperm(len(x)).split(batch):
             out = net(x[i])
-            opt.zero_grad()
+            net.zero_grad()
             loss(out if kind > 2 else out[:, 0], t[i]).backward()
-            opt.step()
-            rate.step()
+            for o in opts + rates:
+                o.step()
 
     def predict(rows):
         with torch.no_grad():
@@ -112,14 +118,74 @@ def pytorch(kind, x, y):
     return predict
 
 
+def pytorch_muon(kind, x, y):
+    return pytorch(kind, x, y, muon=True)
+
+
+def tensorflow(kind, x, y):
+    """PyTorch's network and usual recipe in Keras, its step compiled by XLA."""
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+    import tensorflow as tf
+    from tensorflow import keras
+
+    keras.utils.set_random_seed(1)
+    mean, std = (y.mean(), y.std()) if kind == 0 else (0.0, 1.0)
+    x, t = tf.constant(x), tf.constant((y - mean) / std if kind <= 2 else y.astype(np.int32))
+    net = keras.Sequential(
+        [keras.Input((x.shape[1],))]
+        + [keras.layers.Dense(256, activation="silu") for _ in range(3)]
+        + [keras.layers.Dense(kind if kind > 2 else 1)]
+    )
+    batch, passes = 2048, 10
+    whole = len(y) // batch
+    steps, up = passes * whole, 3 * passes * whole // 10
+    rate = keras.optimizers.schedules.CosineDecay(1.6e-4, steps - up, alpha=1e-5, warmup_target=4e-3, warmup_steps=up)
+    opt = keras.optimizers.AdamW(rate, weight_decay=1e-4)
+    opt.build(net.trainable_variables)
+
+    @tf.function(jit_compile=True)
+    def step(a, b):
+        with tf.GradientTape() as tape:
+            out = net(a, training=True)
+            if kind > 2:
+                loss = tf.nn.sparse_softmax_cross_entropy_with_logits(b, out)
+            elif kind == 2:
+                loss = tf.nn.sigmoid_cross_entropy_with_logits(b, out[:, 0])
+            elif kind == 1:
+                loss = tf.exp(out[:, 0]) - b * out[:, 0]
+            else:
+                loss = tf.square(out[:, 0] - b)
+            loss = tf.reduce_mean(loss)
+        opt.apply_gradients(zip(tape.gradient(loss, net.trainable_variables), net.trainable_variables))
+
+    @tf.function
+    def one_pass():
+        order = tf.random.shuffle(tf.range(len(y)))
+        for i in tf.range(whole):
+            rows = tf.ensure_shape(order[i * batch : (i + 1) * batch], (batch,))
+            step(tf.gather(x, rows), tf.gather(t, rows))
+
+    for _ in range(passes):
+        one_pass()
+
+    def predict(rows):
+        out = net(tf.constant(rows))
+        if kind > 2:
+            return tf.nn.softmax(out).numpy()
+        out = out[:, 0].numpy().astype(np.float64)
+        return out * std + mean if kind == 0 else np.exp(out) if kind == 1 else 1 / (1 + np.exp(-out))
+
+    return predict
+
+
 def main():
     folder, repeats = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 3
-    every = {f.__name__: f for f in (xgboost, lightgbm, ydf, pytorch)}
+    every = {f.__name__: f for f in (xgboost, lightgbm, ydf, pytorch, pytorch_muon, tensorflow)}
     for table in TABLES:
         kind, x, test, y, truth = read(f"{folder}/{table}.bin")
         for name in sys.argv[3:] or every:
             best, cpu = float("inf"), 0.0
-            for _ in range(repeats if name != "pytorch" else 1):
+            for _ in range(1 if name in NETWORKS else repeats):
                 start, used = time.perf_counter(), time.process_time()
                 predict = every[name](kind, x, y)
                 secs = time.perf_counter() - start
@@ -129,7 +195,7 @@ def main():
             if kind == 2 and p.ndim == 1:
                 p = np.stack([1 - p, p], 1)
             error = np.mean((p.ravel() - truth) ** 2)
-            model = "neural_net" if name == "pytorch" else "boosted_trees"
+            model = "neural_net" if name in NETWORKS else "boosted_trees"
             print(f"{name}\t{table}\t{model}\t{best:.3f}\t{error:.6f}\t{cpu:.2f}", flush=True)
 
 

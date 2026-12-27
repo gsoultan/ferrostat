@@ -1,49 +1,49 @@
 //! Multilayer perceptrons for tables: [`MlpClassifier`] and
-//! [`MlpRegressor`], trained with AdamW on the [`tensor`](crate::tensor)
-//! tape, stopped early on rows held back from training, with the best
-//! epoch kept.
+//! [`MlpRegressor`]. Each is a few small networks whose answers are averaged,
+//! trained side by side, one to a core.
 
 use std::sync::Mutex;
 
+use super::dense::{silu, Dense, Goal};
 use super::{
     check_len, check_out, check_predict, check_train, count_classes, softmax_in_place, try_vec,
     Predict, PredictProba,
 };
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
-use crate::nn::optim::{schedule, Optimizer};
-use crate::nn::{loss, Activation, Linear, Module, Sequential};
+use crate::nn::optim::schedule;
 use crate::random::Rng;
 use crate::tensor::gemm::{gemm, Mat};
-use crate::tensor::{Tape, Tensor, Var};
+use looma::prelude::*;
 
-/// Rows pushed through the network at once when predicting.
+/// Rows pushed through a network at once when predicting.
 const CHUNK: usize = 256;
+
+/// Chunks that are predicted at the same time, at most.
+const LANES: usize = 32;
 
 /// Settings shared by the classifier and the regressor.
 #[derive(Debug, Clone, PartialEq)]
 struct Config {
     hidden: Vec<usize>,
+    networks: usize,
     learning_rate: f64,
-    weight_decay: f64,
+    weight_decay: Option<f64>,
     batch_size: Option<usize>,
-    max_epochs: usize,
-    patience: usize,
-    plateau: usize,
-    validation: f64,
+    epochs: Option<usize>,
+    validation: Option<f64>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hidden: vec![256, 256],
-            learning_rate: 5e-3,
-            weight_decay: 0.01,
+            hidden: vec![64, 64, 64],
+            networks: 8,
+            learning_rate: 0.015,
+            weight_decay: None,
             batch_size: None,
-            max_epochs: 40,
-            patience: 8,
-            plateau: 3,
-            validation: 0.1,
+            epochs: None,
+            validation: None,
         }
     }
 }
@@ -58,19 +58,15 @@ impl Config {
         if !(self.learning_rate > 0.0 && self.learning_rate.is_finite()) {
             return Err(StatError::InvalidParameter("learning_rate must be > 0"));
         }
-        if !(self.weight_decay >= 0.0 && self.weight_decay.is_finite()) {
+        if (self.weight_decay).is_some_and(|v| !(v >= 0.0 && v.is_finite())) {
             return Err(StatError::InvalidParameter("weight_decay must be >= 0"));
         }
-        if self.batch_size == Some(0)
-            || self.max_epochs == 0
-            || self.patience == 0
-            || self.plateau == 0
-        {
+        if self.networks == 0 || self.batch_size == Some(0) || self.epochs == Some(0) {
             return Err(StatError::InvalidParameter(
-                "batch_size, max_epochs, patience and plateau must be >= 1",
+                "networks, batch_size and max_epochs must be >= 1",
             ));
         }
-        if !(0.0..0.9).contains(&self.validation) {
+        if (self.validation).is_some_and(|v| !(0.0..0.9).contains(&v)) {
             return Err(StatError::InvalidParameter(
                 "validation_fraction must be in [0, 0.9)",
             ));
@@ -78,74 +74,80 @@ impl Config {
         Ok(())
     }
 
-    /// The batch size: as set, or 32 doubled while an epoch keeps at least
-    /// a thousand steps, up to 512 (a step costs about the same for 32
-    /// rows as for a few hundred).
-    fn batch(&self, rows: usize) -> usize {
-        self.batch_size.unwrap_or_else(|| {
+    /// Rows that each network holds back, of `n`.
+    fn held(&self, n: usize) -> usize {
+        match self.validation {
+            Some(v) => (n as f64 * v).round() as usize,
+            None => (n / 10).min(10_000),
+        }
+    }
+
+    /// Rows per step and epochs, for `n` rows to train on.
+    fn plan(&self, n: usize) -> (usize, usize) {
+        let batch = self.batch_size.unwrap_or_else(|| {
             let mut b = 32;
-            while b < 512 && b * 2 * 1000 <= rows {
+            while b < 1024 && b * 2 * 100 <= n {
                 b *= 2;
             }
             b
-        })
+        });
+        let batch = batch.min(n.max(1));
+        let steps = n.div_ceil(batch).max(1);
+        let epochs = (self.epochs).unwrap_or_else(|| 2500usize.div_ceil(steps).clamp(5, 40));
+        (batch, epochs)
     }
 }
 
 macro_rules! setters {
     ($t:ty) => {
         impl $t {
-            /// The widths of the hidden layers, each followed by a ReLU
-            /// (default `[256, 256]`). Empty is a linear model.
+            /// The widths of the hidden layers of each network, each followed
+            /// by a SiLU (default `[64, 64, 64]`). Empty is a linear model.
             pub fn hidden_layers(mut self, widths: &[usize]) -> Self {
                 self.config.hidden = widths.to_vec();
                 self
             }
 
-            /// AdamW's starting learning rate (default 0.005).
+            /// Networks whose answers are averaged (default 8). Several small
+            /// ones err less than a large one that takes as long.
+            pub fn networks(mut self, n: usize) -> Self {
+                self.config.networks = n;
+                self
+            }
+
+            /// The highest learning rate, reached after 0.3 of the training
+            /// (default 0.015).
             pub fn learning_rate(mut self, lr: f64) -> Self {
                 self.config.learning_rate = lr;
                 self
             }
 
-            /// AdamW's decoupled weight decay (default 0.01).
+            /// Decoupled weight decay. Unset, it is 0.2 for few rows and falls
+            /// to 0.006 for a million: `0.2 / (1 + rows / 30000)`.
             pub fn weight_decay(mut self, wd: f64) -> Self {
-                self.config.weight_decay = wd;
+                self.config.weight_decay = Some(wd);
                 self
             }
 
             /// Rows per step. Unset, it is 32, doubled while an epoch keeps
-            /// at least a thousand steps, up to 512.
+            /// at least a hundred steps, up to 1024.
             pub fn batch_size(mut self, n: usize) -> Self {
                 self.config.batch_size = Some(n);
                 self
             }
 
-            /// The most epochs it trains (default 40).
+            /// Epochs of training. Unset, it is as many as make 2500 steps,
+            /// but at least 5 and at most 40.
             pub fn max_epochs(mut self, n: usize) -> Self {
-                self.config.max_epochs = n;
+                self.config.epochs = Some(n);
                 self
             }
 
-            /// Epochs without a lower loss on the held-back rows before it
-            /// stops (default 8).
-            pub fn patience(mut self, n: usize) -> Self {
-                self.config.patience = n;
-                self
-            }
-
-            /// Epochs without a lower held-back loss before the learning
-            /// rate halves (default 3).
-            pub fn plateau(mut self, n: usize) -> Self {
-                self.config.plateau = n;
-                self
-            }
-
-            /// The share of the training rows held back to choose the
-            /// epoch kept and when to stop (default 0.1). With 0 it trains
-            /// `max_epochs` and keeps the last.
+            /// The share of the rows that each network holds back, other rows
+            /// for each, to choose the epoch it keeps. Unset, it is a tenth
+            /// but at most 10,000 rows. With 0 the last epoch is kept.
             pub fn validation_fraction(mut self, f: f64) -> Self {
-                self.config.validation = f;
+                self.config.validation = Some(f);
                 self
             }
         }
@@ -155,15 +157,14 @@ macro_rules! setters {
 /// A multilayer perceptron classifier (scikit-learn's `MLPClassifier`;
 /// the network PyTorch or Keras users build for a table).
 ///
-/// Inputs are standardized with the training rows' means and standard
-/// deviations. It trains with AdamW and softmax cross-entropy on all but
-/// [`validation_fraction`](Self::validation_fraction) of the rows, for at
-/// most [`max_epochs`](Self::max_epochs). The learning rate follows a
-/// cosine over `max_epochs` and halves each time the held-back rows go
-/// [`plateau`](Self::plateau) epochs without a lower loss; after
-/// [`patience`](Self::patience) such epochs it stops, and the epoch with
-/// the lowest held-back loss is the model returned. Reaching `max_epochs`
-/// is not an error.
+/// It is a few small [`networks`](Self::networks) whose probabilities are
+/// averaged. Inputs are standardized with the training rows' means and
+/// standard deviations. Each network trains on all but
+/// [`validation_fraction`](Self::validation_fraction) of the rows with
+/// softmax cross-entropy, its weights moved by Muon and its last layer by
+/// AdamW, at a rate that rises and then falls to nothing over
+/// [`max_epochs`](Self::max_epochs). The epoch with the lowest loss on the
+/// rows held back is kept.
 ///
 /// ```
 /// use ferrostat::linalg::Matrix;
@@ -179,8 +180,7 @@ macro_rules! setters {
 ///     y.push(usize::from(a * a + b * b < 1.0));
 /// }
 /// let x = Matrix::from_vec(400, 2, x).unwrap();
-/// let m = MlpClassifier::new().hidden_layers(&[32]).max_epochs(60)
-///     .fit(&x, &y, &mut rng).unwrap();
+/// let m = MlpClassifier::new().hidden_layers(&[32]).fit(&x, &y, &mut rng).unwrap();
 /// let p = m.predict(&x).unwrap();
 /// let right = p.iter().zip(&y).filter(|(a, b)| a == b).count();
 /// assert!(right > 360);
@@ -191,19 +191,20 @@ pub struct MlpClassifier {
 }
 
 /// A multilayer perceptron regressor (scikit-learn's `MLPRegressor`):
-/// [`MlpClassifier`]'s network and training with one output and mean
-/// squared error on the standardized target.
+/// [`MlpClassifier`]'s networks and training with one output and the squared
+/// error of the standardized target, or the Poisson loss for
+/// [`counts`](Self::counts).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MlpRegressor {
     config: Config,
+    counts: bool,
 }
 
 setters!(MlpClassifier);
 setters!(MlpRegressor);
 
 impl MlpClassifier {
-    /// The defaults: two hidden layers of 256, AdamW at 0.005 with weight
-    /// decay 0.01, up to 40 epochs, 10% of the rows held back.
+    /// The defaults: 8 networks of three hidden layers of 64.
     pub fn new() -> Self {
         Self::default()
     }
@@ -213,13 +214,14 @@ impl MlpClassifier {
     /// # Errors
     ///
     /// Empty or non-finite input, mismatched lengths, fewer than two
-    /// classes, invalid settings, or no memory for the network.
+    /// classes, invalid settings, a learning rate at which training runs
+    /// away, or no memory for the networks.
     pub fn fit(&self, x: &Matrix, y: &[usize], rng: &mut Rng) -> Result<FittedMlpClassifier> {
         check_train(x)?;
         check_len(x.rows(), y.len())?;
         let k = count_classes(y)?;
-        let net = train(&self.config, x, Target::Classes(y), k, rng)?;
-        Ok(FittedMlpClassifier { net, k })
+        let nets = train(&self.config, x, Target::Classes(y), k, rng)?;
+        Ok(FittedMlpClassifier { nets, k })
     }
 }
 
@@ -229,54 +231,84 @@ impl MlpRegressor {
         Self::default()
     }
 
+    /// Says whether the targets are counts, or other amounts of 0 or more
+    /// whose spread grows with their mean (default no). Then the loss is
+    /// Poisson's, and predictions are above 0.
+    pub fn counts(mut self, yes: bool) -> Self {
+        self.counts = yes;
+        self
+    }
+
     /// Trains on the rows of `x` with targets `y`.
     ///
     /// # Errors
     ///
-    /// Empty or non-finite input, mismatched lengths, invalid settings, or
-    /// no memory for the network.
+    /// Empty or non-finite input, mismatched lengths, invalid settings,
+    /// [`counts`](Self::counts) below 0 or all 0, a learning rate at which
+    /// training runs away, or no memory for the networks.
     pub fn fit(&self, x: &Matrix, y: &[f64], rng: &mut Rng) -> Result<FittedMlpRegressor> {
         check_train(x)?;
         check_len(x.rows(), y.len())?;
         super::check_finite(y)?;
         let n = y.len() as f64;
         let mean = y.iter().sum::<f64>() / n;
-        let sd = (y.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n).sqrt();
-        let sd = if sd > 0.0 { sd } else { 1.0 };
-        let z: Vec<f32> = y.iter().map(|v| ((v - mean) / sd) as f32).collect();
-        let net = train(&self.config, x, Target::Values(&z), 1, rng)?;
-        Ok(FittedMlpRegressor { net, mean, sd })
+        let (shift, scale) = if self.counts {
+            if !(mean > 0.0) || y.iter().any(|&v| v < 0.0) {
+                return Err(StatError::InvalidParameter(
+                    "counts must be >= 0, and not all 0",
+                ));
+            }
+            (0.0, mean)
+        } else {
+            let sd = (y.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n).sqrt();
+            (mean, if sd > 0.0 { sd } else { 1.0 })
+        };
+        let z: Vec<f32> = y.iter().map(|v| ((v - shift) / scale) as f32).collect();
+        let target = if self.counts {
+            Target::Counts(&z)
+        } else {
+            Target::Values(&z)
+        };
+        Ok(FittedMlpRegressor {
+            nets: train(&self.config, x, target, 1, rng)?,
+            counts: self.counts,
+            shift,
+            scale,
+        })
     }
 }
 
 /// A trained [`MlpClassifier`].
 #[derive(Debug)]
 pub struct FittedMlpClassifier {
-    net: Net,
+    nets: Nets,
     k: usize,
 }
 
 /// A trained [`MlpRegressor`].
 #[derive(Debug)]
 pub struct FittedMlpRegressor {
-    net: Net,
-    mean: f64,
-    sd: f64,
+    nets: Nets,
+    counts: bool,
+    shift: f64,
+    scale: f64,
 }
 
-impl FittedMlpClassifier {
-    /// How many epochs it trained, and the one kept (counted from 1).
-    pub fn epochs(&self) -> (usize, usize) {
-        (self.net.epochs, self.net.kept)
-    }
+macro_rules! fitted {
+    ($t:ty) => {
+        impl $t {
+            /// How many epochs each network trained, and the one that each
+            /// kept (counted from 1).
+            pub fn epochs(&self) -> (usize, Vec<usize>) {
+                let kept = self.nets.each.iter().map(|n| n.kept).collect();
+                (self.nets.epochs, kept)
+            }
+        }
+    };
 }
 
-impl FittedMlpRegressor {
-    /// How many epochs it trained, and the one kept (counted from 1).
-    pub fn epochs(&self) -> (usize, usize) {
-        (self.net.epochs, self.net.kept)
-    }
-}
+fitted!(FittedMlpClassifier);
+fitted!(FittedMlpRegressor);
 
 impl PredictProba for FittedMlpClassifier {
     fn n_classes(&self) -> usize {
@@ -284,14 +316,10 @@ impl PredictProba for FittedMlpClassifier {
     }
 
     fn predict_proba_into(&self, x: &Matrix, out: &mut Matrix) -> Result<()> {
-        check_predict(x, self.net.inputs())?;
+        check_predict(x, self.nets.inputs())?;
         check_out(out, x.rows(), self.k)?;
-        self.net.forward(x, |i, logits| {
-            let row = out.row_mut(i);
-            for (o, &l) in row.iter_mut().zip(logits) {
-                *o = f64::from(l);
-            }
-            softmax_in_place(row);
+        (self.nets).average(x, out.as_mut_slice(), softmax_in_place, |o, p| {
+            o.copy_from_slice(p);
         })
     }
 }
@@ -300,16 +328,11 @@ impl Predict for FittedMlpClassifier {
     type Output = usize;
 
     fn predict_into(&self, x: &Matrix, out: &mut [usize]) -> Result<()> {
-        check_predict(x, self.net.inputs())?;
+        check_predict(x, self.nets.inputs())?;
         check_len(x.rows(), out.len())?;
-        self.net.forward(x, |i, logits| {
-            let mut best = 0;
-            for (j, &l) in logits.iter().enumerate() {
-                if l > logits[best] {
-                    best = j;
-                }
-            }
-            out[i] = best;
+        self.nets.average(x, out, softmax_in_place, |o, p| {
+            let best = (0..p.len()).fold(0, |b, j| if p[j] > p[b] { j } else { b });
+            o.fill(best);
         })
     }
 }
@@ -318,92 +341,160 @@ impl Predict for FittedMlpRegressor {
     type Output = f64;
 
     fn predict_into(&self, x: &Matrix, out: &mut [f64]) -> Result<()> {
-        check_predict(x, self.net.inputs())?;
+        check_predict(x, self.nets.inputs())?;
         check_len(x.rows(), out.len())?;
-        let (mean, sd) = (self.mean, self.sd);
-        self.net
-            .forward(x, |i, v| out[i] = f64::from(v[0]) * sd + mean)
+        let (shift, scale) = (self.shift, self.scale);
+        let last = |v: &mut [f64]| {
+            if self.counts {
+                v.iter_mut().for_each(|v| *v = v.exp());
+            }
+        };
+        (self.nets).average(x, out, last, |o, v| o.fill(v[0] * scale + shift))
     }
 }
 
+#[derive(Clone, Copy)]
 enum Target<'a> {
     Classes(&'a [usize]),
     Values(&'a [f32]),
+    Counts(&'a [f32]),
 }
 
-/// A trained network: dense layers on standardized inputs.
+/// One trained network.
 #[derive(Debug)]
 struct Net {
-    /// Per input column: mean and 1 / standard deviation.
-    shift: Vec<f64>,
-    scale: Vec<f64>,
-    /// `(weight [in × out], bias [out])` per layer.
-    layers: Vec<(Vec<f32>, Vec<f32>)>,
-    widths: Vec<usize>,
-    /// Two `CHUNK × widest` buffers for predicting without allocating.
-    scratch: Mutex<Vec<f32>>,
-    epochs: usize,
+    /// By layer the weights, `[in, out]`, then the biases.
+    params: Vec<f32>,
     kept: usize,
 }
 
-impl Net {
+/// Trained networks of one shape, on standardized inputs.
+#[derive(Debug)]
+struct Nets {
+    /// Per input column: mean and 1 / standard deviation.
+    shift: Vec<f64>,
+    scale: Vec<f64>,
+    widths: Vec<usize>,
+    each: Vec<Net>,
+    epochs: usize,
+    /// What [`LANES`] chunks compute with, to predict without allocating.
+    lanes: Mutex<Vec<Lane>>,
+}
+
+#[derive(Debug)]
+struct Lane {
+    /// The standardized rows, and two layers' values.
+    values: [Vec<f32>; 3],
+    sums: Vec<f64>,
+    /// One row's outputs.
+    row: Vec<f64>,
+    done: Result<()>,
+}
+
+impl Nets {
     fn inputs(&self) -> usize {
         self.widths[0]
     }
 
-    /// Calls `each(row, outputs)` for every row of `x`.
-    fn forward(&self, x: &Matrix, mut each: impl FnMut(usize, &[f32])) -> Result<()> {
-        let mut guard = self
-            .scratch
+    /// Calls `each` with every row's part of `out` and the mean over the
+    /// networks of what `last` makes of their outputs for it.
+    fn average<T: Send>(
+        &self,
+        x: &Matrix,
+        out: &mut [T],
+        last: impl Fn(&mut [f64]) + Sync,
+        each: impl Fn(&mut [T], &[f64]) + Sync,
+    ) -> Result<()> {
+        if x.rows() == 0 {
+            return Ok(());
+        }
+        let mut lanes = self
+            .lanes
             .lock()
             .map_err(|_| StatError::InvalidParameter("a prediction panicked"))?;
-        let widest = self.widths.iter().copied().max().unwrap_or(1);
-        let (mut a, mut b) = guard.split_at_mut(CHUNK * widest);
-        let d = self.inputs();
-        for start in (0..x.rows()).step_by(CHUNK) {
-            let m = CHUNK.min(x.rows() - start);
-            for r in 0..m {
-                let src = x.row(start + r);
-                for (j, o) in a[r * d..(r + 1) * d].iter_mut().enumerate() {
-                    *o = ((src[j] - self.shift[j]) * self.scale[j]) as f32;
-                }
+        let k = *self.widths.last().unwrap_or(&1);
+        let per = out.len() / x.rows();
+        let wave = LANES * CHUNK;
+        for (w, out) in out.chunks_mut(wave * per).enumerate() {
+            let count = (out.len() / per).div_ceil(CHUNK);
+            out.par_chunks_mut(CHUNK * per)
+                .zip(lanes[..count].par_iter_mut())
+                .enumerate()
+                .for_each(|(c, (out, lane))| {
+                    lane.done = self.chunk(x, w * wave + c * CHUNK, out.len() / per, lane, &last);
+                    for (o, p) in out.chunks_exact_mut(per).zip(lane.sums.chunks_exact(k)) {
+                        each(o, p);
+                    }
+                });
+            for lane in &mut lanes[..count] {
+                std::mem::replace(&mut lane.done, Ok(()))?;
             }
-            for (l, (w, bias)) in self.layers.iter().enumerate() {
-                let (inp, out) = (self.widths[l], self.widths[l + 1]);
-                gemm(
-                    Mat::rows(&a[..m * inp], inp),
-                    Mat::rows(w, out),
-                    &mut b[..m * out],
-                    out,
-                    [m, inp, out],
-                    false,
-                    m * inp * out < 1 << 16,
-                )?;
-                let last = l + 1 == self.layers.len();
-                for row in b[..m * out].chunks_exact_mut(out) {
-                    for (v, &c) in row.iter_mut().zip(bias) {
+        }
+        Ok(())
+    }
+
+    /// Writes the means for rows `from..from + m` to `lane.sums`.
+    fn chunk(
+        &self,
+        x: &Matrix,
+        from: usize,
+        m: usize,
+        lane: &mut Lane,
+        last: impl Fn(&mut [f64]),
+    ) -> Result<()> {
+        let [rows, a, b] = &mut lane.values;
+        let d = self.inputs();
+        for (r, o) in rows.chunks_exact_mut(d).enumerate().take(m) {
+            standard(x.row(from + r), &self.shift, &self.scale, o);
+        }
+        let k = *self.widths.last().unwrap_or(&1);
+        let sums = &mut lane.sums[..m * k];
+        sums.fill(0.0);
+        let share = 1.0 / self.each.len() as f64;
+        for net in &self.each {
+            a[..m * d].copy_from_slice(&rows[..m * d]);
+            let mut at = 0;
+            for (l, w) in self.widths.windows(2).enumerate() {
+                let (inp, out) = (w[0], w[1]);
+                let (w, bias) = net.params[at..at + (inp + 1) * out].split_at(inp * out);
+                at += (inp + 1) * out;
+                let (x, y) = (Mat::rows(&a[..m * inp], inp), &mut b[..m * out]);
+                gemm(x, Mat::rows(w, out), y, out, [m, inp, out], false, true)?;
+                for row in y.chunks_exact_mut(out) {
+                    for (v, c) in row.iter_mut().zip(bias) {
                         *v += c;
-                        if !last && *v < 0.0 {
-                            *v = 0.0;
-                        }
                     }
                 }
-                std::mem::swap(&mut a, &mut b);
+                if l + 2 < self.widths.len() {
+                    silu(y);
+                }
+                std::mem::swap(a, b);
             }
-            let out = *self.widths.last().unwrap_or(&1);
-            for (r, row) in a[..m * out].chunks_exact(out).enumerate() {
-                each(start + r, row);
+            for (s, v) in sums.chunks_exact_mut(k).zip(a.chunks_exact(k)) {
+                for (o, &v) in lane.row.iter_mut().zip(v) {
+                    *o = f64::from(v);
+                }
+                last(&mut lane.row);
+                for (s, &o) in s.iter_mut().zip(&lane.row) {
+                    *s += share * o;
+                }
             }
         }
         Ok(())
     }
 }
 
-/// Trains a network with `out` outputs.
-fn train(c: &Config, x: &Matrix, target: Target<'_>, out: usize, rng: &mut Rng) -> Result<Net> {
+/// Writes a row of inputs, standardized.
+fn standard(row: &[f64], shift: &[f64], scale: &[f64], out: &mut [f32]) {
+    for (((o, v), m), s) in out.iter_mut().zip(row).zip(shift).zip(scale) {
+        *o = ((v - m) * s) as f32;
+    }
+}
+
+/// Trains the networks, of `out` outputs.
+fn train(c: &Config, x: &Matrix, target: Target<'_>, out: usize, rng: &mut Rng) -> Result<Nets> {
     c.check()?;
     let (n, d) = (x.rows(), x.cols());
-    // Standardize every column with the training rows.
     let mut shift = try_vec(d, 0.0)?;
     let mut scale = try_vec(d, 0.0)?;
     for row in x.as_slice().chunks_exact(d) {
@@ -422,141 +513,137 @@ fn train(c: &Config, x: &Matrix, target: Target<'_>, out: usize, rng: &mut Rng) 
         *s = if sd > 0.0 { 1.0 / sd } else { 1.0 };
     }
     let mut xs = try_vec(n * d, 0.0f32)?;
-    for (o, row) in xs.chunks_exact_mut(d).zip(x.as_slice().chunks_exact(d)) {
-        for j in 0..d {
-            o[j] = ((row[j] - shift[j]) * scale[j]) as f32;
+    super::par::rows(&mut xs, d, d, |from, block| {
+        for (i, o) in block.chunks_exact_mut(d).enumerate() {
+            standard(x.row(from + i), &shift, &scale, o);
         }
-    }
-    let xt = Tensor::from_vec(&[n, d], xs)?;
-
-    // Rows held back to choose the epoch kept.
-    let mut order: Vec<usize> = (0..n).collect();
-    rng.shuffle(&mut order);
-    let held = ((n as f64) * c.validation).round() as usize;
-    let held = if held >= n { 0 } else { held };
-    let (val, rest) = order.split_at(held);
-    let (val, mut fit) = (val.to_vec(), rest.to_vec());
+    });
 
     let mut widths = vec![d];
     widths.extend_from_slice(&c.hidden);
     widths.push(out);
-    let mut tape = Tape::<f32>::new();
-    let mut net = Sequential::new();
-    let mut params = Vec::new();
-    for w in widths.windows(2) {
-        let lin = Linear::new(&mut tape, w[0], w[1], rng)?;
-        params.push(lin.weight);
-        params.push(
-            lin.bias
-                .ok_or(StatError::InvalidParameter("a layer has no bias"))?,
-        );
-        net = net.add(lin);
-        if params.len() / 2 < widths.len() - 1 {
-            net = net.add(Activation::Relu);
-        }
-    }
-    let mut opt = Optimizer::adamw(c.learning_rate).weight_decay(c.weight_decay);
-    let batch = c.batch(fit.len()).min(fit.len().max(1));
-    let mut labels = try_vec(batch.max(CHUNK), 0usize)?;
-    let step = |tape: &mut Tape<f32>,
-                net: &mut Sequential<f32>,
-                rows: &[usize],
-                labels: &mut [usize]|
-     -> Result<Var> {
-        let xv = tape.input_rows(&xt, rows)?;
-        let o = net.forward(tape, xv)?;
-        match target {
-            Target::Classes(y) => {
-                for (l, &r) in labels.iter_mut().zip(rows) {
-                    *l = y[r];
-                }
-                tape.cross_entropy(o, &labels[..rows.len()])
-            }
-            Target::Values(y) => {
-                let yv = tape.input_fn(&[rows.len(), 1], |i| y[rows[i]])?;
-                loss::mse(tape, o, yv)
-            }
-        }
+    let held = c.held(n);
+    let held = if held < n { held } else { 0 };
+    let (batch, epochs) = c.plan(n - held);
+    let task = Task {
+        xs: &xs,
+        target,
+        widths: &widths,
+        held,
+        batch,
+        epochs,
+        rate: c.learning_rate,
+        decay: (c.weight_decay).unwrap_or(0.2 / (1.0 + n as f64 / 30_000.0)),
     };
-
-    let copy = |tape: &Tape<f32>, into: &mut Vec<Vec<f32>>| -> Result<()> {
-        if into.is_empty() {
-            for &p in &params {
-                into.push(tape.value(p)?.data().to_vec());
-            }
-        } else {
-            for (dst, &p) in into.iter_mut().zip(&params) {
-                dst.copy_from_slice(tape.value(p)?.data());
-            }
-        }
-        Ok(())
-    };
-    let (mut best, mut best_loss, mut kept) = (Vec::new(), f64::INFINITY, 0);
-    let (mut rate, mut stalled, mut epochs) = (c.learning_rate, 0, 0);
-    for epoch in 0..c.max_epochs {
-        epochs = epoch + 1;
-        opt.set_lr(rate.min(schedule::cosine(
-            c.learning_rate,
-            c.learning_rate / 20.0,
-            c.max_epochs,
-            epoch,
-        )));
-        rng.shuffle(&mut fit);
-        for rows in fit.chunks(batch) {
-            tape.reset();
-            let l = step(&mut tape, &mut net, rows, &mut labels)?;
-            tape.zero_grad();
-            tape.backward(l)?;
-            opt.step(&mut tape)?;
-        }
-        if val.is_empty() {
-            continue;
-        }
-        let mut total = 0.0;
-        for rows in val.chunks(CHUNK) {
-            tape.reset();
-            let l = step(&mut tape, &mut net, rows, &mut labels)?;
-            total += f64::from(tape.value(l)?.data()[0]) * rows.len() as f64;
-        }
-        let v = total / val.len() as f64;
-        if !v.is_finite() {
-            break;
-        }
-        if v < best_loss {
-            best_loss = v;
-            kept = epochs;
-            stalled = 0;
-            copy(&tape, &mut best)?;
-        } else {
-            stalled += 1;
-            if stalled % c.plateau == 0 {
-                rate /= 2.0;
-            }
-            if stalled >= c.patience {
-                break;
-            }
-        }
-    }
-    if best.is_empty() {
-        kept = epochs;
-        copy(&tape, &mut best)?;
-    }
-    let layers = best
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|[w, b]| (w.clone(), b.clone()))
-        .collect();
+    // Each network draws from its own stream, so that they can train side by
+    // side.
+    let seeds: Vec<u64> = (0..c.networks).map(|_| rng.next_u64()).collect();
+    let each = seeds
+        .par_iter()
+        .map(|&seed| task.network(&mut Rng::seed_from_u64(seed)))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     let widest = widths.iter().copied().max().unwrap_or(1);
-    Ok(Net {
+    let lanes = (0..LANES)
+        .map(|_| {
+            let room = || try_vec(CHUNK * widest, 0.0f32);
+            Ok(Lane {
+                values: [room()?, room()?, room()?],
+                sums: try_vec(CHUNK * out, 0.0)?,
+                row: try_vec(out, 0.0)?,
+                done: Ok(()),
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Nets {
         shift,
         scale,
-        layers,
         widths,
-        scratch: Mutex::new(try_vec(2 * CHUNK * widest, 0.0f32)?),
+        each,
         epochs,
-        kept,
+        lanes: Mutex::new(lanes),
     })
+}
+
+/// What all networks of a model train on, and how.
+struct Task<'a> {
+    xs: &'a [f32],
+    target: Target<'a>,
+    widths: &'a [usize],
+    held: usize,
+    batch: usize,
+    epochs: usize,
+    rate: f64,
+    decay: f64,
+}
+
+impl Task<'_> {
+    /// Trains one network.
+    fn network(&self, rng: &mut Rng) -> Result<Net> {
+        let d = self.widths[0];
+        let mut order: Vec<usize> = (0..self.xs.len() / d).collect();
+        rng.shuffle(&mut order);
+        let (held, fit) = order.split_at_mut(self.held);
+        let mut net = Dense::new(self.widths, self.batch, rng)?;
+        let mut values = try_vec(self.batch, 0.0f32)?;
+        let mut classes = try_vec(self.batch, 0usize)?;
+        let mut goal = |rows: &[usize], see: &mut dyn FnMut(Goal<'_>) -> Result<f64>| {
+            let y = match self.target {
+                Target::Classes(y) => {
+                    for (c, &r) in classes.iter_mut().zip(rows) {
+                        *c = y[r];
+                    }
+                    return see(Goal::Classes(&classes));
+                }
+                Target::Values(y) | Target::Counts(y) => y,
+            };
+            for (v, &r) in values.iter_mut().zip(rows) {
+                *v = y[r];
+            }
+            see(match self.target {
+                Target::Counts(_) => Goal::Counts(&values),
+                _ => Goal::Squares(&values),
+            })
+        };
+        let steps = self.epochs * fit.len().div_ceil(self.batch);
+        let mut best = Net {
+            params: Vec::new(),
+            kept: 0,
+        };
+        let (mut least, mut at) = (f64::INFINITY, 0);
+        for epoch in 1..=self.epochs {
+            rng.shuffle(fit);
+            for rows in fit.chunks(self.batch) {
+                let fill =
+                    |i: usize, o: &mut [f32]| o.copy_from_slice(&self.xs[rows[i] * d..][..d]);
+                goal(rows, &mut |g| net.grads(rows.len(), g, fill))?;
+                let rate = schedule::one_cycle(self.rate, steps, 0.3, at);
+                net.step(rows.len(), rate, self.decay)?;
+                at += 1;
+            }
+            let mut loss = 0.0;
+            for rows in held.chunks(self.batch) {
+                let fill =
+                    |i: usize, o: &mut [f32]| o.copy_from_slice(&self.xs[rows[i] * d..][..d]);
+                loss += goal(rows, &mut |g| net.loss(rows.len(), g, fill))? * rows.len() as f64;
+            }
+            if net.params.iter().any(|p| !p.is_finite()) {
+                break;
+            }
+            if loss < least || (held.is_empty() && epoch == self.epochs) {
+                least = loss;
+                best.kept = epoch;
+                best.params.clone_from(&net.params);
+            }
+        }
+        if best.kept == 0 {
+            return Err(StatError::InvalidParameter(
+                "the network's training ran away; lower the learning rate",
+            ));
+        }
+        Ok(best)
+    }
 }
 
 #[cfg(test)]
@@ -617,22 +704,72 @@ mod tests {
     }
 
     #[test]
-    fn stops_early_and_keeps_its_best_epoch() {
-        // Coin flips: nothing to learn, so the held-back loss stops falling.
+    fn keeps_its_best_epoch() {
+        // Coin flips: nothing to learn, so the held-back loss soon rises.
         let mut rng = Rng::seed_from_u64(5);
         let x = Matrix::from_vec(300, 3, (0..900).map(|_| rng.next_f64()).collect()).unwrap();
         let y: Vec<usize> = (0..300)
             .map(|_| usize::from(rng.next_f64() < 0.5))
             .collect();
-        let m = MlpClassifier::new()
-            .max_epochs(200)
-            .fit(&x, &y, &mut rng)
+        let fit = |f: MlpClassifier| f.networks(3).fit(&x, &y, &mut rng.clone()).unwrap();
+        let (epochs, kept) = fit(MlpClassifier::new().max_epochs(50)).epochs();
+        assert_eq!((epochs, kept.len()), (50, 3));
+        assert!(kept.iter().any(|&k| k < 25), "{kept:?}");
+        let last = fit(MlpClassifier::new().max_epochs(3).validation_fraction(0.0));
+        assert_eq!(last.epochs(), (3, vec![3; 3]));
+    }
+
+    #[test]
+    fn learns_products_and_counts() {
+        let mut rng = Rng::seed_from_u64(10);
+        let n = 4000;
+        let x: Vec<f64> = (0..n * 4).map(|_| rng.standard_normal()).collect();
+        let x = Matrix::from_vec(n, 4, x).unwrap();
+        let mean = |r: &[f64]| (0.5 * r[0] * r[1] + 1.0).exp();
+        let y: Vec<f64> = (0..n)
+            .map(|i| {
+                // Knuth's draw.
+                let (stop, mut p, mut k) = ((-mean(x.row(i))).exp(), rng.next_f64(), 0.0);
+                while p > stop {
+                    p *= rng.next_f64();
+                    k += 1.0;
+                }
+                k
+            })
+            .collect();
+        let m = MlpRegressor::new().counts(true);
+        let p = m.fit(&x, &y, &mut rng).unwrap().predict(&x).unwrap();
+        let off = |f: &dyn Fn(usize) -> f64| {
+            (0..n)
+                .map(|i| (f(i) - mean(x.row(i)).ln()).powi(2))
+                .sum::<f64>()
+                / n as f64
+        };
+        let (net, flat) = (off(&|i| p[i].ln()), off(&|_| 1.0));
+        assert!(net < 0.1 * flat, "{net}, and {flat} for the mean");
+        assert!(m.fit(&x, &vec![0.0; n], &mut rng).is_err());
+        assert!(m.fit(&x, &vec![-1.0; n], &mut rng).is_err());
+    }
+
+    #[test]
+    fn many_rows_are_predicted_as_few_are() {
+        let (x, y) = circle(20_000, 11);
+        let m = MlpClassifier::new().networks(2).hidden_layers(&[8]);
+        let m = m
+            .max_epochs(1)
+            .fit(&x, &y, &mut Rng::seed_from_u64(1))
             .unwrap();
-        let (epochs, kept) = m.epochs();
-        assert!(
-            epochs < 200 && kept < epochs && epochs <= kept + 8,
-            "{epochs} {kept}"
-        );
+        let all = m.predict_proba(&x).unwrap();
+        for i in [0, 255, 256, 8191, 8192, 19_999] {
+            let one = Matrix::from_vec(1, 2, x.row(i).to_vec()).unwrap();
+            let one = m.predict_proba(&one).unwrap();
+            for (a, b) in one.row(0).iter().zip(all.row(i)) {
+                assert!((a - b).abs() < 1e-6);
+            }
+        }
+        assert!(m
+            .predict(&Matrix::zeros(0, 2))
+            .map_or(true, |p| p.is_empty()));
     }
 
     #[test]
@@ -664,6 +801,14 @@ mod tests {
             .is_err());
         assert!(MlpClassifier::new()
             .validation_fraction(1.0)
+            .fit(&x, &y, &mut rng)
+            .is_err());
+        assert!(MlpClassifier::new()
+            .networks(0)
+            .fit(&x, &y, &mut rng)
+            .is_err());
+        assert!(MlpClassifier::new()
+            .learning_rate(1e30)
             .fit(&x, &y, &mut rng)
             .is_err());
         assert!(MlpClassifier::new().fit(&x, &y[1..], &mut rng).is_err());

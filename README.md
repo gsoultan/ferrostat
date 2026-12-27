@@ -80,7 +80,7 @@ let accuracy = metrics::accuracy(&y_test, &labels)?;
 | `automl` | automatic model search over boosted trees, random forests, linear models, SVMs, k-NN and naive Bayes: cross-validated log loss or RMSE, random settings, greedy ensemble blends |
 | `preprocessing` | standard and min-max scalers, train/test split, k-fold and stratified k-fold |
 
-Every estimator is checked against the exact optimum it claims (normal equations, KKT conditions, zero gradients). Prediction has allocation-free `*_into` forms, every loop over rows runs on all cores through [looma](https://crates.io/crates/looma), and parallel sums are combined in a fixed order, so results are bit-identical whatever the thread count. On a 4-core VM with one million rows of 20 features: OLS fits in 0.13 s, Elastic Net in 0.12 s, binary logistic regression in 0.8 s, predictions run at 16 to 20 million rows per second, a depth-12 decision tree fits in 1.2 s, a 50-tree random forest in 7.3 s, and 100 rounds of gradient boosting in 4.8 s.
+Every estimator is checked against the exact optimum it claims (normal equations, KKT conditions, zero gradients). Prediction has allocation-free `*_into` forms, every loop over rows runs on all cores through [looma](https://crates.io/crates/looma), and parallel sums are combined in a fixed order, so results are bit-identical whatever the thread count. On a 4-core VM with one million rows of 20 features: OLS fits in 0.13 s, Elastic Net in 0.12 s, binary logistic regression in 0.8 s, predictions run at 16 to 20 million rows per second, a depth-12 decision tree fits in 1.2 s, a 50-tree random forest in 7.3 s, 100 rounds of gradient boosting in 4.8 s, and a neural network in 9 s.
 
 ## Arbitrary precision
 
