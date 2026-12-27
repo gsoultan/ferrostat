@@ -1929,3 +1929,35 @@ fn many_rows_and_one_get_the_same_predictions() {
         }
     }
 }
+
+#[test]
+fn lines_for_counts_never_run_away() {
+    // One value in 400 is far out, and all of those share a bin; and where
+    // the mean is low, all counts are 0. Lines fitted to the bins' means could
+    // say anything of values between those.
+    let mut r = Rng::seed_from_u64(3);
+    let n = 40_000;
+    let mut row = || {
+        let far = r.next_f64() < 0.0025;
+        let a = if far {
+            4.0 + 40.0 * r.next_f64().powi(4)
+        } else {
+            r.standard_normal()
+        };
+        [a, r.standard_normal()]
+    };
+    let x: Vec<f64> = (0..n).flat_map(|_| row()).collect();
+    let mean = |v: &[f64]| (0.5 * v[0].min(4.0) + 0.3 * v[1].sin()).exp();
+    let y: Vec<f64> = x.chunks(2).map(|v| mean(v).round()).collect();
+    let x = Matrix::from_vec(n, 2, x).unwrap();
+    for lines in [Some(true), None] {
+        let mut m = GradientBoostingRegressor::new(100).loss(Loss::Poisson);
+        if let Some(lines) = lines {
+            m = m.linear_leaves(lines);
+        }
+        let p = m.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
+        let p = p.predict(&x).unwrap();
+        let worst = (0..n).map(|i| p[i] / mean(x.row(i))).fold(0.0, f64::max);
+        assert!(worst < 4.0, "{lines:?}: {worst} times too high");
+    }
+}

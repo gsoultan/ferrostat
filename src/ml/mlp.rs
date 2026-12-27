@@ -641,9 +641,9 @@ impl Nets {
     }
 }
 
-/// Which networks give the best mean answers together, for what each `told` of
-/// each row and the loss of an answer for a row. The worst alone go first, as
-/// many as make the rest better by more than chance.
+/// Which networks to answer with, for what each `told` of each row and the
+/// loss of an answer for a row. The worst alone go first, as many as make the
+/// mean answers of the rest better by more than chance.
 fn helpful(
     told: &[Vec<f32>],
     loss: impl Fn(usize, f64) -> f64,
@@ -660,27 +660,34 @@ fn helpful(
     order.sort_by(|&a, &b| own[a].total_cmp(&own[b]));
     let rows = told.first().map_or(0, Vec::len);
     let mut sums = try_vec(rows, 0.0f64)?;
-    // Each row's loss with those kept so far.
-    let mut kept = try_vec(rows, 0.0f64)?;
-    let mut many = 1;
-    for (at, &j) in order.iter().enumerate() {
-        for (s, &t) in sums.iter_mut().zip(&told[j]) {
+    for told in told {
+        for (s, &t) in sums.iter_mut().zip(told) {
             *s += f64::from(t);
         }
-        // How much worse the mean of this many is, and its square.
-        let mut worse = [0.0, 0.0, rows as f64];
-        for (i, (s, kept)) in sums.iter().zip(&kept).enumerate() {
-            let by = loss(i, *s / (at + 1) as f64) - kept;
-            worse[0] += by;
-            worse[1] += by * by;
+    }
+    // Each row's loss with those kept so far.
+    let mut kept = try_vec(rows, 0.0f64)?;
+    let mut many = told.len();
+    for left in (1..=told.len()).rev() {
+        if let Some(&worst) = order.get(left) {
+            for (s, &t) in sums.iter_mut().zip(&told[worst]) {
+                *s -= f64::from(t);
+            }
         }
-        shared.sum(&mut worse)?;
-        let [sum, squares, n] = worse;
+        // How much better the mean of those left is, and its square.
+        let mut better = [0.0, 0.0, rows as f64];
+        for (i, (s, kept)) in sums.iter().zip(&kept).enumerate() {
+            let by = kept - loss(i, *s / left as f64);
+            better[0] += by;
+            better[1] += by * by;
+        }
+        shared.sum(&mut better)?;
+        let [sum, squares, n] = better;
         let spread = (squares - sum * sum / n).max(0.0).sqrt();
-        if at == 0 || !(sum > 2.0 * spread) {
-            many = at + 1;
+        if left == told.len() || sum > spread {
+            many = left;
             for (i, (s, kept)) in sums.iter().zip(&mut kept).enumerate() {
-                *kept = loss(i, *s / many as f64);
+                *kept = loss(i, *s / left as f64);
             }
         }
     }
@@ -1232,7 +1239,7 @@ mod tests {
             .collect();
         let fit = |f: MlpClassifier| f.networks(3).fit(&x, &y, &mut rng.clone()).unwrap();
         let (epochs, kept) = fit(MlpClassifier::new().max_epochs(50).weight_decay(0.0)).epochs();
-        assert_eq!((epochs, kept.len()), (50, 3));
+        assert!(epochs == 50 && (1..=3).contains(&kept.len()));
         assert!(kept.iter().any(|&k| k < 25), "{kept:?}");
         let last = fit(MlpClassifier::new().max_epochs(3).validation_fraction(0.0));
         assert_eq!(last.epochs(), (3, vec![3; 3]));

@@ -28,6 +28,12 @@ const D: usize = MOST + 1;
 const SHRINK: f64 = 0.85;
 /// The most features of the line over all rows.
 const WIDEST: usize = 64;
+
+/// Bins that a leaf spans at least along a feature it has a slope for, if
+/// lines are of an answer's logarithm. Within a bin, trees say what training
+/// never sees; a steep line over few bins makes that differ much, and tree
+/// after tree it adds up to a wild answer.
+const FEW: u8 = 8;
 /// The most steps that a feature's line is tried against.
 const STEPS: usize = 32;
 /// Rows taken together when the line over all rows is fitted.
@@ -134,19 +140,36 @@ impl Lines {
 }
 
 /// What fitting lines to many trees shares.
-pub(super) struct Liner {
-    /// Each feature's mean, which its bins' means are taken from.
-    mids: Vec<f64>,
+pub(super) struct Liner<'a> {
+    at: Values<'a>,
     /// Each feature's least and largest value.
     ends: Vec<[f64; 2]>,
-    /// By feature, then by code: the mean of the bin's values from the
-    /// feature's. A missing value is at the feature's mean.
-    means: Vec<[f32; 256]>,
     /// Every row's leaf in the last tree, if it has at most 256, and if it
     /// has more.
     leaves: Vec<u8>,
     many: Vec<u32>,
     sums: Vec<Sums>,
+    /// Whether scores are logarithms of answers.
+    logs: bool,
+}
+
+/// What lines take the features' values for.
+struct Values<'a> {
+    /// The values themselves.
+    x: &'a Matrix,
+    /// Each feature's mean, which its bins' means are taken from.
+    mids: Vec<f64>,
+    /// By feature, then by code: the mean of the bin's values from the
+    /// feature's. A missing value is at the feature's mean.
+    means: Vec<[f32; 256]>,
+    /// By feature, whether the rows of each of its bins are too far apart to
+    /// count as one value: what trees say of these rows would drift from what
+    /// training sees of them, so they count as what they are.
+    wide: Vec<[bool; 256]>,
+    /// The first and last of the codes around the middle one that aren't wide.
+    close: Vec<[u8; 2]>,
+    /// By feature, whether each bin is of one value.
+    exact: Vec<bool>,
 }
 
 /// A leaf's least squares: weights times products of 1 and the features,
@@ -274,7 +297,7 @@ fn dot(fma: bool, a: &[[f32; WIDE]], b: &[[f32; WIDE]]) -> f64 {
 struct Fit<'a> {
     tree: &'a Tree,
     bins: &'a Bins,
-    means: &'a [[f32; 256]],
+    at: &'a Values<'a>,
     paths: &'a [([u32; MOST], usize)],
 }
 
@@ -368,10 +391,7 @@ impl Fit<'_> {
                 }
             }
             (sums.lo[q], sums.hi[q]) = (lo, hi);
-            let means = &self.means[f];
-            for (z, &c) in z[q].iter_mut().zip(codes) {
-                *z = means[usize::from(c)];
-            }
+            self.at.read(f, first, rows, codes, &mut z[q]);
             let (z, hz) = (&z[q], &mut hz[q]);
             for ((o, z), h) in (hz.as_chunks_mut::<WIDE>().0.iter_mut())
                 .zip(z.as_chunks::<WIDE>().0)
@@ -396,6 +416,15 @@ impl Fit<'_> {
 }
 
 impl Sums {
+    /// Makes column `i` one that doesn't vary, which gets no slope.
+    fn leave_out(&mut self, i: usize) {
+        self.square[i] = [0.0; D];
+        for row in &mut self.square[i..] {
+            row[i] = 0.0;
+        }
+        self.right[i] = 0.0;
+    }
+
     fn merge(&mut self, o: &Self) {
         for (a, b) in self.square.iter_mut().zip(&o.square) {
             for (a, b) in a.iter_mut().zip(b) {
@@ -617,8 +646,66 @@ fn paths(t: &Tree) -> Vec<([u32; MOST], usize)> {
     out
 }
 
-impl Liner {
-    pub fn new(x: &Matrix, bins: &Bins, shared: Shared<'_>) -> Result<Self> {
+impl Values<'_> {
+    /// Writes how far feature `f` of the rows `first + rows`, which have these
+    /// `codes`, is from its mean.
+    #[inline(always)]
+    fn read(&self, f: usize, first: usize, rows: &[u16], codes: &[u8], out: &mut [f32]) {
+        let means = &self.means[f];
+        let (mut lo, mut hi) = (u8::MAX, 0);
+        for (z, &c) in out.iter_mut().zip(codes) {
+            *z = means[usize::from(c)];
+            (lo, hi) = (lo.min(c), hi.max(c));
+        }
+        if lo < self.close[f][0] || hi > self.close[f][1] {
+            for ((z, &c), &j) in out.iter_mut().zip(codes).zip(rows) {
+                if self.wide[f][usize::from(c)] {
+                    *z = (self.x.row(first + usize::from(j))[f] - self.mids[f]) as f32;
+                }
+            }
+        }
+    }
+
+    /// How far feature `f` of row `i`, which has code `c`, is from its mean.
+    #[inline(always)]
+    fn one(&self, i: usize, f: usize, c: u8) -> f64 {
+        if self.wide[f][usize::from(c)] {
+            self.x.row(i)[f] - self.mids[f]
+        } else {
+            f64::from(self.means[f][usize::from(c)])
+        }
+    }
+}
+
+/// Marks the bins whose rows, of these counts, sums and squares, are spread
+/// over more than a tenth of what the middle four fifths of all rows are, and
+/// gives the first and last code around the `middle` one that aren't.
+fn find_wide(sums: &[[f64; 3]; 256], middle: usize, wide: &mut [bool; 256]) -> [u8; 2] {
+    let total: f64 = sums.iter().map(|s| s[0]).sum();
+    let mean = |s: &[f64; 3]| s[1] / s[0];
+    let (mut before, mut lo, mut hi) = (0.0, 0.0, 0.0);
+    for s in sums.iter().filter(|s| s[0] > 0.0) {
+        if before <= 0.1 * total {
+            lo = mean(s);
+        }
+        if before <= 0.9 * total {
+            hi = mean(s);
+        }
+        before += s[0];
+    }
+    // For normal values the middle is 2.6 standard deviations wide.
+    let far = 0.04 * (hi - lo);
+    for (w, s) in wide.iter_mut().zip(sums) {
+        *w = s[0] > 1.0 && s[2] / s[0] - mean(s) * mean(s) > far * far;
+    }
+    let middle = middle.min(255);
+    let from = wide[..middle].iter().rposition(|w| *w).map_or(0, |i| i + 1);
+    let to = (wide[middle..].iter().position(|w| *w)).map_or(255, |i| (middle + i).max(1) - 1);
+    [from as u8, to as u8]
+}
+
+impl<'a> Liner<'a> {
+    pub fn new(x: &'a Matrix, bins: &Bins, logs: bool, shared: Shared<'_>) -> Result<Self> {
         let (n, d) = (bins.n, bins.d);
         let cells = d.checked_mul(256).ok_or(TOO_LARGE)?;
         // Each feature's middle cut, which sums are taken from first.
@@ -628,7 +715,7 @@ impl Liner {
         let blocks = par::block_count(n, 2 * cells);
         let mut sums = try_vec(blocks, Vec::new())?;
         for s in &mut sums {
-            *s = try_vec(cells, [0.0f64; 2])?;
+            *s = try_vec(cells, [0.0f64; 3])?;
         }
         par::blocks(&mut sums, n, 4 * d, |rows, sums| {
             for i in rows {
@@ -639,6 +726,7 @@ impl Liner {
                     if !v.is_nan() {
                         s[0] += 1.0;
                         s[1] += v - near;
+                        s[2] += (v - near) * (v - near);
                     }
                 }
             }
@@ -646,7 +734,7 @@ impl Liner {
         let (all, rest) = sums.split_at_mut(1);
         for r in rest.iter() {
             for (a, b) in all[0].iter_mut().zip(r) {
-                *a = [a[0] + b[0], a[1] + b[1]];
+                *a = [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
             }
         }
         shared.sum(all[0].as_flattened_mut())?;
@@ -675,6 +763,19 @@ impl Liner {
         ends.iter_mut().for_each(|e| e[0] = -e[0]);
         let mut mids = try_vec(d, 0.0)?;
         let mut means = try_vec(d + 1, [0.0f32; 256])?;
+        let mut wide = try_vec(d, [false; 256])?;
+        let mut close = try_vec(d, [0, 255])?;
+        let mut exact = try_vec(d, false)?;
+        for (((s, wide), close), cuts) in (all[0].as_chunks::<256>().0.iter())
+            .zip(&mut wide)
+            .zip(&mut close)
+            .zip(&bins.cuts)
+        {
+            *close = find_wide(s, cuts.len() / 2, wide);
+        }
+        for (e, s) in exact.iter_mut().zip(all[0].as_chunks::<256>().0) {
+            *e = (s.iter()).all(|s| s[0] * s[2] - s[1] * s[1] <= 1e-9 * s[0] * s[2]);
+        }
         for (((s, near), mid), means) in (all[0].as_chunks::<256>().0.iter().zip(&near))
             .zip(&mut mids)
             .zip(&mut means)
@@ -689,12 +790,19 @@ impl Liner {
             }
         }
         Ok(Self {
-            mids,
+            at: Values {
+                x,
+                mids,
+                means,
+                wide,
+                close,
+                exact,
+            },
             ends,
-            means,
             leaves: try_vec(n, 0u8)?,
             many: Vec::new(),
             sums: Vec::new(),
+            logs,
         })
     }
 
@@ -790,10 +898,10 @@ impl Liner {
             line.terms.push(Term {
                 feature: f as u32,
                 slope,
-                mid: self.mids[f],
+                mid: self.at.mids[f],
                 lo: self.ends[f][0],
                 hi: self.ends[f][1],
-                none: self.mids[f],
+                none: self.at.mids[f],
             });
         }
         Ok(line)
@@ -842,7 +950,7 @@ impl Liner {
             }
             let mut halves = [[(0.0, 0.0, 0.0); 256]; 2];
             for (half, sums) in halves.iter_mut().zip(sums.as_chunks::<512>().0) {
-                let bins = sums.as_chunks::<2>().0.iter().zip(&self.means[f]);
+                let bins = sums.as_chunks::<2>().0.iter().zip(&self.at.means[f]);
                 for (p, (s, &z)) in half.iter_mut().zip(bins) {
                     if s[0] > 0.0 {
                         *p = (s[0], f64::from(z), score(s[1] / s[0]));
@@ -898,7 +1006,7 @@ impl Liner {
                     *r = if h > 0.0 { -g / *o } else { 0.0 };
                 }
                 for (col, &f) in cols.as_chunks_mut::<CHUNK>().0.iter_mut().zip(on) {
-                    let means = &self.means[f];
+                    let means = &self.at.means[f];
                     let codes = &bins.column(f)[at..at + len];
                     for ((z, &c), r) in col.iter_mut().zip(codes).zip(&*one) {
                         *z = means[usize::from(c)] * r;
@@ -927,10 +1035,10 @@ impl Liner {
 
     /// What a line over all rows says of a row with these codes.
     #[inline]
-    pub fn tell(&self, line: &Whole, codes: &[u8]) -> f64 {
+    pub fn tell(&self, line: &Whole, i: usize, codes: &[u8]) -> f64 {
         line.terms.iter().fold(line.value, |v, t| {
             let f = t.feature as usize;
-            v + t.slope * f64::from(self.means[f][usize::from(codes[f])])
+            v + t.slope * self.at.one(i, f, codes[f])
         })
     }
 
@@ -950,7 +1058,7 @@ impl Liner {
                 let at = (first + r) * run;
                 for i in at..(at + run).min(n) {
                     let codes = &bins.codes[i * d..(i + 1) * d];
-                    add(s, i - at, self.tell(line, codes));
+                    add(s, i - at, self.tell(line, i, codes));
                 }
             }
         });
@@ -991,7 +1099,7 @@ impl Liner {
         let fit = Fit {
             tree: t,
             bins,
-            means: &self.means,
+            at: &self.at,
             paths: &paths,
         };
         if count <= 256 {
@@ -1017,11 +1125,17 @@ impl Liner {
         };
         lines.starts.push(0);
         for (l, ((path, m), s)) in paths.iter().zip(all).enumerate() {
+            for (q, &f) in path[..*m].iter().enumerate() {
+                let across = s.hi[q].saturating_sub(s.lo[q]);
+                if self.logs && across < FEW && !self.at.exact[f as usize] {
+                    s.leave_out(q + 1);
+                }
+            }
             if let Some((w, mean)) = s.solve(m + 1, lambda) {
                 // The furthest from 0 that the line may be in the leaf's bins.
                 let mut far = w[0].abs();
                 for (q, &f) in path[..*m].iter().enumerate() {
-                    let of = |c: u8| f64::from(self.means[f as usize][usize::from(c)]);
+                    let of = |c: u8| f64::from(self.at.means[f as usize][usize::from(c)]);
                     let side = |c: u8| (of(c) - mean[q + 1]).abs();
                     far += w[q + 1].abs() * side(s.lo[q]).max(side(s.hi[q]));
                 }
@@ -1037,7 +1151,7 @@ impl Liner {
                         continue;
                     }
                     let f_ = f as usize;
-                    let (mid, cuts, ends) = (self.mids[f_], &bins.cuts[f_], self.ends[f_]);
+                    let (mid, cuts, ends) = (self.at.mids[f_], &bins.cuts[f_], self.ends[f_]);
                     let (lo, hi) = (usize::from(s.lo[q]), usize::from(s.hi[q]));
                     lines.terms.push(Term {
                         feature: f,
@@ -1114,7 +1228,7 @@ impl Liner {
     /// Writes what a leaf's `terms` say of its rows, `first + rows`.
     #[inline(always)]
     fn say(&self, terms: &[Term], bins: &Bins, first: usize, rows: &[u16], out: &mut [f32]) {
-        let (mut v, mut codes) = ([0.0f32; SIDE], [0u8; SIDE]);
+        let (mut v, mut z, mut codes) = ([0.0f32; SIDE], [0.0f32; SIDE], [0u8; SIDE]);
         let codes = &mut codes[..rows.len()];
         for t in terms {
             let f = t.feature as usize;
@@ -1122,10 +1236,11 @@ impl Liner {
             for (c, &j) in codes.iter_mut().zip(rows) {
                 *c = column[usize::from(j)];
             }
-            let (means, slope) = (&self.means[f], t.slope as f32);
-            let mid = (t.mid - self.mids[f]) as f32;
-            for (v, &c) in v.iter_mut().zip(&*codes) {
-                *v += slope * (means[usize::from(c)] - mid);
+            let slope = t.slope as f32;
+            self.at.read(f, first, rows, codes, &mut z);
+            let mid = (t.mid - self.at.mids[f]) as f32;
+            for (v, z) in v.iter_mut().zip(&z[..rows.len()]) {
+                *v += slope * (z - mid);
             }
         }
         for (v, &j) in v.iter().zip(rows) {

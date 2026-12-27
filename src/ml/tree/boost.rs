@@ -444,7 +444,7 @@ fn start(
             for i in rows {
                 let codes = &bins.codes[i * d..(i + 1) * d];
                 for ((f, line), base) in f.iter_mut().zip(&lines).zip(base) {
-                    *f = base + by * liner.tell(line, codes);
+                    *f = base + by * liner.tell(line, i, codes);
                 }
                 *sum += obj.loss(f, y[i]);
             }
@@ -1554,7 +1554,7 @@ fn boost(
         None
     };
     let mut liner = if lines > 0 {
-        Some(Liner::new(&prep.x, &bins, shared)?)
+        Some(Liner::new(&prep.x, &bins, obj.log_link(), shared)?)
     } else {
         None
     };
