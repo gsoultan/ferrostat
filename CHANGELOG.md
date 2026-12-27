@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased: boosted trees that see pairs of features
+
+- On tables of more than 16,384 rows both boosters now look at pairs of
+  features for the splits near the top of a tree. A feature that only flips
+  the sign of another's effect, or multiplies it, gains nothing when split on
+  alone and used to be found late or by luck. On 1,000,000 rows of such a
+  target the error falls from 0.043 to 0.015, and from 0.10 to 0.008 with
+  linear leaves; two classes that depend on a product go from 0.0021 to
+  0.0005. Training takes up to 0.4 s longer. Trees grown on a GPU, in a
+  group, or with one tree for all classes don't have this yet.
+
 ## Unreleased: faster nearest neighbours
 
 - `KnnClassifier` and `KnnRegressor` rule most rows out by distances in single

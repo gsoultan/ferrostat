@@ -245,6 +245,12 @@ impl Criterion for BoostCrit<'_> {
             least: self.min_child_weight,
         })
     }
+    fn look(&self) -> Option<Ridge> {
+        Some(Ridge {
+            lambda: self.lambda,
+            least: self.min_child_weight,
+        })
+    }
     /// Gradient over smoothed Hessian, as LightGBM orders categories.
     fn cat_key(&self, s: &[f64], _o: usize) -> f64 {
         s[1] / (s[0] + CAT_SMOOTH)
@@ -659,9 +665,11 @@ macro_rules! boost_setters {
         /// numbers) the processor grows the trees as if no GPU was set.
         /// The table must fit in the GPU's memory.
         ///
-        /// A GPU's model predicts as well as the processor's but is not
-        /// the same to the bit: it rounds and draws rows differently. A
-        /// GPU that the system does not have is an error.
+        /// A GPU's model is not the same as the processor's: it rounds and
+        /// draws rows differently, and does not look at pairs of features,
+        /// so where the target depends on products or on one feature
+        /// flipping another's effect it predicts less well. A GPU that the
+        /// system does not have is an error.
         pub fn device(mut self, device: Device) -> Self {
             self.params.device = device;
             self
@@ -1434,6 +1442,7 @@ fn boost(
                 r.gather(g)?;
                 let seed = seed.wrapping_add((g as u64) << 24);
                 let fit = if q.load(&bins, &features, Some(&r.rows), &r.drawn, seed)? {
+                    q.looks.output = g;
                     q.idx.clear();
                     q.idx.extend(0..r.rows.len() as u32);
                     let grown = if multi {
@@ -1553,6 +1562,7 @@ fn boost(
                 quantized = q.load(&bins, &features, None, &grads, seed)?;
             }
             let tree = if let (true, Some(q)) = (quantized, quant.as_mut()) {
+                q.looks.output = class;
                 q.idx.clear();
                 q.idx.extend_from_slice(&rows);
                 let mut grown = if multi {
@@ -1713,7 +1723,8 @@ macro_rules! booster_accessors {
         }
 
         /// Each feature's share of the total split gain; sums to 1 unless
-        /// no split was made.
+        /// no split was made. A split made for the sake of those after it
+        /// counts for what they gain by it.
         pub fn feature_importances(&self) -> &[f64] {
             &self.b.importances
         }
@@ -1726,6 +1737,11 @@ macro_rules! booster_accessors {
 /// score: L1/L2 leaf penalties, minimum split gain, minimum child Hessian,
 /// row and column subsampling, monotone constraints and early stopping, on
 /// histogram (binned) split search.
+///
+/// On more than 16,384 rows the splits near the top of a tree are chosen
+/// with those that would follow them, by a look at pairs of features on a
+/// sample of the rows. That finds a feature that only multiplies another's
+/// effect or flips its sign, which no search one feature at a time sees.
 ///
 /// Leaves of [`Loss::AbsoluteError`] and [`Loss::Quantile`] trees are
 /// refitted to the quantile of their rows' residuals, as scikit-learn does.

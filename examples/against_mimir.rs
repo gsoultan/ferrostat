@@ -244,19 +244,27 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
         let rng = || Rng::seed_from_u64(1);
         if t.kind < 2 {
             let loss = [Loss::SquaredError, Loss::Poisson][t.kind];
-            report(name, "boosted_trees", repeats, &t.truth, || {
-                let start = Instant::now();
-                let mut m = GradientBoostingRegressor::new(100)
-                    .max_depth(6)
-                    .learning_rate(0.1)
-                    .loss(loss)
-                    .device(device);
-                if let Some(rows) = split_rows {
-                    m = m.split_rows(rows);
+            for lines in [false, true] {
+                // The processor alone fits lines.
+                if lines && gpu {
+                    continue;
                 }
-                let m = m.fit(&t.x, &t.y, &mut rng()).unwrap();
-                (start.elapsed().as_secs_f64(), m.predict(&t.test).unwrap())
-            });
+                let model = ["boosted_trees", "boosted_trees_lines"][usize::from(lines)];
+                report(name, model, repeats, &t.truth, || {
+                    let start = Instant::now();
+                    let mut m = GradientBoostingRegressor::new(100)
+                        .max_depth(6)
+                        .learning_rate(0.1)
+                        .loss(loss)
+                        .linear_leaves(lines)
+                        .device(device);
+                    if let Some(rows) = split_rows {
+                        m = m.split_rows(rows);
+                    }
+                    let m = m.fit(&t.x, &t.y, &mut rng()).unwrap();
+                    (start.elapsed().as_secs_f64(), m.predict(&t.test).unwrap())
+                });
+            }
             if !gpu && split_rows.is_none() && name == "friedman" {
                 report(name, "random_forest", repeats, &t.truth, || {
                     let start = Instant::now();
@@ -280,16 +288,20 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
             continue;
         }
         let y: Vec<usize> = t.y.iter().map(|&v| v as usize).collect();
-        for together in [false, true] {
-            if together && (gpu || t.kind == 2) {
+        for (model, lines, together) in [
+            ("boosted_trees", false, false),
+            ("boosted_trees_lines", true, false),
+            ("boosted_trees_vector", false, true),
+        ] {
+            if gpu && (lines || together) || together && t.kind == 2 {
                 continue;
             }
-            let model = ["boosted_trees", "boosted_trees_vector"][usize::from(together)];
             report(name, model, repeats, &t.truth, || {
                 let start = Instant::now();
                 let mut m = GradientBoostingClassifier::new(100)
                     .max_depth(6)
                     .learning_rate(0.1)
+                    .linear_leaves(lines)
                     .multi_output_tree(together)
                     .device(device);
                 if let Some(rows) = split_rows {

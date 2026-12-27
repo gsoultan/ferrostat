@@ -26,6 +26,7 @@ use super::grow::{
     deal, partition, CatSet, Criterion, GrowConfig, Node, Ridge, Rule, SearchCtx, Split, Tree,
 };
 use super::grow::{LEAF, NO_SET};
+use super::pairs::{open, pack, Look, Looks, CELLS, DEPTH, RUN, SAMPLE};
 use crate::error::{Result, StatError};
 use crate::ml::{par, try_vec, with_scratch};
 use looma::prelude::*;
@@ -75,6 +76,8 @@ pub(super) struct QuantWork {
     /// Whether the records hold a sample, whose codes the table's columns
     /// can't be asked for.
     sampled: bool,
+    /// Which trees are looked at for pairs of features.
+    pub looks: Looks,
 }
 
 /// Rows `idx[start..end]` ending at `node`: a leaf, or a split of the last
@@ -436,6 +439,7 @@ impl QuantWork {
             states: Vec::new(),
             n,
             sampled: false,
+            looks: Looks::default(),
         })
     }
 
@@ -658,6 +662,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
             states,
             n,
             sampled,
+            looks,
         } = work;
         let r = Recs {
             recs: &recs[..*n * *stride],
@@ -683,6 +688,13 @@ impl<C: Criterion> QuantGrower<'_, C> {
         let mut done: Vec<Cand> = Vec::new();
         let mut spans: Vec<Span> = Vec::new();
         let mut open: Vec<Cand> = Vec::new();
+        // Leaves only follow the root's split, or too few rows for a sample.
+        let look = self.crit.look().is_some()
+            && *pairs == 1
+            && self.config.max_depth > 1
+            && idx.len() >= 16 * RUN
+            && looks.due();
+        let mut found = false;
         settle(root, &mut open, &mut done, pool, &mut held, max_held);
 
         let best_first = self.config.max_leaves != usize::MAX;
@@ -710,7 +722,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
                 // Hand each parent its rows and its buffers.
                 let (mut idx_rest, mut tmp_rest) = (&mut idx[..], &mut tmp[..]);
                 let mut off = 0;
-                for parent in batch.drain(..) {
+                for mut parent in batch.drain(..) {
                     let (s, e) = (parent.start, parent.end);
                     let (_, t) = std::mem::take(&mut idx_rest).split_at_mut(s - off);
                     let (i, t) = t.split_at_mut(e - s);
@@ -719,6 +731,9 @@ impl<C: Criterion> QuantGrower<'_, C> {
                     let (w, t) = t.split_at_mut(e - s);
                     tmp_rest = t;
                     off = e;
+                    if look && parent.depth < DEPTH && parent.depth + 1 < self.config.max_depth {
+                        found |= self.look(r, shape, i, &mut parent, looks, importance)?;
+                    }
                     let mut spare = [None, None];
                     if parent.depth + 1 < self.config.max_depth {
                         spare[0] = Some(take(pool, hist_len)?);
@@ -803,6 +818,9 @@ impl<C: Criterion> QuantGrower<'_, C> {
             }
             open.append(&mut next);
         }
+        if look {
+            looks.done(found);
+        }
         for mut c in open {
             pool.extend(c.hist.take());
             done.push(c);
@@ -827,6 +845,144 @@ impl<C: Criterion> QuantGrower<'_, C> {
             spans,
             bounds: done.iter().map(|c| (c.lo, c.hi)).collect(),
         })
+    }
+
+    /// Gives a node near the top the split that does best with those after
+    /// it, if that is clearly better than the one that does best alone, and
+    /// returns whether it did.
+    fn look(
+        &self,
+        r: Recs<'_>,
+        shape: Shape,
+        rows: &[u32],
+        c: &mut Cand,
+        looks: &Looks,
+        importance: &[f64],
+    ) -> Result<bool> {
+        let (Some(split), Some(hist), Some(ridge)) = (&c.split, &c.hist, self.crit.look()) else {
+            return Ok(false);
+        };
+        let bins = self.bins;
+        // Where in the records the features are that hold amounts, none
+        // missing.
+        let mut feats: Vec<usize> = (0..r.features.len())
+            .filter(|&p| {
+                let f = r.features[p] as usize;
+                !bins.kinds.is_cat(f)
+                    && !bins.kinds.missing[f]
+                    && self.crit.monotone(f) == 0
+                    && !bins.cuts[f].is_empty()
+            })
+            .collect();
+        looks.draw(&mut feats, |p| {
+            let f = r.features[p] as usize;
+            if f == split.feature {
+                f64::INFINITY
+            } else {
+                importance[f]
+            }
+        });
+        let now = feats
+            .iter()
+            .position(|&p| r.features[p] as usize == split.feature);
+        // Whole runs of rows, spread evenly.
+        let runs = (rows.len() / RUN).min(SAMPLE / RUN);
+        let (Some(now), true) = (now, runs >= 16) else {
+            return Ok(false);
+        };
+        let (d, m) = (feats.len(), runs * RUN);
+        let run = |k: usize| {
+            let at = (k as u64 * (rows.len() / RUN) as u64 / runs as u64) as usize * RUN;
+            rows[at..at + RUN]
+                .iter()
+                .map(|&i| &r.recs[i as usize * r.stride..(i as usize + 1) * r.stride])
+        };
+        let mut groups = try_vec(d, [0u8; 256])?;
+        for (to, &p) in groups.iter_mut().zip(&feats) {
+            let n = bins.cuts[r.features[p] as usize].len() + 1;
+            for (c, o) in to.iter_mut().take(n).enumerate() {
+                *o = (c * CELLS / n) as u8;
+            }
+        }
+        let mut cells = try_vec(d * m, 0u8)?;
+        let mut stats = try_vec(m, 0i64)?;
+        cells
+            .par_chunks_mut(d * RUN)
+            .zip(stats.par_chunks_mut(RUN))
+            .enumerate()
+            .for_each(|(k, (cells, stats))| {
+                for (j, (rec, s)) in run(k).zip(stats).enumerate() {
+                    let v = |k: usize| i16::from_le_bytes([rec[r.at + k], rec[r.at + k + 1]]);
+                    *s = pack(v(0), v(2));
+                    let cells = cells.as_chunks_mut::<RUN>().0;
+                    for ((c, to), &p) in cells.iter_mut().zip(&groups).zip(&feats) {
+                        c[j] = to[usize::from(rec[p])];
+                    }
+                }
+            });
+        // A few huge gradients would drown the rest.
+        let all: f64 = stats.iter().map(|&s| open(s)[1].abs()).sum();
+        let most = (5.0 * all / m as f64).min(f64::from(i16::MAX)) as i16;
+        let (mut gg, mut hh) = (0.0, 0.0);
+        for s in &mut stats {
+            let [h, g] = open(*s).map(|v| v as i16);
+            let g = g.clamp(-most, most);
+            *s = pack(h, g);
+            hh += f64::from(h) * r.unit[0];
+            gg += (f64::from(g) * r.unit[1]).powi(2);
+        }
+        let share = m as f64 / rows.len() as f64;
+        let look = Look {
+            d,
+            cells: &cells,
+            stats: &stats,
+            unit: r.unit,
+            ridge: Ridge {
+                lambda: ridge.lambda * share,
+                least: ridge.least * share,
+            },
+        };
+        let all = look.all()?;
+        let mut best = all[now];
+        for p in &all {
+            if p.score > best.score {
+                best = *p;
+            }
+        }
+        // By more than chance gives the best of so many pairs.
+        let (old, chance) = (all[now].score, gg / hh);
+        let whole: i64 = stats.iter().sum();
+        let base = look.score(whole);
+        if best.feature == now
+            || !(best.score - old > 10.0 * chance && best.score - base > 1.03 * (old - base))
+        {
+            return Ok(false);
+        }
+        let p = feats[best.feature];
+        let mut codes = try_vec(m, 0u8)?;
+        for (k, o) in codes.as_chunks_mut::<RUN>().0.iter_mut().enumerate() {
+            for (o, rec) in o.iter_mut().zip(run(k)) {
+                *o = rec[p];
+            }
+        }
+        let Some(bin) = look.refine(best, &codes) else {
+            return Ok(false);
+        };
+        let f = r.features[p] as usize;
+        let (dim, fl) = (self.crit.dim(), shape.slots * shape.lanes);
+        let mut h = try_vec(bins.max_bins * dim, 0.0)?;
+        r.widen_all(&hist[p * fl..(p + 1) * fl], shape.lanes, &mut h, dim);
+        let mut split = super::grow::read_split(self.crit, bins, f, &h, 0.0, 2 * bin)?;
+        let right = self.right_sums(c, &split);
+        if !self.crit.valid(&split.left) || !self.crit.valid(&right) {
+            return Ok(false);
+        }
+        // Alone it may gain nothing; the feature counts for what it adds.
+        let score = |s: &[f64]| self.crit.score(s, c.lo, c.hi);
+        let own = score(&split.left) + score(&right) - score(&c.sums);
+        split.gain = own.max((best.score - old) / share);
+        c.split = Some(split);
+        Ok(true)
     }
 
     /// Whether `parent`'s children end the tree and may keep its rows

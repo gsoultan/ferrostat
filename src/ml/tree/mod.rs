@@ -31,6 +31,7 @@ mod grow;
 mod isolation;
 mod linear;
 mod packed;
+mod pairs;
 mod quant;
 mod sampled;
 pub(crate) mod simd;
