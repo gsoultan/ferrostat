@@ -41,7 +41,9 @@ the same arithmetic: PyTorch would gain from averaging small networks too.
 ferrostat's settings were chosen on tables like these. TensorFlow does
 badly on three_classes because its network fits the sine in one class by a line
 and stays there, which is no slip in the benchmark. mimir's error there is as
-large; the reason wasn't looked into.
+large; the reason wasn't looked into. The weight decay for rare classes was
+chosen last; on three more draws of rare_class that nothing was chosen on
+(seeds 41 to 43) ferrostat's error is 0.0123 and TensorFlow's 0.0217.
 
 | table | ferrostat | PyTorch | PyTorch, Muon | TensorFlow | mimir |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -51,9 +53,9 @@ large; the reason wasn't looked into.
 | steps | 10 s, **120** | 31 s, 132 | 19 s, 121 | 36 s, 123 | 42 s, 131 |
 | heavy_noise | 9 s, **2.53** | 30 s, 4.63 | 18 s, 2.83 | 32 s, 3.6 | 42 s, 4.38 |
 | counts | 9 s, **0.893** | 31 s, 1.31 | 19 s, 0.946 | 36 s, 1.01 | 42 s, 1.32 |
-| two_classes | 10 s, **0.0847** | 30 s, 0.154 | 20 s, 0.0883 | 34 s, 0.125 | 45 s, 0.152 |
-| rare_class | 10 s, 0.0197 | 28 s, 0.0243 | 20 s, 0.027 | 37 s, **0.017** | 46 s, 0.032 |
-| three_classes | 10 s, **0.0943** | 28 s, 0.227 | 20 s, 0.134 | 36 s, 7.88 | 46 s, 7.68 |
+| two_classes | 10 s, **0.0849** | 30 s, 0.154 | 20 s, 0.0883 | 34 s, 0.125 | 45 s, 0.152 |
+| rare_class | 10 s, **0.0141** | 28 s, 0.0243 | 20 s, 0.027 | 37 s, 0.017 | 46 s, 0.032 |
+| three_classes | 10 s, **0.0931** | 28 s, 0.227 | 20 s, 0.134 | 36 s, 7.88 | 46 s, 7.68 |
 
 ### Boosted trees
 
@@ -140,9 +142,9 @@ Networks:
 | steps | 10.5 s, **121** | 48.4 s, 127 | 36.7 s, 123 | 69.2 s, 125 |
 | heavy_noise | 12.1 s, **2.12** | 51.5 s, 4.01 | 34.8 s, 2.44 | 67.7 s, 3.23 |
 | counts | 12.2 s, **0.952** | 50.5 s, 1.46 | 36.8 s, 1.01 | 68.8 s, 1.06 |
-| two_classes | 10.9 s, **0.072** | 48.1 s, 0.163 | 38.2 s, 0.079 | 68.4 s, 0.122 |
-| rare_class | 10.7 s, **0.018** | 52.4 s, 0.029 | 39.9 s, 0.03 | 62.7 s, 0.019 |
-| three_classes | 9.7 s, **0.091** | 51.0 s, 0.204 | 41.1 s, 0.138 | 64.6 s, 7.84 |
+| two_classes | 12.3 s, **0.074** | 48.1 s, 0.163 | 38.2 s, 0.079 | 68.4 s, 0.122 |
+| rare_class | 13.8 s, **0.014** | 52.4 s, 0.029 | 39.9 s, 0.03 | 62.7 s, 0.019 |
+| three_classes | 9.8 s, **0.091** | 51.0 s, 0.204 | 41.1 s, 0.138 | 64.6 s, 7.84 |
 
 PyTorch (DistributedDataParallel over gloo) and TensorFlow
 (MultiWorkerMirroredStrategy) add up gradients after every batch of 2,048 rows,

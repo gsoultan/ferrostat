@@ -124,7 +124,9 @@ macro_rules! setters {
             }
 
             /// Decoupled weight decay. Unset, it is 0.2 for few rows and falls
-            /// to 0.011 for a million: `0.2 / (1 + rows / 60000)`.
+            /// to 0.011 for a million: `0.2 / (1 + rows / 60000)`. With a
+            /// rare class the rows count for less, by the entropy of the
+            /// classes, and the decay is larger.
             pub fn weight_decay(mut self, wd: f64) -> Self {
                 self.config.weight_decay = Some(wd);
                 self
@@ -572,6 +574,25 @@ fn standard(row: &[f64], shift: &[f64], scale: &[f64], out: &mut [f32]) {
     }
 }
 
+/// How many rows of evenly spread classes would tell as much as the `total`
+/// rows of all members do: a rare class makes most rows say next to nothing.
+fn telling(target: Target<'_>, total: usize, k: usize, shared: Shared<'_>) -> Result<f64> {
+    let Target::Classes(y) = target else {
+        return Ok(total as f64);
+    };
+    let mut counts = try_vec(k, 0.0)?;
+    for &c in y {
+        if let Some(n) = counts.get_mut(c) {
+            *n += 1.0;
+        }
+    }
+    shared.sum(&mut counts)?;
+    let entropy: f64 = (counts.iter().filter(|&&n| n > 0.0))
+        .map(|&n| n * (total as f64 / n).ln())
+        .sum();
+    Ok(entropy / (k as f64).ln())
+}
+
 /// Trains the networks, of `out` outputs.
 fn train(
     c: &Config,
@@ -625,7 +646,10 @@ fn train(
         batch,
         epochs,
         rate: c.learning_rate,
-        decay: (c.weight_decay).unwrap_or(0.2 / (1.0 + total as f64 / 60_000.0)),
+        decay: match c.weight_decay {
+            Some(v) => v,
+            None => 0.2 / (1.0 + telling(target, total, out, shared)? / 60_000.0),
+        },
     };
     // Each network draws from its own stream, so that they can train side by
     // side.
