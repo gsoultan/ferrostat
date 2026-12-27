@@ -519,6 +519,28 @@ impl Rounds {
         }
     }
 
+    /// Every row's scores so far, less `from`, output by output.
+    pub fn scores(&self, from: f64) -> Result<Vec<f32>> {
+        let (n, k) = (self.n, self.k);
+        let len = n.checked_mul(k).ok_or(TOO_LARGE)?;
+        let mut out = try_vec(len, 0.0f32)?;
+        for (c, out) in out.chunks_exact_mut(n).enumerate() {
+            let (place, at) = (&self.places[c / self.pairs], c % self.pairs);
+            let each = place.values.len() / self.pairs;
+            let values = &place.values[at * each..(at + 1) * each];
+            for (i, o) in out.iter_mut().enumerate() {
+                let node = match (values.is_empty(), place.narrow) {
+                    (true, _) => None,
+                    (_, true) => Some(usize::from(place.nodes[i])),
+                    _ => Some(place.leaves[i] as usize),
+                };
+                let new = node.and_then(|l| values.get(l)).copied().unwrap_or(0.0);
+                *o = (self.scores[i / SIDE * k + c][i % SIDE] + new - from) as f32;
+            }
+        }
+        Ok(out)
+    }
+
     /// Row `i`'s statistics of group `g`, in full precision, from the scores
     /// the round began with.
     pub fn row(&self, obj: Obj, y: &[f64], g: usize, i: usize, out: &mut [f64]) {

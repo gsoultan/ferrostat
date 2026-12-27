@@ -840,16 +840,17 @@ fn words(bytes: usize) -> usize {
 impl Forge {
     /// Brings a table to a device. `codes` are by column, `cuts` has each
     /// feature's number of cuts and whether values are missing, whose code
-    /// is one past the last bin. The scores start at `base`.
+    /// is one past the last bin. `start` has the rows' scores so far, output by
+    /// output.
     pub fn new(
         device: Device,
         plan: &Plan,
         codes: &[u8],
         cuts: &[(usize, bool)],
         y: &[f32],
-        base: &[f32],
+        start: &[f32],
     ) -> Result<Self> {
-        Self::over(&opened(device)?, plan, codes, cuts, y, base)
+        Self::over(&opened(device)?, plan, codes, cuts, y, start)
     }
 
     pub(super) fn over(
@@ -858,14 +859,14 @@ impl Forge {
         codes: &[u8],
         cuts: &[(usize, bool)],
         y: &[f32],
-        base: &[f32],
+        start: &[f32],
     ) -> Result<Self> {
         let (n, d, k) = (plan.rows, plan.features, plan.outputs);
         if !plan.fits()
             || codes.len() != n * d
             || cuts.len() != d
             || y.len() != n
-            || base.len() != k
+            || start.len() != n * k
         {
             return Err(StatError::InvalidParameter("a table of another shape"));
         }
@@ -896,8 +897,10 @@ impl Forge {
         let mut targets = new(stride)?;
         targets.host_mut(n)?.copy_from_slice(y);
         let mut score = new(stride * k)?;
-        for (s, &b) in score.host_mut(stride * k)?.chunks_mut(stride).zip(base) {
-            s.fill(b);
+        for (s, from) in (score.host_mut(stride * k)?.chunks_mut(stride)).zip(start.chunks(n)) {
+            let (s, rest) = s.split_at_mut(n);
+            s.copy_from_slice(from);
+            rest.fill(0.0);
         }
         // No tree yet: every row at a leaf worth nothing.
         let mut place = new(words(stride) * k)?;
@@ -1251,8 +1254,8 @@ mod tests {
 
     impl Table {
         fn forge(&self, dev: &Arc<dyn Driver>) -> Forge {
-            let base = vec![0.0; self.plan.outputs];
-            Forge::over(dev, &self.plan, &self.codes, &self.cuts, &self.y, &base).unwrap()
+            let start = vec![0.0; self.plan.outputs * self.plan.rows];
+            Forge::over(dev, &self.plan, &self.codes, &self.cuts, &self.y, &start).unwrap()
         }
 
         fn leaf(&self, t: &[Grown], i: usize) -> (usize, f32) {
@@ -1493,8 +1496,8 @@ mod tests {
         (t.plan.depth, t.plan.features) = (6, 1 << 24);
         assert!(!t.plan.fits());
         for (_, dev) in devices() {
-            let base = [0.0];
-            assert!(Forge::over(dev, &t.plan, &t.codes, &t.cuts, &t.y, &base).is_err());
+            let start = vec![0.0; t.plan.rows];
+            assert!(Forge::over(dev, &t.plan, &t.codes, &t.cuts, &t.y, &start).is_err());
         }
     }
 }

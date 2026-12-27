@@ -402,6 +402,9 @@ const CAP: f64 = 3.0;
 /// noise and corners, for which plain leaves do as well in less time.
 const LINED: [f64; 2] = [3.0, 2.0];
 
+/// The same before a GPU goes on.
+const HANDED: f64 = 1.0;
+
 /// The line over all rows that each output's scores start with. Where whole
 /// lines would not lower the loss they are made shorter.
 fn start(
@@ -1332,6 +1335,7 @@ fn boost(
     rng: &mut Rng,
     shared: Shared<'_>,
 ) -> Result<Booster> {
+    let given = val;
     let prep = prepare(x, &params.cats)?;
     check_len(x.rows(), y.len())?;
     let (n, d) = x.shape();
@@ -1490,42 +1494,38 @@ fn boost(
         && !by_level
         && params.monotone.iter().all(|&m| m == 0)
         && bins.kinds.cats.iter().all(|&c| c == 0);
-    if params.device != Device::Cpu {
+    // Settings that the CPU takes should not hide a missing device.
+    params.device.check()?;
+    let device = forged::Task {
+        device: params.device,
+        bins: &bins,
+        y,
+        k,
+        from: if matches!(obj, Obj::Squared) {
+            base[0]
+        } else {
+            0.0
+        },
+        obj,
+        depth: params.max_depth,
         // Its trees have no lines.
-        let (want, cap) = (want(0), cap(0));
-        let task = forged::Task {
-            device: params.device,
-            bins: &bins,
-            y,
-            base: &base,
-            obj,
-            depth: params.max_depth,
-            draw: (want < n / 2).then_some(want),
-            crit: [
-                params.lambda,
-                params.alpha,
-                max_delta,
-                params.min_child_weight,
-            ],
-            cap,
-            min_gain: config.min_gain,
-            learning_rate: params.learning_rate,
-        };
-        let done =
-            task.grow(
-                simple,
-                params.n_rounds,
-                watch.is_some(),
-                |round, trees| match &mut watch {
-                    Some(w) => w.stops(round, trees, false, obj, shared),
-                    None => Ok(false),
-                },
-            )?;
-        if let Some((trees, importance)) = done {
-            return Ok(finish(trees, base, watch, d, importance, multi));
-        }
-        watch = watching()?;
-    }
+        draw: Some(want(0)).filter(|&w| w < n / 2),
+        crit: [
+            params.lambda,
+            params.alpha,
+            max_delta,
+            params.min_child_weight,
+        ],
+        cap: cap(lines),
+        min_gain: config.min_gain,
+        learning_rate: params.learning_rate,
+    };
+    // The round from which a device grows the trees: those before have lines.
+    let handed = if params.device != Device::Cpu && simple && device.fits() {
+        lines.min((HANDED / params.learning_rate.max(1e-6)).ceil() as usize)
+    } else {
+        usize::MAX
+    };
     let (want, cap) = (want(lines), cap(lines));
     // The fast grower takes whole-number statistics; the general one small
     // tables, whose fits it makes exact, and the settings the fast one
@@ -1600,6 +1600,43 @@ fn boost(
         }
     }
     for round in 0..params.n_rounds {
+        if round == handed {
+            let start = match &rounds {
+                Some(r) => r.scores(device.from)?,
+                None => {
+                    let mut start = try_vec(nk, 0.0f32)?;
+                    for (c, start) in start.chunks_exact_mut(n).enumerate() {
+                        for (o, v) in start.iter_mut().zip(scores.iter().skip(c).step_by(k)) {
+                            *o = (v - device.from) as f32;
+                        }
+                    }
+                    start
+                }
+            };
+            let grown = device.grow(
+                &start,
+                params.n_rounds - round,
+                watch.is_some(),
+                &mut importance,
+                |later, trees| match &mut watch {
+                    Some(w) => w.stops(round + later, trees, false, obj, shared),
+                    None => Ok(false),
+                },
+            )?;
+            let Some(mut grown) = grown else {
+                // Too uneven for whole numbers: from the start, on the CPU.
+                let params = BoostParams {
+                    device: Device::Cpu,
+                    ..params.clone()
+                };
+                return boost(&params, obj, x, y, given, rng, shared);
+            };
+            trees
+                .try_reserve(grown.len())
+                .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
+            trees.append(&mut grown);
+            break;
+        }
         let lined = round < lines;
         if !all_rows {
             sample_sorted(n, sample_rows, rng, &mut rows);
