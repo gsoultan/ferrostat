@@ -210,10 +210,10 @@ fn build(x: &Matrix, psi: usize, height: usize, rng: &mut Rng) -> Result<Tree> {
 /// A fitted [`IsolationForest`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedIsolationForest {
-    trees: Vec<Tree>,
-    norm: f64,
-    n_features: usize,
-    offset: f64,
+    pub(super) trees: Vec<Tree>,
+    pub(super) norm: f64,
+    pub(super) n_features: usize,
+    pub(super) offset: f64,
 }
 
 impl FittedIsolationForest {

@@ -355,6 +355,21 @@ impl Builder {
         self.two(Opcode::ADD, a, b)
     }
 
+    /// All of `parts`, each `[.., rows]`, one after another.
+    pub fn stack(&mut self, mut parts: Vec<V>) -> Result<V> {
+        while parts.len() > 1 {
+            let mut next = Vec::with_capacity(parts.len().div_ceil(2));
+            for two in parts.chunks(2) {
+                next.push(match *two {
+                    [one, other] => self.after(one, other)?,
+                    _ => two.first().copied().ok_or(FULL)?,
+                });
+            }
+            parts = next;
+        }
+        parts.first().copied().ok_or(FULL)
+    }
+
     /// `v` for every row, `[high, rows]`.
     pub fn fill(&mut self, v: f64, high: usize) -> Result<V> {
         let attrs = vec![attr("value", AttrValueBuf::Float(v))];
@@ -535,6 +550,13 @@ pub struct Tables<'a> {
 impl<'a> Tables<'a> {
     /// Those of a file with a table called `name`.
     pub fn of(model: &'a Model, name: &str) -> Result<Self> {
+        let t = Self::any(model)?;
+        t.file.tensor(name).ok_or(OTHER)?;
+        Ok(t)
+    }
+
+    /// Those of a file with the shape of a learned model.
+    pub fn any(model: &'a Model) -> Result<Self> {
         let file = model.file()?;
         let shape = {
             let about = file.metadata().map_err(file_error)?;
@@ -542,7 +564,6 @@ impl<'a> Tables<'a> {
             let text = text.ok_or(OTHER)?;
             json(text.as_bytes()).map_err(|_| DAMAGED)?
         };
-        file.tensor(name).ok_or(OTHER)?;
         Ok(Self { file, shape })
     }
 
@@ -724,7 +745,12 @@ impl Scaling {
         out
     }
 
-    fn fit(&self, row: &mut [f64]) {
+    /// What a missing value counts as.
+    pub fn shift(&self) -> &[f64] {
+        &self.shift
+    }
+
+    pub fn fit(&self, row: &mut [f64]) {
         for ((v, s), b) in row.iter_mut().zip(&self.shift).zip(&self.by) {
             *v = (*v - s) / b;
         }
@@ -784,16 +810,6 @@ pub fn squares(b: &mut Builder, x: V, from: V, weights: V, k: usize) -> Result<V
         let w = b.part(weights, c, c + 1)?;
         parts.push(b.product(w, off)?);
     }
-    while parts.len() > 1 {
-        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
-        for two in parts.chunks(2) {
-            next.push(match *two {
-                [one, other] => b.after(one, other)?,
-                _ => two.first().copied().ok_or(FULL)?,
-            });
-        }
-        parts = next;
-    }
-    let all = parts.first().copied().ok_or(FULL)?;
+    let all = b.stack(parts)?;
     b.permute(all, &[1, 0])
 }

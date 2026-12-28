@@ -49,8 +49,9 @@
 //! machines, linked by a [`TcpGroup`] or any other [`Group`].
 //!
 //! Linear models, trees, networks, naive Bayes, k-NN, k-means, support vector
-//! machines and PCA are saved as `.mim` files by [`Export`] and read again by
-//! [`Restore`].
+//! machines, PCA, Gaussian mixtures and isolation forests are saved as `.mim`
+//! files by [`Export`] and read again by [`Restore`]. [`TableModel`] opens any
+//! of these files without being told which kind it holds.
 //!
 //! Trees grow on histograms of binned features; see the tree types' docs for
 //! the details.
@@ -73,6 +74,7 @@ pub(crate) mod par;
 mod pca;
 mod saved;
 mod svm;
+mod table;
 mod tcp;
 mod tree;
 
@@ -97,6 +99,7 @@ pub use svm::{
     FittedLinearSvc, FittedSvc, FittedSvr, Gamma, Kernel, LinearSvc, LinearSvcSolver, Svc, SvcLoss,
     Svr,
 };
+pub use table::{Answers, TableModel};
 pub use tcp::TcpGroup;
 pub use tree::{
     load_xgboost, xgboost_params, Category, ClassCriterion, DecisionTreeClassifier,

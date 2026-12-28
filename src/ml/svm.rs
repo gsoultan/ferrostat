@@ -2344,6 +2344,18 @@ impl Describe for FittedSvc {
     }
 }
 
+impl FittedSvc {
+    /// Whether it was fitted with [`Svc::probability`].
+    pub(super) fn has_probabilities(&self) -> bool {
+        !self.prob_a.is_empty()
+    }
+
+    /// Takes the scaling away, for a caller that scales the rows itself.
+    pub(super) fn unscale(&mut self) -> Option<Scaling> {
+        self.scaling.take()
+    }
+}
+
 /// Of mimir's files, those of two classes: its machines of more tell each
 /// class from the rest, which this one doesn't. Their support vectors are
 /// scaled as mimir scaled them, and come from rows that the file doesn't tell.
@@ -2436,6 +2448,13 @@ impl Describe for FittedSvr {
         b.keep("A", &[1, 1], [0.0]);
         b.keep("B", &[1, 1], [0.0]);
         b.output("output", y)
+    }
+}
+
+impl FittedSvr {
+    /// Takes the scaling away, for a caller that scales the rows itself.
+    pub(super) fn unscale(&mut self) -> Option<Scaling> {
+        self.scaling.take()
     }
 }
 

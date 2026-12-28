@@ -6,7 +6,10 @@ use super::{
 };
 use crate::error::{Result, StatError};
 use crate::linalg::{Cholesky, Matrix};
+use crate::ml::saved::{self, log, unlog, Builder, Describe, Restore, Tables, DAMAGED, OTHER};
+use crate::model::Model;
 use crate::random::Rng;
+use mim::Opcode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const LN_2PI: f64 = 1.837_877_066_409_345_5;
@@ -631,5 +634,197 @@ impl PredictProba for FittedGaussianMixture {
             return Err(StatError::InvalidParameter("allocation too large"));
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files, with the tables of mimir's `cluster` for diagonal covariances.
+
+impl CovarianceType {
+    const ALL: [(Self, &'static str); 4] = [
+        (Self::Full, "full"),
+        (Self::Tied, "tied"),
+        (Self::Diag, "diag"),
+        (Self::Spherical, "spherical"),
+    ];
+
+    /// How many numbers `chol` has.
+    fn len(self, k: usize, d: usize) -> Option<usize> {
+        match self {
+            Self::Full => k.checked_mul(d)?.checked_mul(d),
+            Self::Tied => d.checked_mul(d),
+            Self::Diag => k.checked_mul(d),
+            Self::Spherical => Some(k),
+        }
+    }
+}
+
+/// The logarithm of the determinant of each component's factor.
+fn log_dets(cov: CovarianceType, chol: &[f64], k: usize, d: usize) -> Vec<f64> {
+    let of = |c: usize| -> f64 {
+        let at = |i: usize| chol.get(i).map_or(0.0, |v| v.ln());
+        match cov {
+            CovarianceType::Full => (0..d).map(|a| at((c * d + a) * d + a)).sum(),
+            CovarianceType::Tied => (0..d).map(|a| at(a * d + a)).sum(),
+            CovarianceType::Diag => (0..d).map(|a| at(c * d + a)).sum(),
+            CovarianceType::Spherical => d as f64 * at(c),
+        }
+    };
+    (0..k).map(of).collect()
+}
+
+/// The inverse of a lower triangle.
+fn inverse(l: &[f64], d: usize) -> Vec<f64> {
+    let mut out = vec![0.0; d * d];
+    for c in 0..d {
+        for a in c..d {
+            let mut s = f64::from(u8::from(a == c));
+            for t in c..a {
+                s -= l[a * d + t] * out[t * d + c];
+            }
+            out[a * d + c] = s / l[a * d + a];
+        }
+    }
+    out
+}
+
+/// A file's outputs are each component's weighted log-density of the row, of
+/// which the largest is the row's component, and how likely each is.
+impl Describe for FittedGaussianMixture {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let (k, d) = self.means.shape();
+        let kind = CovarianceType::ALL.iter().find(|c| c.0 == self.cov);
+        b.shape(format!(
+            r#"{{"Features":{d},"K":{k},"Covariance":"{}","Iterations":{},"Converged":{},"Bound":{}}}"#,
+            kind.map_or("", |c| c.1),
+            self.n_iter,
+            self.converged,
+            self.lower_bound
+        ));
+        let bias = (self.weights.iter().zip(&self.log_det))
+            .map(|(w, l)| log(w.ln() - 0.5 * d as f64 * LN_2PI - l));
+        let middle = saved::middle(&self.means);
+        let from = self.means.as_slice().iter().enumerate();
+        let from: Vec<f64> = from.map(|(i, v)| v - middle[i % d]).collect();
+        let x = b.input(d)?;
+        let mean = b.floats("Mean", &[1, d], middle)?;
+        let center = b.floats("Center", &[k, d], from)?;
+        let bias = b.floats("Bias", &[1, k], bias)?;
+        b.keep("Scale", &[1, d], (0..d).map(|_| 1.0));
+        b.keep("Weight.Log", &[k], self.weights.iter().map(|w| log(w.ln())));
+        b.keep("Factor", &[self.chol.len()], self.chol.iter().copied());
+        let x = b.less(x, mean)?;
+        let whole = matches!(self.cov, CovarianceType::Full | CovarianceType::Tied);
+        let square = if whole {
+            b.own();
+            // Rows times the inverse of the factor have a covariance of 1.
+            let all: Vec<f64> = self
+                .chol
+                .chunks_exact(d * d)
+                .flat_map(|l| inverse(l, d))
+                .collect();
+            let table = b.floats("Inverse", &[all.len() / d, d], all)?;
+            let x = b.permute(x, &[1, 0])?;
+            let mut parts = Vec::with_capacity(k);
+            for c in 0..k {
+                let at = b.part(center, c, c + 1)?;
+                let at = b.permute(at, &[1, 0])?;
+                let off = b.less(x, at)?;
+                let from = if self.cov == CovarianceType::Full {
+                    c * d
+                } else {
+                    0
+                };
+                let l = b.part(table, from, from + d)?;
+                let z = b.product(l, off)?;
+                let z = b.two(Opcode::MUL, z, z)?;
+                parts.push(b.reduce(z, false, 0)?);
+            }
+            let all = b.stack(parts)?;
+            b.permute(all, &[1, 0])?
+        } else {
+            let sd = |i: usize| {
+                let at = if self.cov == CovarianceType::Diag {
+                    i
+                } else {
+                    i / d
+                };
+                self.chol.get(at).copied().unwrap_or(1.0)
+            };
+            let prec = (0..k * d).map(|i| 1.0 / (sd(i) * sd(i)));
+            let prec = b.floats("Prec", &[k, d], prec)?;
+            saved::squares(b, x, center, prec, k)?
+        };
+        let half = b.number(-0.5, 2)?;
+        let y = b.two(Opcode::MUL, square, half)?;
+        let y = b.two(Opcode::ADD, y, bias)?;
+        b.classes(y)
+    }
+}
+
+/// Of mimir's files, the lower bound and the iterations are 0, and a column
+/// that never varied is refused.
+impl Restore for FittedGaussianMixture {
+    fn restore(model: &Model) -> Result<Self> {
+        let t = Tables::of(model, "Center")?;
+        let (k, d) = (t.size("K")?, t.size("Features")?);
+        if k == 0 || d == 0 {
+            return Err(DAMAGED);
+        }
+        let (mean, scale) = (t.floats("Mean", d)?, t.floats("Scale", d)?);
+        let mut means = t.matrix("Center", k, d)?;
+        let ours = t.text("Covariance");
+        let (cov, chol, weights) = if ours.is_empty() {
+            // k-means has the same tables, with these numbers.
+            let (prec, bias) = (t.floats("Prec", k * d)?, t.floats("Bias", k)?);
+            if prec.iter().all(|v| *v == 1.0) && bias.iter().all(|v| *v == 0.0) {
+                return Err(OTHER);
+            }
+            if prec.iter().any(|v| *v <= 0.0) || scale.iter().any(|v| *v < 0.0) {
+                return Err(DAMAGED);
+            }
+            if scale.contains(&0.0) {
+                return Err(StatError::Unsupported(
+                    "a mixture of a column that never varied",
+                ));
+            }
+            let logs = prec
+                .chunks_exact(d)
+                .zip(bias)
+                .map(|(p, b)| b + 0.5 * p.iter().map(|p| LN_2PI - p.ln()).sum::<f64>());
+            let logs: Vec<f64> = logs.collect();
+            let sd = prec.iter().enumerate();
+            let sd = sd.map(|(i, p)| 1.0 / (p.sqrt() * scale[i % d])).collect();
+            (CovarianceType::Diag, sd, logs)
+        } else {
+            let kind = CovarianceType::ALL.iter().find(|c| c.1 == ours);
+            let cov = kind.ok_or(DAMAGED)?.0;
+            let len = cov.len(k, d).ok_or(DAMAGED)?;
+            let logs = t.floats("Weight.Log", k)?.into_iter().map(unlog);
+            (cov, t.floats("Factor", len)?, logs.collect())
+        };
+        for row in means.as_mut_slice().chunks_exact_mut(d) {
+            for ((c, m), s) in row.iter_mut().zip(&mean).zip(&scale) {
+                *c = m + *c / s;
+            }
+        }
+        let weights: Vec<f64> = weights.into_iter().map(f64::exp).collect();
+        let sum: f64 = weights.iter().sum();
+        let log_det = log_dets(cov, &chol, k, d);
+        let finite = |v: &[f64]| v.iter().all(|v| v.is_finite());
+        if !(sum > 0.0 && sum.is_finite() && finite(&log_det) && finite(means.as_slice())) {
+            return Err(DAMAGED);
+        }
+        Ok(Self {
+            weights: weights.into_iter().map(|w| w / sum).collect(),
+            means,
+            chol,
+            log_det,
+            cov,
+            d,
+            converged: t.number("Converged").is_none_or(|v| v != 0.0),
+            n_iter: t.size("Iterations").unwrap_or(0),
+            lower_bound: t.number("Bound").unwrap_or(0.0),
+        })
     }
 }

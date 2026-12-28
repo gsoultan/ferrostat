@@ -84,6 +84,49 @@ fn regressor<M: Export + Restore + Predict<Output = f64>>(m: &M, x: &Matrix, wha
     regressor_within(m, x, 2e-5, what);
 }
 
+/// The table model of the file says what its graph does, within `by`.
+fn table(file: &Model, x: &Matrix, by: f64, what: &str) -> TableModel {
+    let m = TableModel::from_model(file).unwrap().expect(what);
+    assert_eq!(m.features(), x.cols(), "{what}");
+    let got = answers(&m, x);
+    let k = m.answers().width();
+    let graph = |name| run(file, x, name);
+    let softmax = |mut v: Vec<f64>| {
+        for r in v.chunks_exact_mut(k) {
+            let most = r.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            r.iter_mut().for_each(|v| *v = (*v - most).exp());
+            let sum: f64 = r.iter().sum();
+            r.iter_mut().for_each(|v| *v /= sum);
+        }
+        v
+    };
+    match m.answers() {
+        Answers::Label(_) => {
+            assert_eq!(largest(&got, k), largest(&graph("output"), k), "{what}");
+            assert_eq!(got.iter().sum::<f64>(), x.rows() as f64, "{what}");
+            assert!(got.iter().all(|v| *v == 0.0 || *v == 1.0), "{what}");
+        }
+        Answers::Probabilities(_) if file.outputs().len() == 1 => {
+            // A machine whose graph has no probabilities, but which has them.
+            assert!(got
+                .chunks_exact(k)
+                .all(|r| (r.iter().sum::<f64>() - 1.0).abs() < 1e-5));
+        }
+        Answers::Probabilities(_) | Answers::Groups(_) => {
+            near(&got, &softmax(graph("output")), by, what);
+        }
+        _ => near(&got, &graph("output"), by, what),
+    }
+    m
+}
+
+fn answers(m: &TableModel, x: &Matrix) -> Vec<f64> {
+    let rows: Vec<f32> = x.as_slice().iter().map(|&v| v as f32).collect();
+    let mut out = vec![0.0; x.rows() * m.answers().width()];
+    m.answer_into(&rows, &mut out).unwrap();
+    out.into_iter().map(f64::from).collect()
+}
+
 /// Answers from the file's graph are within `by`.
 fn regressor_within<M: Export + Restore + Predict<Output = f64>>(
     m: &M,
@@ -99,6 +142,7 @@ fn regressor_within<M: Export + Restore + Predict<Output = f64>>(
     near(&run(&file, &one, "output"), &want[3..4], by, what);
     let again = M::restore(&file).unwrap();
     near(&again.predict(x).unwrap(), &want, 2e-6, what);
+    assert_eq!(table(&file, x, by, what).answers(), Answers::Value);
 }
 
 fn classifier<M: Export + Restore + PredictProba>(m: &M, x: &Matrix, what: &str) {
@@ -123,6 +167,7 @@ fn classifier_within<M: Export + Restore + PredictProba>(m: &M, x: &Matrix, by: 
     assert_eq!(again.n_classes(), m.n_classes());
     let p = again.predict_proba(x).unwrap();
     near(p.as_slice(), want.as_slice(), 2e-6, what);
+    table(&file, x, by, what);
 }
 
 #[test]
@@ -239,6 +284,7 @@ fn labels<M: Export + Restore + Predict<Output = usize>>(m: &M, x: &Matrix, k: u
     assert!(file.outputs().iter().all(|o| o.name == "output"), "{what}");
     let again = M::restore(&file).unwrap();
     assert_eq!(again.predict(x).unwrap(), want, "{what} again");
+    table(&file, x, 0.0, what);
 }
 
 #[test]
@@ -364,10 +410,69 @@ fn clusters() {
         let far = m.transform(&more).unwrap();
         let half: Vec<f64> = far.as_slice().iter().map(|v| -0.5 * v * v).collect();
         near(&run(&file, &more, "output"), &half, 1e-5, "distances");
+        let any = table(&file, &more, 1e-5, "clusters");
+        assert_eq!(any.answers(), Answers::Groups(k));
         let again = FittedKMeans::restore(&file).unwrap();
         assert_eq!(again.predict(&more).unwrap(), want);
         assert_eq!(again.iterations, m.iterations);
         near(&[again.inertia], &[m.inertia], 1e-9, "inertia");
+    }
+}
+
+#[test]
+fn mixtures() {
+    let (x, more) = (rows(600, 45, false), rows(200, 46, false));
+    for cov in [
+        CovarianceType::Full,
+        CovarianceType::Tied,
+        CovarianceType::Diag,
+        CovarianceType::Spherical,
+    ] {
+        for k in [1, 4] {
+            let m = GaussianMixture::new(k).covariance_type(cov);
+            let m = m.fit(&x, &mut Rng::seed_from_u64(47)).unwrap();
+            let what = format!("{cov:?} {k}");
+            classifier(&m, &more, &what);
+            let any = table(&model(&m), &more, 1e-5, &what);
+            assert_eq!(any.answers(), Answers::Groups(k));
+            let again = FittedGaussianMixture::restore(&model(&m)).unwrap();
+            let scores = [again.score(&more), m.score(&more)].map(Result::unwrap);
+            near(&scores[..1], &scores[1..], 1e-5, &what);
+            near(again.weights(), m.weights(), 1e-6, &what);
+            assert_eq!(again.n_iter(), m.n_iter());
+            assert!(FittedKMeans::restore(&model(&m)).is_err());
+        }
+    }
+    let groups = KMeans::new(3).fit(&x, &mut Rng::seed_from_u64(48)).unwrap();
+    assert!(FittedGaussianMixture::restore(&model(&groups)).is_err());
+}
+
+#[test]
+fn isolation_forests() {
+    let (x, more) = (rows(600, 80, false), rows(200, 81, false));
+    for (n, share) in [(600, None), (600, Some(0.1)), (1, None)] {
+        let some = Matrix::from_vec(n, COLUMNS, x.as_slice()[..n * COLUMNS].to_vec()).unwrap();
+        let mut m = IsolationForest::new(50);
+        if let Some(c) = share {
+            m = m.contamination(c);
+        }
+        let m = m.fit(&some, &mut Rng::seed_from_u64(82)).unwrap();
+        let score = |m: &FittedIsolationForest| {
+            let mut s = vec![0.0; more.rows()];
+            m.score_samples_into(&more, &mut s).unwrap();
+            s
+        };
+        let file = model(&m);
+        let turned: Vec<f64> = run(&file, &more, "output").iter().map(|v| -v).collect();
+        near(&turned, &score(&m), 2e-6, "isolation");
+        let any = table(&file, &more, 2e-6, "isolation");
+        assert_eq!(any.answers(), Answers::Unusual);
+        assert_eq!(any.unusual_above(), Some(-m.offset()));
+        let again = FittedIsolationForest::restore(&file).unwrap();
+        near(&score(&again), &score(&m), 1e-6, "isolation again");
+        near(&[again.offset()], &[m.offset()], 0.0, "offset");
+        assert!(FittedRandomForestRegressor::restore(&file).is_err());
+        assert!(FittedGradientBoostingRegressor::restore(&file).is_err());
     }
 }
 
@@ -436,6 +541,8 @@ fn principal_components() {
         let want = m.transform(&more).unwrap();
         let file = model(&m);
         near(&run(&file, &more, "output"), want.as_slice(), 1e-5, "pca");
+        let any = table(&file, &more, 1e-5, "pca");
+        assert_eq!(any.answers(), Answers::Components(3));
         let again = FittedPca::restore(&file).unwrap();
         let z = again.transform(&more).unwrap();
         near(z.as_slice(), want.as_slice(), 1e-6, "pca again");
@@ -487,6 +594,135 @@ fn a_file_of_another_kind_is_told_apart() {
 }
 
 #[test]
+fn rows_with_gaps_are_answered_apart() {
+    let (x, more) = (rows(300, 90, false), rows(50, 91, false));
+    let (y, c) = (values(&x), classes(&x, 3));
+    let mut holes = more.clone();
+    let d = holes.cols();
+    holes.as_mut_slice()[7 * d + 1] = f64::NAN;
+    holes.as_mut_slice()[9 * d + 2] = f64::INFINITY;
+    let check = |file: &Model, fills: bool, what: &str| {
+        let m = TableModel::from_model(file).unwrap().expect(what);
+        let k = m.answers().width();
+        let (want, got) = (answers(&m, &more), answers(&m, &holes));
+        for (i, (g, w)) in got.chunks_exact(k).zip(want.chunks_exact(k)).enumerate() {
+            match i {
+                7 if fills => assert!(g.iter().all(|v| v.is_finite()), "{what}"),
+                7 | 9 => assert!(g.iter().all(|v| v.is_nan()), "{what} {i}"),
+                _ => assert_eq!(g, w, "{what} {i}"),
+            }
+        }
+    };
+    let line = LinearRegression::new().fit(&x, &y).unwrap();
+    check(&model(&line), true, "line");
+    let m = KnnRegressor::new().fit(&x, &y).unwrap();
+    check(&model(&m), false, "neighbours");
+    let m = GaussianNb::new().fit(&x, &c).unwrap();
+    check(&model(&m), false, "bayes");
+    let m = Svc::new().fit(&x, &c).unwrap();
+    check(&model(&m), false, "machine");
+    let m = KMeans::new(4).fit(&x, &mut Rng::seed_from_u64(92)).unwrap();
+    check(&model(&m), false, "clusters");
+    let m = Pca::new(2).fit(&x).unwrap();
+    check(&model(&m), false, "components");
+    // Trees know both.
+    let m = GradientBoostingRegressor::new(5);
+    let m = m.fit(&x, &y, &mut Rng::seed_from_u64(93)).unwrap();
+    let any = TableModel::from_model(&model(&m)).unwrap().unwrap();
+    assert!(answers(&any, &holes).iter().all(|v| v.is_finite()));
+}
+
+/// Models that mimir trained, on rows of which most miss a value: the answers
+/// are mimir's.
+#[test]
+fn models_of_mimir_with_gaps() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/table");
+    let floats = |name: String| -> Vec<f32> {
+        let b = std::fs::read(dir.join(name)).unwrap();
+        let whole = b.as_chunks::<4>().0.iter();
+        whole.map(|b| f32::from_le_bytes(*b)).collect()
+    };
+    let rows = floats("rows.f32".into());
+    assert!(rows.iter().any(|v| v.is_nan()));
+    for (name, says) in [
+        ("gaussian", Answers::Probabilities(3)),
+        ("bernoulli", Answers::Probabilities(3)),
+        ("means", Answers::Groups(5)),
+        ("mixture", Answers::Groups(4)),
+        ("neighbours", Answers::Value),
+        ("line", Answers::Value),
+        ("machine", Answers::Probabilities(2)),
+        ("values", Answers::Value),
+    ] {
+        let m = TableModel::open(dir.join(format!("{name}.mim")))
+            .unwrap()
+            .unwrap();
+        assert_eq!((m.answers(), m.features()), (says, 6), "{name}");
+        let mut out = vec![0.0; rows.len() / 6 * says.width()];
+        m.answer_into(&rows, &mut out).unwrap();
+        let mut got: Vec<f64> = out.into_iter().map(f64::from).collect();
+        if name == "means" {
+            // mimir's k-means tells the group.
+            got = largest(&got, 5).into_iter().map(|c| c as f64).collect();
+        }
+        let want: Vec<f64> = floats(format!("{name}.f32"))
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        near(&got, &want, 1e-5, name);
+    }
+}
+
+#[test]
+fn one_table_model_on_many_threads() {
+    let x = rows(5000, 94, false);
+    let m = KnnClassifier::new().fit(&x, &classes(&x, 3)).unwrap();
+    let m = TableModel::from_bytes(&m.to_mim().unwrap())
+        .unwrap()
+        .unwrap();
+    let want = answers(&m, &x);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let m = m.clone();
+            let (x, want) = (&x, &want);
+            s.spawn(move || assert_eq!(&answers(&m, x), want));
+        }
+    });
+    // Rows and answers that aren't whole.
+    let mut out = [0.0; 3];
+    assert!(m.answer_into(&[0.0; 5], &mut out).is_err());
+    assert!(m.answer_into(&[0.0; 12], &mut out).is_err());
+    assert!(m.answer_into(&[], &mut []).is_ok());
+    // More rows than go through at once.
+    let many: Vec<f64> = x
+        .as_slice()
+        .iter()
+        .copied()
+        .cycle()
+        .take(6 * 60_000)
+        .collect();
+    let many = Matrix::from_vec(60_000, 6, many).unwrap();
+    let line = LinearRegression::new().fit(&x, &values(&x)).unwrap();
+    let any = TableModel::from_model(&model(&line)).unwrap().unwrap();
+    near(
+        &answers(&any, &many),
+        &line.predict(&many).unwrap(),
+        1e-6,
+        "many",
+    );
+}
+
+#[test]
+fn other_files_are_no_table_models() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mim");
+    for name in ["torch-tiny-cnn", "onnx-tiny-cnn", "compat-graph"] {
+        let m = TableModel::open(dir.join(format!("{name}.mim"))).unwrap();
+        assert!(m.is_none(), "{name}");
+    }
+    assert!(TableModel::from_bytes(b"not a model").is_err());
+}
+
+#[test]
 fn files_on_disk() {
     let x = rows(300, 14, false);
     let m = LinearRegression::new().fit(&x, &values(&x)).unwrap();
@@ -520,6 +756,11 @@ fn damage<M: Export + Restore>(m: &M, seed: u64, answer: impl Fn(&M)) -> (usize,
         };
         if let Ok(m) = M::restore(&file) {
             answer(&m);
+            if let Ok(Some(any)) = TableModel::from_model(&file) {
+                let mut out = vec![0.0; 3 * any.answers().width()];
+                let rows = vec![0.5; 3 * any.features()];
+                let _ = any.answer_into(&rows, &mut out);
+            }
             read += 1;
         } else {
             refused += 1;
@@ -550,6 +791,13 @@ fn damaged_files_of_the_others() {
     all.push(damage(&m, 78, |m| drop((m.predict(&x), m.transform(&x)))));
     let m = Pca::new(3).whiten(true).fit(&x).unwrap();
     all.push(damage(&m, 79, |m| drop(m.transform(&x))));
+    for cov in [CovarianceType::Full, CovarianceType::Diag] {
+        let m = GaussianMixture::new(2).covariance_type(cov);
+        let m = m.fit(&x, &mut Rng::seed_from_u64(80)).unwrap();
+        all.push(damage(&m, 81, |m| drop(m.predict_proba(&x))));
+    }
+    let m = IsolationForest::new(5).fit(&x, &mut Rng::seed_from_u64(82));
+    all.push(damage(&m.unwrap(), 83, |m| drop(m.predict(&x))));
     assert!(all.iter().all(|(read, _)| *read > 0), "{all:?}");
     assert!(all.iter().any(|(_, refused)| *refused > 0), "{all:?}");
 }

@@ -248,3 +248,61 @@ fn a_sharded_training_step_allocates_nothing() {
         m.forget(step);
     }
 }
+
+#[test]
+fn any_table_model_answers_without_allocating() {
+    use ferrostat::linalg::Matrix;
+    use ferrostat::ml::*;
+    use ferrostat::random::Rng;
+    let mut rng = Rng::seed_from_u64(1);
+    let v: Vec<f64> = (0..1200 * 5).map(|_| rng.next_f64()).collect();
+    let x = Matrix::from_vec(1200, 5, v).unwrap();
+    let y: Vec<f64> = (0..1200)
+        .map(|i| x.row(i)[0] + x.row(i)[1] * rng.next_f64())
+        .collect();
+    let c: Vec<usize> = y.iter().map(|v| (v * 1.4) as usize).collect();
+    let forest = RandomForestClassifier::new(10).fit(&x, &c, &mut rng);
+    let boosted = GradientBoostingRegressor::new(20).fit(&x, &y, &mut rng);
+    let network = MlpClassifier::new().fit(&x, &c, &mut rng).unwrap();
+    let files = [
+        (
+            "line",
+            LinearRegression::new().fit(&x, &y).unwrap().to_mim(),
+        ),
+        (
+            "classes",
+            LogisticRegression::new().fit(&x, &c).unwrap().to_mim(),
+        ),
+        ("forest", forest.unwrap().to_mim()),
+        ("boosted", boosted.unwrap().to_mim()),
+        ("network", network.to_mim()),
+        ("bayes", GaussianNb::new().fit(&x, &c).unwrap().to_mim()),
+        (
+            "neighbours",
+            KnnClassifier::new().fit(&x, &c).unwrap().to_mim(),
+        ),
+        ("machine", Svc::new().fit(&x, &c).unwrap().to_mim()),
+        (
+            "likely machine",
+            Svc::new().probability(true).fit(&x, &c).unwrap().to_mim(),
+        ),
+        ("values machine", Svr::new().fit(&x, &y).unwrap().to_mim()),
+        ("groups", KMeans::new(4).fit(&x, &mut rng).unwrap().to_mim()),
+        (
+            "mixture",
+            GaussianMixture::new(3).fit(&x, &mut rng).unwrap().to_mim(),
+        ),
+        (
+            "unusual",
+            IsolationForest::new(20).fit(&x, &mut rng).unwrap().to_mim(),
+        ),
+        ("axes", Pca::new(2).fit(&x).unwrap().to_mim()),
+    ];
+    let mut rows: Vec<f32> = x.as_slice().iter().map(|v| *v as f32).collect();
+    rows[33] = f32::NAN;
+    for (name, file) in files {
+        let m = TableModel::from_bytes(&file.unwrap()).unwrap().unwrap();
+        let mut out = vec![0.0; 1200 * m.answers().width()];
+        settles(name, || m.answer_into(&rows, &mut out).unwrap());
+    }
+}
