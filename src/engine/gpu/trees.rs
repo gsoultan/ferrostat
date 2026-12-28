@@ -50,8 +50,9 @@ const CELLS: usize = 16;
 const MOST: usize = 32;
 /// Rows a look takes from all nodes of a level.
 const SAMPLE: usize = 1 << 16;
-/// Levels that are looked at.
-const LOOKS: usize = 2;
+/// Levels that are looked at. The CPU looks at two, but the second adds little
+/// where trees are looked at one after another, and costs as much.
+const LOOKS: usize = 1;
 /// Pairs whose sums a group's shared memory holds, for each node.
 const PAIRS: usize = 4;
 
@@ -663,7 +664,7 @@ DECL float best_(const THREAD int* v, float uh, float ug, float lambda, float le
 /// sample if rows were drawn and their number.
 const PAIR: &str = "
 	SHARED int h[PAIRS * LOOKS * CELLS * CELLS * 2];
-	SHARED int part[GROUP * 8];
+	SHARED int part[GROUP * LOOKS * 4];
 	if (i4[@c * 4 + 1] != 0) return;
 	const GLOBAL int* list = &i5[(i4[@c * 4 + 3] % @turns) * @m];
 	int nodes = 1 << @level, fs[PAIRS * 2], ns[PAIRS * 2], used = 0;
@@ -680,7 +681,8 @@ const PAIR: &str = "
 	float mean = i7[8] / float(i3[0]) / i7[1];
 	int most = 5.0f * mean < 32767.0f ? int(5.0f * mean) + 1 : 32767;
 	// Whole numbers, whose sums are the same in any order.
-	int own[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+	int own[LOOKS * 4];
+	for (int q = 0; q < LOOKS * 4; q++) own[q] = 0;
 #if DRAWS
 	uint many = i9[0] < 2 * SAMPLE ? uint(i9[0]) : uint(2 * SAMPLE);
 #else
@@ -705,13 +707,13 @@ const PAIR: &str = "
 		own[nd * 4]++; own[nd * 4 + 1] += (sg * sg + SQUARE / 2) / SQUARE;
 		own[nd * 4 + 2] += sh; own[nd * 4 + 3] += sg;
 	}
-	for (int q = 0; q < 8; q++) part[q * GROUP + tid] = own[q];
+	for (int q = 0; q < LOOKS * 4; q++) part[q * GROUP + tid] = own[q];
 	SYNC;
 	for (uint s = GROUP / 2; s > 0; s >>= 1) {
-		if (tid < s) for (int q = 0; q < 8; q++) part[q * GROUP + tid] += part[q * GROUP + tid + s];
+		if (tid < s) for (int q = 0; q < LOOKS * 4; q++) part[q * GROUP + tid] += part[q * GROUP + tid + s];
 		SYNC;
 	}
-	if (bid == 0 && tid < 8) {
+	if (bid == 0 && tid < LOOKS * 4) {
 		float uh = i7[0], ug = i7[1], v = float(part[tid * GROUP]);
 		uint q = tid & 3u;
 		o1[tid] = q == 0 ? v : q == 1 ? v * float(SQUARE) * ug * ug : q == 2 ? v * uh : v * ug;
