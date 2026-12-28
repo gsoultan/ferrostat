@@ -372,6 +372,58 @@ fn clusters() {
 }
 
 #[test]
+fn mixtures() {
+    let (x, more) = (rows(600, 45, false), rows(200, 46, false));
+    for cov in [
+        CovarianceType::Full,
+        CovarianceType::Tied,
+        CovarianceType::Diag,
+        CovarianceType::Spherical,
+    ] {
+        for k in [1, 4] {
+            let m = GaussianMixture::new(k).covariance_type(cov);
+            let m = m.fit(&x, &mut Rng::seed_from_u64(47)).unwrap();
+            let what = format!("{cov:?} {k}");
+            classifier(&m, &more, &what);
+            let again = FittedGaussianMixture::restore(&model(&m)).unwrap();
+            let scores = [again.score(&more), m.score(&more)].map(Result::unwrap);
+            near(&scores[..1], &scores[1..], 1e-5, &what);
+            near(again.weights(), m.weights(), 1e-6, &what);
+            assert_eq!(again.n_iter(), m.n_iter());
+            assert!(FittedKMeans::restore(&model(&m)).is_err());
+        }
+    }
+    let groups = KMeans::new(3).fit(&x, &mut Rng::seed_from_u64(48)).unwrap();
+    assert!(FittedGaussianMixture::restore(&model(&groups)).is_err());
+}
+
+#[test]
+fn isolation_forests() {
+    let (x, more) = (rows(600, 80, false), rows(200, 81, false));
+    for (n, share) in [(600, None), (600, Some(0.1)), (1, None)] {
+        let some = Matrix::from_vec(n, COLUMNS, x.as_slice()[..n * COLUMNS].to_vec()).unwrap();
+        let mut m = IsolationForest::new(50);
+        if let Some(c) = share {
+            m = m.contamination(c);
+        }
+        let m = m.fit(&some, &mut Rng::seed_from_u64(82)).unwrap();
+        let score = |m: &FittedIsolationForest| {
+            let mut s = vec![0.0; more.rows()];
+            m.score_samples_into(&more, &mut s).unwrap();
+            s
+        };
+        let file = model(&m);
+        let turned: Vec<f64> = run(&file, &more, "output").iter().map(|v| -v).collect();
+        near(&turned, &score(&m), 2e-6, "isolation");
+        let again = FittedIsolationForest::restore(&file).unwrap();
+        near(&score(&again), &score(&m), 1e-6, "isolation again");
+        near(&[again.offset()], &[m.offset()], 0.0, "offset");
+        assert!(FittedRandomForestRegressor::restore(&file).is_err());
+        assert!(FittedGradientBoostingRegressor::restore(&file).is_err());
+    }
+}
+
+#[test]
 fn support_vector_machines() {
     let (x, more) = (rows(300, 50, false), rows(200, 51, false));
     let y = values(&x);
@@ -550,6 +602,13 @@ fn damaged_files_of_the_others() {
     all.push(damage(&m, 78, |m| drop((m.predict(&x), m.transform(&x)))));
     let m = Pca::new(3).whiten(true).fit(&x).unwrap();
     all.push(damage(&m, 79, |m| drop(m.transform(&x))));
+    for cov in [CovarianceType::Full, CovarianceType::Diag] {
+        let m = GaussianMixture::new(2).covariance_type(cov);
+        let m = m.fit(&x, &mut Rng::seed_from_u64(80)).unwrap();
+        all.push(damage(&m, 81, |m| drop(m.predict_proba(&x))));
+    }
+    let m = IsolationForest::new(5).fit(&x, &mut Rng::seed_from_u64(82));
+    all.push(damage(&m.unwrap(), 83, |m| drop(m.predict(&x))));
     assert!(all.iter().all(|(read, _)| *read > 0), "{all:?}");
     assert!(all.iter().any(|(_, refused)| *refused > 0), "{all:?}");
 }

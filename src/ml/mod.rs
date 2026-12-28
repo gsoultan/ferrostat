@@ -49,8 +49,8 @@
 //! machines, linked by a [`TcpGroup`] or any other [`Group`].
 //!
 //! Linear models, trees, networks, naive Bayes, k-NN, k-means, support vector
-//! machines and PCA are saved as `.mim` files by [`Export`] and read again by
-//! [`Restore`].
+//! machines, PCA, Gaussian mixtures and isolation forests are saved as `.mim`
+//! files by [`Export`] and read again by [`Restore`].
 //!
 //! Trees grow on histograms of binned features; see the tree types' docs for
 //! the details.

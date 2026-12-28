@@ -15,6 +15,7 @@ use super::decision::{
     FittedRandomForestRegressor,
 };
 use super::grow::{CatSet, Node, Tree, LEAF, NO_SET};
+use super::isolation::FittedIsolationForest;
 use super::linear::{Lines, Term};
 use super::Json;
 use crate::error::{Result, StatError};
@@ -42,6 +43,8 @@ enum Link {
     Sigmoid,
     Softmax,
     Exp,
+    /// 2 to minus the sum, as isolation forests score rows.
+    Isolation,
 }
 
 impl Link {
@@ -51,6 +54,7 @@ impl Link {
             Self::Sigmoid => "sigmoid",
             Self::Softmax => "softmax",
             Self::Exp => "exp",
+            Self::Isolation => "isolation",
         }
     }
 }
@@ -69,6 +73,8 @@ struct Grove<'a> {
     classes: usize,
     link: Link,
     importances: &'a [f64],
+    /// What else goes into the shape.
+    more: String,
 }
 
 fn i(v: usize) -> Result<i32> {
@@ -351,6 +357,11 @@ impl Grove<'_> {
                 let y = b.call("exp", &[sum], &[-1, 1], Vec::new())?;
                 b.output("output", y)
             }
+            Link::Isolation => {
+                let sum = b.one(Opcode::NEG, sum)?;
+                let y = b.one(Opcode::EXP2, sum)?;
+                b.output("output", y)
+            }
         }
     }
 
@@ -364,7 +375,7 @@ impl Grove<'_> {
             cats = format!(r#","Categories":[{cats}],"CatSlots":{}"#, t.slots.len());
         }
         format!(
-            r#"{{"Trees":{},"Nodes":{},"Depth":{},"Features":{},"Outputs":{},"Classes":{},"Link":"{}"{cats}}}"#,
+            r#"{{"Trees":{},"Nodes":{},"Depth":{},"Features":{},"Outputs":{},"Classes":{},"Link":"{}"{cats}{}}}"#,
             self.trees.len(),
             t.feature.len(),
             t.depth,
@@ -372,6 +383,7 @@ impl Grove<'_> {
             self.outputs,
             self.classes,
             self.link.name(),
+            self.more,
         )
     }
 
@@ -615,6 +627,8 @@ struct Read {
     classes: usize,
     link: Link,
     importances: Vec<f64>,
+    /// The score that anomalies are below, which mimir's files don't have.
+    offset: Option<f64>,
 }
 
 impl Read {
@@ -629,6 +643,7 @@ impl Read {
             "sigmoid" => Link::Sigmoid,
             "softmax" => Link::Softmax,
             "exp" => Link::Exp,
+            "isolation" => Link::Isolation,
             _ => return Err(OTHER),
         };
         if count == 0 || n == 0 || features == 0 || k == 0 {
@@ -688,6 +703,7 @@ impl Read {
             classes,
             link,
             importances,
+            offset: t.number("Offset"),
         })
     }
 
@@ -956,6 +972,7 @@ impl Booster {
             classes,
             link,
             importances: &self.importances,
+            more: String::new(),
         }
     }
 }
@@ -1031,6 +1048,7 @@ fn mean<'a>(
         classes,
         link: Link::Identity,
         importances,
+        more: String::new(),
     }
 }
 
@@ -1065,3 +1083,56 @@ forest!(FittedDecisionTreeClassifier, tree, n_classes);
 forest!(FittedDecisionTreeRegressor, tree,);
 forest!(FittedRandomForestClassifier, trees, n_classes);
 forest!(FittedRandomForestRegressor, trees,);
+
+/// A file's output is mimir's score of how unusual a row is, from 0 to 1:
+/// minus the score of [`FittedIsolationForest::score_samples_into`], so that
+/// anomalies are above minus the offset.
+impl Describe for FittedIsolationForest {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let many = self.trees.len().max(1) as f64;
+        Grove {
+            trees: self.trees.iter().collect(),
+            of: vec![ALL; self.trees.len()],
+            scale: if self.norm > 0.0 {
+                1.0 / (many * self.norm)
+            } else {
+                0.0
+            },
+            base: &[0.0],
+            features: self.n_features,
+            outputs: 1,
+            classes: 0,
+            link: Link::Isolation,
+            importances: &vec![0.0; self.n_features],
+            more: format!(r#","Offset":{}"#, self.offset),
+        }
+        .describe(b)
+    }
+}
+
+/// Of mimir's files, the offset is −0.5.
+impl Restore for FittedIsolationForest {
+    fn restore(model: &Model) -> Result<Self> {
+        let r = Read::of(model)?;
+        let plain = r
+            .trees
+            .iter()
+            .all(|t| t.lines.is_none() && t.sets.is_empty());
+        if r.link != Link::Isolation || r.outputs != 1 || r.classes != 0 || !plain {
+            return Err(OTHER);
+        }
+        let mut trees = r.trees;
+        // What a tree starts from is each one's in equal parts, and the norm
+        // is in the values.
+        let (many, base) = (trees.len() as f64, r.base.first().copied().unwrap_or(0.0));
+        for v in trees.iter_mut().flat_map(|t| &mut t.values) {
+            *v = *v * many + base;
+        }
+        Ok(Self {
+            trees,
+            norm: 1.0,
+            n_features: r.features,
+            offset: r.offset.unwrap_or(-0.5),
+        })
+    }
+}

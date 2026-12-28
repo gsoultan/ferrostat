@@ -535,6 +535,9 @@ impl Restore for FittedKMeans {
             return Err(DAMAGED);
         }
         // A mixture has the same tables.
+        if !t.text("Covariance").is_empty() {
+            return Err(OTHER);
+        }
         if t.floats("Prec", k * d)?.iter().any(|v| *v != 1.0)
             || t.floats("Bias", k)?.iter().any(|v| *v != 0.0)
         {

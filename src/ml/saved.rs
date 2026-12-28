@@ -355,6 +355,21 @@ impl Builder {
         self.two(Opcode::ADD, a, b)
     }
 
+    /// All of `parts`, each `[.., rows]`, one after another.
+    pub fn stack(&mut self, mut parts: Vec<V>) -> Result<V> {
+        while parts.len() > 1 {
+            let mut next = Vec::with_capacity(parts.len().div_ceil(2));
+            for two in parts.chunks(2) {
+                next.push(match *two {
+                    [one, other] => self.after(one, other)?,
+                    _ => two.first().copied().ok_or(FULL)?,
+                });
+            }
+            parts = next;
+        }
+        parts.first().copied().ok_or(FULL)
+    }
+
     /// `v` for every row, `[high, rows]`.
     pub fn fill(&mut self, v: f64, high: usize) -> Result<V> {
         let attrs = vec![attr("value", AttrValueBuf::Float(v))];
@@ -784,16 +799,6 @@ pub fn squares(b: &mut Builder, x: V, from: V, weights: V, k: usize) -> Result<V
         let w = b.part(weights, c, c + 1)?;
         parts.push(b.product(w, off)?);
     }
-    while parts.len() > 1 {
-        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
-        for two in parts.chunks(2) {
-            next.push(match *two {
-                [one, other] => b.after(one, other)?,
-                _ => two.first().copied().ok_or(FULL)?,
-            });
-        }
-        parts = next;
-    }
-    let all = parts.first().copied().ok_or(FULL)?;
+    let all = b.stack(parts)?;
     b.permute(all, &[1, 0])
 }
