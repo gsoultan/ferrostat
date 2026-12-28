@@ -9,6 +9,8 @@ use super::{
 };
 use crate::error::{Result, StatError};
 use crate::linalg::{dot, Matrix};
+use crate::ml::saved::{self, Builder, Describe, Restore, OTHER};
+use crate::model::Model;
 use std::ops::Range;
 
 /// Rows handled side by side, so that every step over them is a loop the
@@ -1056,6 +1058,35 @@ impl FittedLogisticRegression {
             }
             softmax_in_place(out);
         }
+    }
+}
+
+impl Describe for FittedLogisticRegression {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let two = self.n_classes == 2;
+        let link = if two { "sigmoid" } else { "softmax" };
+        let y = saved::linear(b, &self.coefficients, &self.intercepts, link)?;
+        if two {
+            b.odds(y)
+        } else {
+            b.classes(y)
+        }
+    }
+}
+
+impl Restore for FittedLogisticRegression {
+    fn restore(model: &Model) -> Result<Self> {
+        let (coefficients, intercepts, n_classes) = saved::read_linear(model)?;
+        let scores = if n_classes == 2 { 1 } else { n_classes };
+        if n_classes < 2 || intercepts.len() != scores {
+            return Err(OTHER);
+        }
+        Ok(Self {
+            coefficients,
+            intercepts,
+            n_classes,
+            iterations: 0,
+        })
     }
 }
 

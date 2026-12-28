@@ -88,7 +88,11 @@ pub(crate) struct Lines {
 }
 
 impl Lines {
-    fn terms(&self, l: usize) -> &[Term] {
+    pub fn new(starts: Vec<u32>, terms: Vec<Term>) -> Self {
+        Self { starts, terms }
+    }
+
+    pub fn terms(&self, l: usize) -> &[Term] {
         match (self.starts.get(l), self.starts.get(l + 1)) {
             (Some(&a), Some(&b)) => self.terms.get(a as usize..b as usize).unwrap_or(&[]),
             _ => &[],

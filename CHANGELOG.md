@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased: trained models as `.mim` files
+
+- `Export` writes linear and logistic regressions, decision trees, forests,
+  boosted trees and the networks for tables as `.mim` files (`to_mim`,
+  `save_mim`), which ferrostat's `Model`, mimir and mimir-server run. `Restore`
+  reads them again as the models they were (`restore`, `open_mim`), and reads
+  the linear and tree models that mimir saved. Files hold 32-bit numbers, so
+  answers agree to about five digits.
+- A file's graph asks every split of every tree, so trees answer from it far
+  slower than when read again: 1,000 rows took 31 ms against 0.8 ms with 200
+  boosted trees.
+
 ## Unreleased: lower errors for the same processor time
 
 - Boosted trees start from one line over all numeric features, and by default
