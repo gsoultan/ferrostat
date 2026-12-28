@@ -426,7 +426,7 @@ pub trait Describe {
 /// use ferrostat::map::Map;
 ///
 /// # fn main() -> ferrostat::Result<()> {
-/// let x = Matrix::from_rows(&[[0.0], [1.0], [2.0]])?;
+/// let x = Matrix::from_rows(&[vec![0.0], vec![1.0], vec![2.0]])?;
 /// let m = LinearRegression::new().fit(&x, &[1.0, 3.0, 5.0])?;
 /// let file = Model::from_map(Map::from_bytes(&m.to_mim()?)?)?;
 ///
