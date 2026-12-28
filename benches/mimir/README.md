@@ -137,8 +137,8 @@ From one seed to the next the small networks differ by 0.1 to 0.4 points, so
 those for Fashion-MNIST and MNIST are as good as each other. ferrostat's edge on
 CIFAR-10 may come from normalizing 64 pictures at a time, where the others
 normalize a whole batch. It answers slower than PyTorch with the large network,
-since its answers keep the precision of whole numbers: the same model file gives
-them on any processor. Without matrix units ferrostat takes 462 s for the large
+since its answers keep almost the precision of `f32`s: the same model file gives
+them on any processor. With `f32`s PyTorch takes 39 s to answer. Without matrix units ferrostat takes 462 s for the large
 network on this machine and 103 s for the small one.
 
 ### Classic classifiers
