@@ -3,14 +3,21 @@
 ## Unreleased: trained models as `.mim` files
 
 - `Export` writes linear and logistic regressions, decision trees, forests,
-  boosted trees and the networks for tables as `.mim` files (`to_mim`,
-  `save_mim`), which ferrostat's `Model`, mimir and mimir-server run. `Restore`
-  reads them again as the models they were (`restore`, `open_mim`), and reads
-  the linear and tree models that mimir saved. Files hold 32-bit numbers, so
-  answers agree to about five digits.
+  boosted trees, the networks for tables, naive Bayes, k-NN, k-means, support
+  vector machines and PCA as `.mim` files (`to_mim`, `save_mim`), which
+  ferrostat's `Model`, mimir and mimir-server run. `Restore` reads them again
+  as the models they were (`restore`, `open_mim`), and reads those that mimir
+  saved, but for its networks, its nearest neighbours by angle and its machines
+  of three classes and more. Files hold 32-bit numbers, so answers agree to
+  about five digits.
 - A file's graph asks every split of every tree, so trees answer from it far
   slower than when read again: 1,000 rows took 31 ms against 0.8 ms with 200
   boosted trees.
+
+- `Svc`'s probabilities of two classes are exact; the loop that finds those of
+  more stopped up to 0.005 off for two as well.
+- `BernoulliNb` with `alpha(0.0)` no longer rules out a class in which a feature
+  is always 1.
 
 ## Unreleased: lower errors for the same processor time
 

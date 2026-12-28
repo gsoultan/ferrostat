@@ -9,8 +9,11 @@ use super::{
 };
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
+use crate::ml::saved::{self, Builder, Describe, Restore, Scaling, Tables, DAMAGED, OTHER, V};
+use crate::model::Model;
 use crate::random::Rng;
 use looma::prelude::*;
+use mim::Opcode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The kernel coefficient `γ`.
@@ -894,17 +897,11 @@ impl Svc {
         let kinds: Vec<usize> = (0..k)
             .map(|a| sv_class.iter().filter(|&&c| c as usize == a).count())
             .collect();
-        // A row's coefficient for class `b` is at column `b`, or one before.
-        let pair = |a: usize, col: usize| {
-            let b = col + usize::from(col >= a);
-            let (lo, hi) = (a.min(b), a.max(b));
-            lo * (2 * k - lo - 1) / 2 + (hi - lo - 1)
-        };
-        let start = rho.iter().map(|r| -r).collect();
-        let weight = |row: usize, col: usize| dual.row(row)[col];
-        let machine = Machine::new(kern, &sv, &kinds, k - 1, start, pair, weight)?;
         Ok(FittedSvc {
-            machine,
+            machine: machine(kern, &sv, &kinds, &dual, &rho)?,
+            scaling: None,
+            kern,
+            kinds,
             sv,
             dual,
             rho,
@@ -989,10 +986,39 @@ impl Svc {
     }
 }
 
+/// The one-vs-one classifier that a support vector of class `a` is in with
+/// the class of a column of its coefficients: that class, or one before.
+fn pair(k: usize, a: usize, col: usize) -> usize {
+    let b = col + usize::from(col >= a);
+    let (lo, hi) = (a.min(b), a.max(b));
+    lo * (2 * k - lo - 1) / 2 + (hi - lo - 1)
+}
+
+/// The sums of a classifier's pairs. `kinds` are the support vectors of each
+/// class.
+fn machine(
+    kern: Kern,
+    sv: &Matrix,
+    kinds: &[usize],
+    dual: &Matrix,
+    rho: &[f64],
+) -> Result<Machine> {
+    let k = kinds.len();
+    let start = rho.iter().map(|r| -r).collect();
+    let weight = |row: usize, col: usize| dual.row(row)[col];
+    let sum = |a: usize, col: usize| pair(k, a, col);
+    Machine::new(kern, sv, kinds, k - 1, start, sum, weight)
+}
+
 /// A fitted [`Svc`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedSvc {
     machine: Machine,
+    /// What makes rows like the support vectors.
+    scaling: Option<Scaling>,
+    kern: Kern,
+    /// The support vectors of each class.
+    kinds: Vec<usize>,
     sv: Matrix,
     /// libsvm's `sv_coef`, one row per support vector, `k − 1` columns.
     dual: Matrix,
@@ -1082,6 +1108,11 @@ fn sigmoid_train(dec: &[f64], y: &[f64]) -> (f64, f64) {
 /// and `qp` `k`.
 fn couple(k: usize, r: &[f64], p: &mut [f64], q: &mut [f64], qp: &mut [f64]) {
     let max_iter = 100.max(k);
+    if let [first, second] = p {
+        // One pair says it all.
+        (*first, *second) = (r[1], r[2]);
+        return;
+    }
     let eps = 0.005 / k as f64;
     for t in 0..k {
         p[t] = 1.0 / k as f64;
@@ -1155,6 +1186,8 @@ impl FittedSvc {
         }
         check_len(self.sv.cols(), row.len())?;
         check_finite(row)?;
+        let scaled = self.scaling.as_ref().map(|s| s.row(row));
+        let row = scaled.as_deref().unwrap_or(row);
         let mut d = [0.0];
         self.machine.sums(|_| row, 1, &mut d)?;
         Ok(-d[0])
@@ -1175,6 +1208,8 @@ impl super::PredictProba for FittedSvc {
             ));
         }
         check_predict(x, self.sv.cols())?;
+        let scaled = self.scaling.as_ref().map(|s| s.rows(x)).transpose()?;
+        let x = scaled.as_ref().unwrap_or(x);
         let k = self.n_classes;
         super::check_out(out, x.rows(), k)?;
         let pairs = k * (k - 1) / 2;
@@ -1225,6 +1260,8 @@ impl Predict for FittedSvc {
     type Output = usize;
     fn predict_into(&self, x: &Matrix, out: &mut [usize]) -> Result<()> {
         check_predict(x, self.sv.cols())?;
+        let scaled = self.scaling.as_ref().map(|s| s.rows(x)).transpose()?;
+        let x = scaled.as_ref().unwrap_or(x);
         check_len(x.rows(), out.len())?;
         let k = self.n_classes;
         let pairs = k * (k - 1) / 2;
@@ -1361,11 +1398,10 @@ impl Svr {
         for (s, &i) in support.iter().enumerate() {
             sv.row_mut(s).copy_from_slice(x.row(i));
         }
-        let start = vec![-r.rho];
-        let one = |_, _| 0;
-        let machine = Machine::new(kern, &sv, &[coef.len()], 1, start, one, |i, _| coef[i])?;
         Ok(FittedSvr {
-            machine,
+            machine: regression(kern, &sv, &coef, -r.rho)?,
+            scaling: None,
+            kern,
             sv,
             coef,
             intercept: -r.rho,
@@ -1376,10 +1412,18 @@ impl Svr {
     }
 }
 
+fn regression(kern: Kern, sv: &Matrix, coef: &[f64], intercept: f64) -> Result<Machine> {
+    let (kinds, start) = ([coef.len()], vec![intercept]);
+    Machine::new(kern, sv, &kinds, 1, start, |_, _| 0, |i, _| coef[i])
+}
+
 /// A fitted [`Svr`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedSvr {
     machine: Machine,
+    /// What makes rows like the support vectors.
+    scaling: Option<Scaling>,
+    kern: Kern,
     sv: Matrix,
     coef: Vec<f64>,
     intercept: f64,
@@ -1418,6 +1462,8 @@ impl FittedSvr {
     pub fn predict_one(&self, row: &[f64]) -> Result<f64> {
         check_len(self.sv.cols(), row.len())?;
         check_finite(row)?;
+        let scaled = self.scaling.as_ref().map(|s| s.row(row));
+        let row = scaled.as_deref().unwrap_or(row);
         let mut out = [0.0];
         self.machine.sums(|_| row, 1, &mut out)?;
         Ok(out[0])
@@ -1428,6 +1474,8 @@ impl Predict for FittedSvr {
     type Output = f64;
     fn predict_into(&self, x: &Matrix, out: &mut [f64]) -> Result<()> {
         check_predict(x, self.sv.cols())?;
+        let scaled = self.scaling.as_ref().map(|s| s.rows(x)).transpose()?;
+        let x = scaled.as_ref().unwrap_or(x);
         check_len(x.rows(), out.len())?;
         let failed = AtomicBool::new(false);
         par::rows(out, 1, self.sv.rows() * self.sv.cols(), |first, block| {
@@ -2015,5 +2063,449 @@ impl Predict for FittedLinearSvc {
             }
         });
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files, with the tables of mimir's `svm`.
+
+const KERNELS: [&str; 4] = ["linear", "rbf", "poly", "sigmoid"];
+
+fn list(v: &[usize]) -> String {
+    let v: Vec<String> = v.iter().map(ToString::to_string).collect();
+    v.join(",")
+}
+
+/// What a file is written from: `coef` has the weights of each output, one
+/// output after another.
+struct Written<'a> {
+    kern: Kern,
+    scaling: Option<&'a Scaling>,
+    sv: &'a Matrix,
+    support: &'a [usize],
+    coef: Vec<f64>,
+    bias: Vec<f64>,
+    classes: usize,
+    done: (usize, bool),
+    more: String,
+}
+
+/// Writes the shape and gives the decision values, `[rows, outputs]`.
+fn describe(b: &mut Builder, m: Written<'_>) -> Result<V> {
+    let (n, d) = m.sv.shape();
+    // A table has at least a row.
+    let (rows, k, kern) = (n.max(1), m.bias.len(), m.kern);
+    let name = KERNELS.get(usize::from(kern.kind)).copied();
+    if kern.kind == 2 && kern.degree == 0 {
+        // Of mimir's, the least power is 1.
+        b.own();
+    }
+    b.shape(format!(
+        r#"{{"Features":{d},"Support":{rows},"Outputs":{k},"Classes":{},"Kernel":"{}","Gamma":{},"Coef0":{},"Degree":{},"YMean":0,"YStd":1,"Vectors":{n},"Iterations":{},"Converged":{},"From":[{}]{}}}"#,
+        m.classes,
+        name.unwrap_or("linear"),
+        kern.gamma,
+        kern.coef0,
+        kern.degree,
+        m.done.0,
+        m.done.1,
+        list(m.support),
+        m.more,
+    ));
+    let x = b.input(d)?;
+    let x = Scaling::describe(m.scaling, b, x, d)?;
+    let filled = |v: &[f64], len: usize| -> Vec<f64> {
+        let zeros = std::iter::repeat(0.0);
+        v.iter().copied().chain(zeros).take(len).collect()
+    };
+    let (table, coef) = (filled(m.sv.as_slice(), rows * d), filled(&m.coef, k * rows));
+    let bias = b.floats("Bias", &[1, k], m.bias)?;
+    if kern.kind == 0 {
+        // The products add up to one row of weights for each output.
+        let mut slope = vec![0.0; k * d];
+        for (slope, coef) in slope.chunks_exact_mut(d).zip(coef.chunks_exact(rows)) {
+            for (c, row) in coef.iter().zip(table.chunks_exact(d)) {
+                for (s, v) in slope.iter_mut().zip(row) {
+                    *s += c * v;
+                }
+            }
+        }
+        b.keep("Support", &[rows, d], table);
+        b.keep("Coef", &[k, rows], coef);
+        let slope = b.floats("Slope", &[k, d], slope)?;
+        let y = b.product_turned(x, slope)?;
+        return b.two(Opcode::ADD, y, bias);
+    }
+    let sv = b.floats("Support", &[rows, d], table)?;
+    let coef = b.floats("Coef", &[k, rows], coef)?;
+    let v = if kern.kind == 1 {
+        let middle = b.floats("Middle", &[1, d], saved::middle(m.sv))?;
+        let (x, sv) = (b.less(x, middle)?, b.less(sv, middle)?);
+        let dots = b.product_turned(x, sv)?;
+        let mut sizes = [x, sv];
+        for v in &mut sizes {
+            *v = b.two(Opcode::MUL, *v, *v)?;
+            *v = b.reduce(*v, false, 1)?;
+        }
+        let [own, sizes] = sizes;
+        let sizes = b.permute(sizes, &[1, 0])?;
+        let twice = b.number(-2.0, 2)?;
+        let v = b.two(Opcode::MUL, dots, twice)?;
+        let v = b.two(Opcode::ADD, v, own)?;
+        let v = b.two(Opcode::ADD, v, sizes)?;
+        let none = b.number(0.0, 2)?;
+        let v = b.two(Opcode::MAX, v, none)?;
+        let by = b.number(-kern.gamma, 2)?;
+        let v = b.two(Opcode::MUL, v, by)?;
+        b.call("exp", &[v], &[saved::ROWS, saved::int(rows)?], Vec::new())?
+    } else {
+        let dots = b.product_turned(x, sv)?;
+        let (by, plus) = (b.number(kern.gamma, 2)?, b.number(kern.coef0, 2)?);
+        let v = b.two(Opcode::MUL, dots, by)?;
+        let v = b.two(Opcode::ADD, v, plus)?;
+        if kern.kind == 2 {
+            power(b, v, kern.degree)?
+        } else {
+            b.call("tanh", &[v], &[saved::ROWS, saved::int(rows)?], Vec::new())?
+        }
+    };
+    let y = b.product_turned(v, coef)?;
+    b.two(Opcode::ADD, y, bias)
+}
+
+/// `v` times itself.
+fn power(b: &mut Builder, v: V, by: i32) -> Result<V> {
+    let (mut left, mut square, mut out) = (by, v, None);
+    while left > 0 {
+        if left & 1 == 1 {
+            out = Some(match out {
+                Some(o) => b.two(Opcode::MUL, o, square)?,
+                None => square,
+            });
+        }
+        left >>= 1;
+        if left > 0 {
+            square = b.two(Opcode::MUL, square, square)?;
+        }
+    }
+    match out {
+        Some(o) => Ok(o),
+        None => {
+            let every = b.two(Opcode::CMPEQ, v, v)?;
+            b.cast(every, mim::DType::F32)
+        }
+    }
+}
+
+/// A file of a machine.
+struct Kept<'a> {
+    t: Tables<'a>,
+    kern: Kern,
+    scaling: Option<Scaling>,
+    sv: Matrix,
+    support: Vec<usize>,
+    coef: Vec<f64>,
+    bias: Vec<f64>,
+    classes: usize,
+}
+
+fn read(model: &Model) -> Result<Kept<'_>> {
+    let t = Tables::of(model, "Support")?;
+    let (n, d) = (t.size("Support")?.max(1), t.size("Features")?);
+    let (k, classes) = (t.size("Outputs")?, t.size("Classes")?);
+    if d == 0 || k == 0 {
+        return Err(DAMAGED);
+    }
+    let kind = KERNELS.iter().position(|k| *k == t.text("Kernel"));
+    let kind = kind.and_then(|k| u8::try_from(k).ok()).ok_or(DAMAGED)?;
+    let gamma = t.number("Gamma").ok_or(DAMAGED)?;
+    let degree = t.size("Degree")?;
+    if kind != 0 && gamma <= 0.0 || kind == 2 && degree > 64 {
+        return Err(DAMAGED);
+    }
+    let kern = Kern {
+        kind,
+        gamma,
+        coef0: t.number("Coef0").ok_or(DAMAGED)?,
+        degree: i32::try_from(degree).map_err(|_| DAMAGED)?,
+    };
+    let len = k.checked_mul(n).ok_or(DAMAGED)?;
+    // A table has a row even if there are no support vectors.
+    let some = t.size("Vectors").unwrap_or(n);
+    if some > n || some < n && n > 1 {
+        return Err(DAMAGED);
+    }
+    let mut sv = t.matrix("Support", n, d)?;
+    let mut coef = t.floats("Coef", len)?;
+    if some == 0 {
+        sv = Matrix::try_zeros(0, d)?;
+        coef.clear();
+    }
+    let support = t.sizes("From").unwrap_or_default();
+    if !support.is_empty() && support.len() != some {
+        return Err(DAMAGED);
+    }
+    Ok(Kept {
+        kern,
+        scaling: Scaling::read(&t, d)?,
+        sv,
+        support,
+        coef,
+        bias: t.floats("Bias", k)?,
+        classes,
+        t,
+    })
+}
+
+impl Kept<'_> {
+    fn done(&self) -> (usize, bool) {
+        let whole = self.t.size("Iterations").unwrap_or(0);
+        (whole, self.t.number("Converged").is_none_or(|v| v != 0.0))
+    }
+}
+
+/// The first output of a file of two classes is their log-odds by Platt's
+/// scaling, as the logits `[0, log-odds]`, or less the decision value without
+/// it; of more, it is the votes for each class. The largest is the row's
+/// class, but for Platt's log-odds, which can favour the other class of a row
+/// near the boundary, as [`PredictProba`](super::PredictProba) can. Only a
+/// file of two classes fitted with [`Svc::probability`] has `probabilities`:
+/// those of more come from a loop that a graph has no place for. The model
+/// read again has them.
+impl Describe for FittedSvc {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let (k, n) = (self.n_classes, self.sv.rows());
+        let outputs = self.rho.len();
+        let mut coef = vec![0.0; outputs * n];
+        let mut row = 0;
+        for (a, &count) in self.kinds.iter().enumerate() {
+            for i in row..row + count {
+                for (col, v) in self.dual.row(i).iter().enumerate() {
+                    if let Some(c) = coef.get_mut(pair(k, a, col) * n + i) {
+                        *c = *v;
+                    }
+                }
+            }
+            row += count;
+        }
+        let platt = !self.prob_a.is_empty();
+        let more = format!(r#","Platt":{platt},"Kinds":[{}]"#, list(&self.kinds));
+        if k > 2 {
+            b.own();
+        }
+        let dec = describe(
+            b,
+            Written {
+                kern: self.kern,
+                scaling: self.scaling.as_ref(),
+                sv: &self.sv,
+                support: &self.support,
+                coef,
+                bias: self.rho.iter().map(|r| -r).collect(),
+                classes: k,
+                done: (self.iterations, self.converged),
+                more,
+            },
+        )?;
+        let (a, c) = if platt {
+            (self.prob_a.clone(), self.prob_b.clone())
+        } else {
+            (vec![-1.0; outputs], vec![0.0; outputs])
+        };
+        if k == 2 {
+            let (a, c) = (b.floats("A", &[1, 1], a)?, b.floats("B", &[1, 1], c)?);
+            let odds = b.two(Opcode::MUL, dec, a)?;
+            let odds = b.two(Opcode::ADD, odds, c)?;
+            if platt {
+                return b.odds(odds);
+            }
+            let logits = b.pad(odds, &[0, 0, 1, 0], &[saved::ROWS, 2])?;
+            return b.output("output", logits);
+        }
+        b.keep("A", &[1, outputs], a);
+        b.keep("B", &[1, outputs], c);
+        // A won pair is a vote for its first class, a lost one for its second.
+        let mut votes = vec![0.0; outputs * k];
+        let mut start = vec![0.0; k];
+        let pairs = (0..k).flat_map(|a| (a + 1..k).map(move |b| (a, b)));
+        for ((first, second), row) in pairs.zip(votes.chunks_exact_mut(k)) {
+            row[first] = 1.0;
+            row[second] = -1.0;
+            start[second] += 1.0;
+        }
+        let votes = b.floats("Votes", &[outputs, k], votes)?;
+        let start = b.floats("Lost", &[1, k], start)?;
+        let none = b.number(0.0, 2)?;
+        let won = b.two(Opcode::CMPLT, none, dec)?;
+        let won = b.cast(won, mim::DType::F32)?;
+        let y = b.product(won, votes)?;
+        let y = b.two(Opcode::ADD, y, start)?;
+        b.output("output", y)
+    }
+}
+
+/// Of mimir's files, those of two classes: its machines of more tell each
+/// class from the rest, which this one doesn't. Their support vectors are
+/// scaled as mimir scaled them, and come from rows that the file doesn't tell.
+impl Restore for FittedSvc {
+    fn restore(model: &Model) -> Result<Self> {
+        let mut m = read(model)?;
+        let (k, n, outputs) = (m.classes, m.sv.rows(), m.bias.len());
+        if k < 2 {
+            return Err(OTHER);
+        }
+        let ours = m.t.number("Platt").is_some();
+        if !ours && k > 2 {
+            return Err(StatError::Unsupported(
+                "a machine that tells each class from the rest",
+            ));
+        }
+        if k > 1 << 15 || outputs != k * (k - 1) / 2 {
+            return Err(DAMAGED);
+        }
+        let mut prob_a = m.t.floats("A", outputs)?;
+        let mut prob_b = m.t.floats("B", outputs)?;
+        let kinds = if ours {
+            m.t.sizes("Kinds")?
+        } else {
+            // As here the first class is where decision values are positive,
+            // and the boundary where the classes are as likely.
+            let turn = if prob_a[0] > 0.0 { -1.0 } else { 1.0 };
+            m.coef.iter_mut().for_each(|v| *v *= turn);
+            prob_a[0] *= turn;
+            m.bias[0] *= turn;
+            if prob_a[0] != 0.0 {
+                m.bias[0] += prob_b[0] / prob_a[0];
+                prob_b[0] = 0.0;
+            }
+            vec![n, 0]
+        };
+        if kinds.len() != k || kinds.iter().sum::<usize>() != n || !m.bias[0].is_finite() {
+            return Err(DAMAGED);
+        }
+        let mut dual = Matrix::try_zeros(n, k - 1)?;
+        let mut row = 0;
+        for (a, &count) in kinds.iter().enumerate() {
+            for i in row..row + count {
+                for (col, v) in dual.row_mut(i).iter_mut().enumerate() {
+                    *v = m.coef[pair(k, a, col) * n + i];
+                }
+            }
+            row += count;
+        }
+        if ours && !m.t.is("Platt") {
+            prob_a.clear();
+            prob_b.clear();
+        }
+        let rho: Vec<f64> = m.bias.iter().map(|b| -b).collect();
+        let (iterations, converged) = m.done();
+        Ok(Self {
+            machine: machine(m.kern, &m.sv, &kinds, &dual, &rho)?,
+            scaling: m.scaling,
+            kern: m.kern,
+            kinds,
+            sv: m.sv,
+            dual,
+            rho,
+            n_classes: k,
+            support: m.support,
+            iterations,
+            converged,
+            prob_a,
+            prob_b,
+        })
+    }
+}
+
+impl Describe for FittedSvr {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let y = describe(
+            b,
+            Written {
+                kern: self.kern,
+                scaling: self.scaling.as_ref(),
+                sv: &self.sv,
+                support: &self.support,
+                coef: self.coef.clone(),
+                bias: vec![self.intercept],
+                classes: 0,
+                done: (self.iterations, self.converged),
+                more: String::new(),
+            },
+        )?;
+        b.keep("A", &[1, 1], [0.0]);
+        b.keep("B", &[1, 1], [0.0]);
+        b.output("output", y)
+    }
+}
+
+/// Of mimir's files, the support vectors are scaled as mimir scaled them, and
+/// come from rows that the file doesn't tell.
+impl Restore for FittedSvr {
+    fn restore(model: &Model) -> Result<Self> {
+        let mut m = read(model)?;
+        if m.classes != 0 || m.bias.len() != 1 {
+            return Err(OTHER);
+        }
+        let mean = m.t.number("YMean").ok_or(DAMAGED)?;
+        let std = m.t.number("YStd").ok_or(DAMAGED)?;
+        m.coef.iter_mut().for_each(|v| *v *= std);
+        let intercept = m.bias[0] * std + mean;
+        let (iterations, converged) = m.done();
+        Ok(Self {
+            machine: regression(m.kern, &m.sv, &m.coef, intercept)?,
+            scaling: m.scaling,
+            kern: m.kern,
+            sv: m.sv,
+            coef: m.coef,
+            intercept,
+            support: m.support,
+            iterations,
+            converged,
+        })
+    }
+}
+
+/// A file has the tables of mimir's linear models, and its output the
+/// decision value of each class, the largest of which is the row's: of two
+/// classes, `[0, decision value]`. mimir reads it as a classifier whose
+/// probabilities come from those.
+impl Describe for FittedLinearSvc {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let two = self.coef.rows() == 1;
+        let link = if two { "sigmoid" } else { "softmax" };
+        let y = saved::linear(b, &self.coef, &self.intercepts, link)?;
+        let (k, d) = self.coef.shape();
+        b.shape(format!(
+            r#"{{"Features":{d},"Outputs":{k},"Classes":{},"Link":"{link}","Machine":true,"Epochs":{},"Converged":{}}}"#,
+            self.n_classes, self.epochs, self.converged
+        ));
+        let y = if two {
+            b.pad(y, &[0, 0, 1, 0], &[saved::ROWS, 2])?
+        } else {
+            y
+        };
+        b.output("output", y)
+    }
+}
+
+impl Restore for FittedLinearSvc {
+    fn restore(model: &Model) -> Result<Self> {
+        let t = Tables::of(model, "Weight")?;
+        if !t.is("Machine") {
+            return Err(OTHER);
+        }
+        let (coef, intercepts, n_classes) = saved::read_linear(model)?;
+        let scores = if n_classes == 2 { 1 } else { n_classes };
+        if n_classes < 2 || coef.rows() != scores {
+            return Err(DAMAGED);
+        }
+        Ok(Self {
+            coef,
+            intercepts,
+            n_classes,
+            epochs: t.size("Epochs").unwrap_or(0),
+            converged: t.is("Converged"),
+        })
     }
 }

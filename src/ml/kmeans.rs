@@ -5,6 +5,8 @@ use super::{
 };
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
+use crate::ml::saved::{self, Builder, Describe, Restore, Tables, DAMAGED, OTHER};
+use crate::model::Model;
 use crate::random::Rng;
 
 /// k-means clustering: `k` centroids that minimize the summed squared
@@ -135,6 +137,7 @@ impl KMeans {
                     inertia,
                     iterations,
                     converged,
+                    scale: Vec::new(),
                 });
             }
         }
@@ -488,14 +491,106 @@ pub struct FittedKMeans {
     pub iterations: usize,
     /// Whether the kept run met the tolerance before `max_iter`.
     pub converged: bool,
+    /// What each column's distances are multiplied by; none if by 1. Only
+    /// models that mimir trained have them.
+    scale: Vec<f64>,
+}
+
+/// A file has the tables of mimir's `cluster`. Its outputs are minus half the
+/// squared distance to each centre, the largest of which is the row's
+/// cluster, and their softmax.
+impl Describe for FittedKMeans {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let (k, d) = self.centroids.shape();
+        b.shape(format!(
+            r#"{{"Features":{d},"K":{k},"Inertia":{},"Iterations":{},"Converged":{}}}"#,
+            self.inertia, self.iterations, self.converged
+        ));
+        let mean = saved::middle(&self.centroids);
+        let scale = |j: usize| self.scale.get(j).copied().unwrap_or(1.0);
+        let x = b.input(d)?;
+        let by = b.floats("Scale", &[1, d], (0..d).map(scale))?;
+        let from = self.centroids.as_slice().iter().enumerate();
+        let from = from.map(|(i, c)| (c - mean[i % d]) * scale(i % d));
+        let center = b.floats("Center", &[k, d], from)?;
+        let mean = b.floats("Mean", &[1, d], mean.iter().copied())?;
+        let prec = b.floats("Prec", &[k, d], (0..k * d).map(|_| 1.0))?;
+        b.keep("Bias", &[1, k], (0..k).map(|_| 0.0));
+        let x = b.less(x, mean)?;
+        let x = b.two(mim::Opcode::MUL, x, by)?;
+        let y = saved::squares(b, x, center, prec, k)?;
+        let half = b.number(-0.5, 2)?;
+        let y = b.two(mim::Opcode::MUL, y, half)?;
+        b.classes(y)
+    }
+}
+
+/// Of mimir's files, `inertia` and `iterations` are 0, and columns count as
+/// mimir scaled them.
+impl Restore for FittedKMeans {
+    fn restore(model: &Model) -> Result<Self> {
+        let t = Tables::of(model, "Center")?;
+        let (k, d) = (t.size("K")?, t.size("Features")?);
+        if k == 0 || d == 0 {
+            return Err(DAMAGED);
+        }
+        // A mixture has the same tables.
+        if t.floats("Prec", k * d)?.iter().any(|v| *v != 1.0)
+            || t.floats("Bias", k)?.iter().any(|v| *v != 0.0)
+        {
+            return Err(OTHER);
+        }
+        let (mean, mut scale) = (t.floats("Mean", d)?, t.floats("Scale", d)?);
+        let mut centroids = t.matrix("Center", k, d)?;
+        for row in centroids.as_mut_slice().chunks_exact_mut(d) {
+            for ((c, m), s) in row.iter_mut().zip(&mean).zip(&scale) {
+                *c = if *s == 0.0 { *m } else { m + *c / s };
+            }
+        }
+        if scale.iter().all(|s| *s == 1.0) {
+            scale.clear();
+        }
+        Ok(Self {
+            centroids,
+            inertia: t.number("Inertia").unwrap_or(0.0),
+            iterations: t.size("Iterations").unwrap_or(0),
+            converged: t.number("Converged").is_none_or(|v| v != 0.0),
+            scale,
+        })
+    }
 }
 
 impl FittedKMeans {
+    #[inline]
+    fn square(&self, row: &[f64], c: usize) -> f64 {
+        let center = self.centroids.row(c);
+        if self.scale.is_empty() {
+            return sq_dist(row, center);
+        }
+        let off = row.iter().zip(center).zip(&self.scale);
+        off.map(|((v, c), s)| ((v - c) * s) * ((v - c) * s)).sum()
+    }
+
+    #[inline]
+    fn nearest(&self, row: &[f64]) -> usize {
+        if self.scale.is_empty() {
+            return nearest_centroid(&self.centroids, row).0;
+        }
+        let mut best = (0, f64::INFINITY);
+        for c in 0..self.centroids.rows() {
+            let v = self.square(row, c);
+            if v < best.1 {
+                best = (c, v);
+            }
+        }
+        best.0
+    }
+
     /// The cluster of one row. Never allocates.
     pub fn predict_one(&self, row: &[f64]) -> Result<usize> {
         check_len(self.centroids.cols(), row.len())?;
         super::check_finite(row)?;
-        Ok(nearest_centroid(&self.centroids, row).0)
+        Ok(self.nearest(row))
     }
 }
 
@@ -508,7 +603,7 @@ impl Predict for FittedKMeans {
         let work = self.centroids.rows() * x.cols();
         par::rows(out, 1, work, |start, block| {
             for (j, o) in block.iter_mut().enumerate() {
-                *o = nearest_centroid(&self.centroids, x.row(start + j)).0;
+                *o = self.nearest(x.row(start + j));
             }
         });
         Ok(())
@@ -529,7 +624,7 @@ impl Transform for FittedKMeans {
             for (j, out_row) in block.chunks_exact_mut(k).enumerate() {
                 let row = x.row(start + j);
                 for (c, o) in out_row.iter_mut().enumerate() {
-                    *o = sq_dist(row, self.centroids.row(c)).sqrt();
+                    *o = self.square(row, c).sqrt();
                 }
             }
         });

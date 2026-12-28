@@ -81,20 +81,35 @@ fn near(a: &[f64], b: &[f64], by: f64, what: &str) {
 }
 
 fn regressor<M: Export + Restore + Predict<Output = f64>>(m: &M, x: &Matrix, what: &str) {
+    regressor_within(m, x, 2e-5, what);
+}
+
+/// Answers from the file's graph are within `by`.
+fn regressor_within<M: Export + Restore + Predict<Output = f64>>(
+    m: &M,
+    x: &Matrix,
+    by: f64,
+    what: &str,
+) {
     let file = model(m);
     let want = m.predict(x).unwrap();
-    near(&run(&file, x, "output"), &want, 2e-5, what);
+    near(&run(&file, x, "output"), &want, by, what);
     // One row, too.
     let one = Matrix::from_vec(1, x.cols(), x.row(3).to_vec()).unwrap();
-    near(&run(&file, &one, "output"), &want[3..4], 2e-5, what);
+    near(&run(&file, &one, "output"), &want[3..4], by, what);
     let again = M::restore(&file).unwrap();
     near(&again.predict(x).unwrap(), &want, 2e-6, what);
 }
 
 fn classifier<M: Export + Restore + PredictProba>(m: &M, x: &Matrix, what: &str) {
+    classifier_within(m, x, 1e-5, what);
+}
+
+/// Answers from the file's graph are within `by`.
+fn classifier_within<M: Export + Restore + PredictProba>(m: &M, x: &Matrix, by: f64, what: &str) {
     let file = model(m);
     let want = m.predict_proba(x).unwrap();
-    near(&run(&file, x, "probabilities"), want.as_slice(), 1e-5, what);
+    near(&run(&file, x, "probabilities"), want.as_slice(), by, what);
     // The softmax of the first output says the same.
     let mut p = run(&file, x, "output");
     for p in p.chunks_exact_mut(want.cols()) {
@@ -103,7 +118,7 @@ fn classifier<M: Export + Restore + PredictProba>(m: &M, x: &Matrix, what: &str)
         let sum: f64 = p.iter().sum();
         p.iter_mut().for_each(|v| *v /= sum);
     }
-    near(&p, want.as_slice(), 1e-5, what);
+    near(&p, want.as_slice(), by, what);
     let again = M::restore(&file).unwrap();
     assert_eq!(again.n_classes(), m.n_classes());
     let p = again.predict_proba(x).unwrap();
@@ -210,6 +225,231 @@ fn networks() {
     classifier(&m.unwrap(), &x, "network of classes");
 }
 
+/// The first of the largest of each `k`.
+fn largest(v: &[f64], k: usize) -> Vec<usize> {
+    let best = |r: &[f64]| (0..k).fold(0, |b, i| if r[i] > r[b] { i } else { b });
+    v.chunks_exact(k).map(best).collect()
+}
+
+/// For classifiers whose file only tells the class.
+fn labels<M: Export + Restore + Predict<Output = usize>>(m: &M, x: &Matrix, k: usize, what: &str) {
+    let file = model(m);
+    let want = m.predict(x).unwrap();
+    assert_eq!(largest(&run(&file, x, "output"), k), want, "{what}");
+    assert!(file.outputs().iter().all(|o| o.name == "output"), "{what}");
+    let again = M::restore(&file).unwrap();
+    assert_eq!(again.predict(x).unwrap(), want, "{what} again");
+}
+
+#[test]
+fn naive_bayes() {
+    let (x, more) = (rows(500, 20, false), rows(300, 21, false));
+    let y = classes(&x, 3);
+    let m = GaussianNb::new().fit(&x, &y).unwrap();
+    classifier(&m, &more, "gaussian");
+    let again = FittedGaussianNb::restore(&model(&m)).unwrap();
+    assert_eq!(again.class_counts, m.class_counts);
+    let m = BernoulliNb::new().binarize(Some(0.1)).fit(&x, &y).unwrap();
+    classifier(&m, &more, "bernoulli");
+    let positive = |x: &Matrix| {
+        let v = x.as_slice().iter().map(|v| v.abs()).collect();
+        Matrix::from_vec(x.rows(), x.cols(), v).unwrap()
+    };
+    let m = MultinomialNb::new().fit(&positive(&x), &y).unwrap();
+    classifier(&m, &positive(&more), "multinomial");
+    let bits = |x: &Matrix| {
+        let v = x.as_slice().iter().map(|v| f64::from(u8::from(*v > 0.5)));
+        Matrix::from_vec(x.rows(), x.cols(), v.collect()).unwrap()
+    };
+    let m = BernoulliNb::new()
+        .binarize(None)
+        .fit(&bits(&x), &y)
+        .unwrap();
+    classifier(&m, &bits(&more), "bits");
+}
+
+/// Columns far from 0, a column that is one number in each class, and a class
+/// without rows.
+#[test]
+fn naive_bayes_at_its_edges() {
+    let mut rng = Rng::seed_from_u64(22);
+    let (mut v, mut y) = (Vec::new(), Vec::new());
+    for i in 0..300 {
+        let c = [0, 1, 3][i % 3];
+        let near = 5000.0 + c as f64 + rng.standard_normal();
+        v.extend([f64::from(near as f32), f64::from(0.1f32 * c as f32)]);
+        y.push(c);
+    }
+    let x = Matrix::from_vec(300, 2, v).unwrap();
+    let m = GaussianNb::new().fit(&x, &y).unwrap();
+    let file = model(&m);
+    let want = m.predict_proba(&x).unwrap();
+    near(
+        &run(&file, &x, "probabilities"),
+        want.as_slice(),
+        1e-3,
+        "far",
+    );
+    let again = FittedGaussianNb::restore(&file).unwrap();
+    let p = again.predict_proba(&x).unwrap();
+    near(p.as_slice(), want.as_slice(), 1e-3, "far again");
+    // A feature that is always or never 1 in a class.
+    let x = Matrix::from_rows(&[
+        vec![1.0, 0.0],
+        vec![1.0, 1.0],
+        vec![0.0, 1.0],
+        vec![0.0, 0.0],
+    ])
+    .unwrap();
+    let m = BernoulliNb::new()
+        .alpha(0.0)
+        .fit(&x, &[0, 0, 1, 1])
+        .unwrap();
+    assert_eq!(m.predict(&x).unwrap(), [0, 0, 1, 1]);
+    classifier(&m, &x, "certain");
+}
+
+#[test]
+fn nearest_neighbours() {
+    for (n, seed) in [(6, 30), (100, 31), (900, 32)] {
+        let (x, more) = (rows(n, seed, false), rows(200, 33, false));
+        let (y, c) = (values(&x), classes(&x, 3));
+        for distance in [
+            Distance::Euclidean,
+            Distance::Manhattan,
+            Distance::Chebyshev,
+            Distance::Minkowski(3.0),
+        ] {
+            for weights in [Weights::Uniform, Weights::Distance] {
+                let what = format!("{n} {distance:?} {weights:?}");
+                let m = KnnRegressor::new().k(4).distance(distance).weights(weights);
+                let m = m.fit(&x, &y).unwrap();
+                regressor(&m, &more, &what);
+                // Rows at no distance.
+                regressor(&m, &x, &what);
+                let m = KnnClassifier::new()
+                    .k(5)
+                    .distance(distance)
+                    .weights(weights);
+                classifier(&m.fit(&x, &c).unwrap(), &more, &what);
+            }
+        }
+    }
+}
+
+/// Whole numbers, with rows as near as others, far from 0.
+#[test]
+fn nearest_neighbours_that_tie() {
+    let mut rng = Rng::seed_from_u64(34);
+    let mut draw = |n: usize| {
+        let v = (0..n * 4).map(|_| 10_000.0 + (rng.next_f64() * 6.0).floor());
+        Matrix::from_vec(n, 4, v.collect()).unwrap()
+    };
+    let (x, more) = (draw(400), draw(200));
+    let y: Vec<f64> = (0..400).map(f64::from).collect();
+    for k in [1, 3, 20] {
+        let m = KnnRegressor::new().k(k).fit(&x, &y).unwrap();
+        regressor(&m, &more, "ties");
+    }
+}
+
+#[test]
+fn clusters() {
+    let (x, more) = (rows(500, 40, false), rows(200, 41, false));
+    for k in [1, 5, 8] {
+        let m = KMeans::new(k).fit(&x, &mut Rng::seed_from_u64(42)).unwrap();
+        let file = model(&m);
+        let want = m.predict(&more).unwrap();
+        assert_eq!(largest(&run(&file, &more, "output"), k), want);
+        let far = m.transform(&more).unwrap();
+        let half: Vec<f64> = far.as_slice().iter().map(|v| -0.5 * v * v).collect();
+        near(&run(&file, &more, "output"), &half, 1e-5, "distances");
+        let again = FittedKMeans::restore(&file).unwrap();
+        assert_eq!(again.predict(&more).unwrap(), want);
+        assert_eq!(again.iterations, m.iterations);
+        near(&[again.inertia], &[m.inertia], 1e-9, "inertia");
+    }
+}
+
+#[test]
+fn support_vector_machines() {
+    let (x, more) = (rows(300, 50, false), rows(200, 51, false));
+    let y = values(&x);
+    let gamma = Gamma::Scale;
+    for kernel in [
+        Kernel::Linear,
+        Kernel::Rbf(gamma),
+        Kernel::Poly {
+            degree: 3,
+            gamma,
+            coef0: 1.0,
+        },
+        Kernel::Sigmoid { gamma, coef0: 0.1 },
+    ] {
+        let what = format!("{kernel:?}");
+        let m = Svr::new().kernel(kernel).fit(&x, &y).unwrap();
+        // Powers of up to thousands add up to answers about 1.
+        let by = match kernel {
+            Kernel::Poly { .. } => 2e-4,
+            _ => 2e-5,
+        };
+        regressor_within(&m, &more, by, &what);
+        for k in [2, 4] {
+            let c = classes(&x, k);
+            let m = Svc::new().kernel(kernel);
+            labels(&m.fit(&x, &c).unwrap(), &more, k, &what);
+            let m = Svc::new().kernel(kernel).probability(true);
+            let m = m.fit(&x, &c).unwrap();
+            if k == 2 {
+                classifier_within(&m, &more, 1e-4, &what);
+            } else {
+                labels(&m, &more, k, &what);
+            }
+            let again = FittedSvc::restore(&model(&m)).unwrap();
+            let p = again.predict_proba(&more).unwrap();
+            let want = m.predict_proba(&more).unwrap();
+            // Of more classes, a loop that stops this near finds them.
+            let by = if k == 2 { 1e-5 } else { 5e-3 };
+            near(p.as_slice(), want.as_slice(), by, &what);
+            assert_eq!(again.support(), m.support());
+            assert_eq!(again.iterations(), m.iterations());
+        }
+    }
+    for k in [2, 4] {
+        let m = LinearSvc::new()
+            .fit(&x, &classes(&x, k), &mut Rng::seed_from_u64(52))
+            .unwrap();
+        labels(&m, &more, k, "linear machine");
+        assert!(FittedLogisticRegression::restore(&model(&m)).is_err());
+    }
+    // None of the rows is off by more than this.
+    let m = Svr::new().epsilon(100.0).fit(&x, &y).unwrap();
+    assert_eq!(m.support().len(), 0);
+    regressor(&m, &more, "no support vectors");
+}
+
+#[test]
+fn principal_components() {
+    let (x, more) = (rows(400, 60, false), rows(200, 61, false));
+    for whiten in [false, true] {
+        let m = Pca::new(3).whiten(whiten).fit(&x).unwrap();
+        let want = m.transform(&more).unwrap();
+        let file = model(&m);
+        near(&run(&file, &more, "output"), want.as_slice(), 1e-5, "pca");
+        let again = FittedPca::restore(&file).unwrap();
+        let z = again.transform(&more).unwrap();
+        near(z.as_slice(), want.as_slice(), 1e-6, "pca again");
+        let (a, b) = (again.inverse_transform(&z), m.inverse_transform(&want));
+        near(a.unwrap().as_slice(), b.unwrap().as_slice(), 1e-5, "back");
+        near(
+            &[again.noise_variance()],
+            &[m.noise_variance()],
+            1e-9,
+            "noise",
+        );
+    }
+}
+
 #[test]
 fn a_file_of_another_kind_is_told_apart() {
     let x = rows(300, 12, false);
@@ -224,6 +464,26 @@ fn a_file_of_another_kind_is_told_apart() {
     assert!(FittedGradientBoostingRegressor::restore(&line).is_err());
     assert!(FittedGradientBoostingClassifier::restore(&trees).is_err());
     assert!(FittedRandomForestRegressor::restore(&trees).is_err());
+    let c = classes(&x, 2);
+    let near = model(&KnnClassifier::new().fit(&x, &c).unwrap());
+    let machine = model(&Svc::new().fit(&x, &c).unwrap());
+    let bayes = model(&GaussianNb::new().fit(&x, &c).unwrap());
+    let axes = model(&Pca::new(3).fit(&x).unwrap());
+    for file in [&line, &trees, &near, &machine, &bayes, &axes] {
+        let others = [
+            FittedKnnClassifier::restore(file).is_ok(),
+            FittedSvc::restore(file).is_ok(),
+            FittedGaussianNb::restore(file).is_ok(),
+            FittedPca::restore(file).is_ok(),
+        ];
+        assert!(others.iter().filter(|v| **v).count() <= 1);
+        assert!(FittedKnnRegressor::restore(file).is_err());
+        assert!(FittedSvr::restore(file).is_err());
+        assert!(FittedMultinomialNb::restore(file).is_err());
+        assert!(FittedBernoulliNb::restore(file).is_err());
+        assert!(FittedKMeans::restore(file).is_err());
+        assert!(FittedLinearSvc::restore(file).is_err());
+    }
 }
 
 #[test]
@@ -242,6 +502,56 @@ fn files_on_disk() {
     );
     assert!(m.save_mim("/no/such/folder/m.mim").is_err());
     assert!(FittedLinearRegression::open_mim(&path).is_err());
+}
+
+/// Reads damaged files of `m`, and lets those that are read answer.
+fn damage<M: Export + Restore>(m: &M, seed: u64, answer: impl Fn(&M)) -> (usize, usize) {
+    let mut rng = Rng::seed_from_u64(seed);
+    let bytes = m.to_mim().unwrap();
+    let (mut read, mut refused) = (0, 0);
+    for _ in 0..1000 {
+        let mut b = bytes.clone();
+        for _ in 0..1 + (rng.next_f64() * 3.0) as usize {
+            let at = (rng.next_f64() * b.len() as f64) as usize;
+            b[at] = (rng.next_f64() * 256.0) as u8;
+        }
+        let Ok(file) = Map::from_bytes(&b).and_then(Model::from_map) else {
+            continue;
+        };
+        if let Ok(m) = M::restore(&file) {
+            answer(&m);
+            read += 1;
+        } else {
+            refused += 1;
+        }
+    }
+    (read, refused)
+}
+
+#[test]
+fn damaged_files_of_the_others() {
+    let x = rows(60, 70, false);
+    let (y, c) = (values(&x), classes(&x, 3));
+    let m = KnnClassifier::new().fit(&x, &c).unwrap();
+    let mut all = vec![damage(&m, 71, |m| drop(m.predict(&x)))];
+    let m = KnnRegressor::new().fit(&x, &y).unwrap();
+    all.push(damage(&m, 72, |m| drop(m.predict(&x))));
+    let m = Svc::new().probability(true).fit(&x, &c).unwrap();
+    all.push(damage(&m, 73, |m| {
+        drop((m.predict(&x), m.predict_proba(&x)));
+    }));
+    let m = Svr::new().fit(&x, &y).unwrap();
+    all.push(damage(&m, 74, |m| drop(m.predict(&x))));
+    let m = GaussianNb::new().fit(&x, &c).unwrap();
+    all.push(damage(&m, 75, |m| drop(m.predict_proba(&x))));
+    let m = BernoulliNb::new().fit(&x, &c).unwrap();
+    all.push(damage(&m, 76, |m| drop(m.predict_proba(&x))));
+    let m = KMeans::new(4).fit(&x, &mut Rng::seed_from_u64(77)).unwrap();
+    all.push(damage(&m, 78, |m| drop((m.predict(&x), m.transform(&x)))));
+    let m = Pca::new(3).whiten(true).fit(&x).unwrap();
+    all.push(damage(&m, 79, |m| drop(m.transform(&x))));
+    assert!(all.iter().all(|(read, _)| *read > 0), "{all:?}");
+    assert!(all.iter().any(|(_, refused)| *refused > 0), "{all:?}");
 }
 
 #[test]
