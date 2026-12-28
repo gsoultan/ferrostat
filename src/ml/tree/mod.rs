@@ -35,6 +35,7 @@ mod pairs;
 mod quant;
 mod sampled;
 pub(crate) mod simd;
+mod walk;
 mod xgboost;
 
 use crate::error::{Result, StatError};
@@ -98,4 +99,5 @@ pub use decision::{
 pub use group::Group;
 pub(crate) use group::Shared;
 pub use isolation::{FittedIsolationForest, IsolationForest};
+pub(crate) use walk::with_block;
 pub use xgboost::{load_xgboost, xgboost_params, XgboostConfig, XgboostEstimator, XgboostModel};

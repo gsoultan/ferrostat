@@ -24,7 +24,7 @@
 use super::bins::Bins;
 use super::group::Shared;
 use super::grow::{
-    deal, partition, CatSet, Criterion, GrowConfig, Node, Ridge, Rule, SearchCtx, Split, Tree,
+    deal, partition, CatSet, Criterion, Few, GrowConfig, Node, Ridge, Rule, SearchCtx, Split, Tree,
 };
 use super::grow::{LEAF, NO_SET};
 use super::pairs::{open, pack, Look, Looks, CELLS, DEPTH, RUN, SAMPLE};
@@ -104,7 +104,7 @@ struct Cand {
     start: usize,
     end: usize,
     depth: usize,
-    sums: Vec<f64>,
+    sums: Few,
     lo: f64,
     hi: f64,
     hist: Option<Vec<i32>>,
@@ -303,6 +303,12 @@ impl Shape {
     }
 }
 
+/// A Hessian and a gradient as one number, the Hessian below.
+#[inline(always)]
+fn one(slot: &[i32]) -> u64 {
+    u64::from(slot[0].cast_unsigned()) | u64::from(slot[1].cast_unsigned()) << 32
+}
+
 /// The histogram of `rows`: `S` slots a feature, `L` integers a slot, the
 /// first `R` in use.
 fn fill<const S: usize, const R: usize, const L: usize>(
@@ -333,6 +339,18 @@ fn fill<const S: usize, const R: usize, const L: usize>(
                     .zip(rec[r.at..r.at + 2 * R].as_chunks::<2>().0)
                 {
                     *a = i32::from(i16::from_le_bytes(*b));
+                }
+                if L == 2 {
+                    // Both at once: a Hessian is never negative and the sum
+                    // of a slot's fits 31 bits, so nothing carries over.
+                    let add = one(&add[..2]);
+                    for (f, &c) in feats.iter_mut().zip(&rec[..d]) {
+                        let slot = &mut f[c as usize & (S - 1)][..2];
+                        let v = one(slot).wrapping_add(add);
+                        slot[0] = (v as u32).cast_signed();
+                        slot[1] = ((v >> 32) as u32).cast_signed();
+                    }
+                    continue;
                 }
                 for (f, &c) in feats.iter_mut().zip(&rec[..d]) {
                     // `S` is 64 only when every code is below 64.
@@ -1381,7 +1399,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
         self.shared
             .sum_whole(if self.shared.on() { &mut hist } else { &mut [] })?;
         // Every row is in some bin of the first feature.
-        let mut sums = try_vec(self.crit.dim(), 0.0)?;
+        let mut sums = Few::zeros(self.crit.dim())?;
         let mut tot = [0i64; 2 * MAX_CLASSES];
         let whole = if runs.is_empty() { &hist } else { runs };
         for h in whole.chunks_exact(hl) {
@@ -1467,9 +1485,9 @@ impl<C: Criterion> QuantGrower<'_, C> {
     }
 
     /// The statistics `split` leaves to the right child.
-    fn right_sums(&self, p: &Cand, split: &Split) -> Vec<f64> {
+    fn right_sums(&self, p: &Cand, split: &Split) -> Few {
         let mut right = p.sums.clone();
-        for (r, l) in right.iter_mut().zip(&split.left) {
+        for (r, l) in right.iter_mut().zip(split.left.iter()) {
             *r -= l;
         }
         right[0] = right[0].max(0.0);
@@ -1683,12 +1701,17 @@ impl<C: Criterion> QuantGrower<'_, C> {
             return Ok(());
         };
         let (dim, fl) = (self.crit.dim(), shape.slots * shape.lanes);
-        let mut h = try_vec(self.bins.max_bins * dim, 0.0)?;
-        r.widen_all(&hist[pos * fl..(pos + 1) * fl], shape.lanes, &mut h, dim);
         let f = r.features[pos] as usize;
-        c.split = Some(super::grow::read_split(
-            self.crit, self.bins, f, &h, gain, code,
-        )?);
+        let read = |h: &mut [f64]| {
+            r.widen_all(&hist[pos * fl..(pos + 1) * fl], shape.lanes, h, dim);
+            super::grow::read_split(self.crit, self.bins, f, h, gain, code)
+        };
+        let len = self.bins.max_bins * dim;
+        let mut room = [0.0; 2 * 256];
+        c.split = Some(match room.get_mut(..len) {
+            Some(h) => read(h)?,
+            None => read(&mut try_vec(len, 0.0)?)?,
+        });
         Ok(())
     }
 }

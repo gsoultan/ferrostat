@@ -69,30 +69,36 @@ MODELS = [
     ("sklearn", "svm", 20_000, lambda: SVC(cache_size=1000)),
 ]
 
-for table in ("two_classes", "three_classes"):
-    path = f"{sys.argv[1]}/{table}.bin"
-    n, test, d, k = (int(v) for v in np.fromfile(path, np.uint32, 4))
-    v = np.fromfile(path, np.float32, offset=16)
-    x = v[: (n + test) * d].reshape(-1, d)
-    y = v[(n + test) * d :][:n].astype(np.int64)
-    truth = v[(n + test) * (d + 1) :].reshape(-1, k)[:TEST].astype(np.float64)
-    for library, model, rows, make in MODELS:
-        if sys.argv[2:] and model not in sys.argv[2:]:
-            continue
-        rows = min(rows or n, n)
-        best = float("inf")
-        for _ in range(1 if model == "random_forest" else 3):
+
+def main():
+    for table in ("two_classes", "three_classes"):
+        path = f"{sys.argv[1]}/{table}.bin"
+        n, test, d, k = (int(v) for v in np.fromfile(path, np.uint32, 4))
+        v = np.fromfile(path, np.float32, offset=16)
+        x = v[: (n + test) * d].reshape(-1, d)
+        y = v[(n + test) * d :][:n].astype(np.int64)
+        truth = v[(n + test) * (d + 1) :].reshape(-1, k)[:TEST].astype(np.float64)
+        for library, model, rows, make in MODELS:
+            if sys.argv[2:] and model not in sys.argv[2:]:
+                continue
+            rows = min(rows or n, n)
+            best = float("inf")
+            for _ in range(1 if model == "random_forest" else 3):
+                start = time.perf_counter()
+                m = make().fit(x[:rows], y[:rows])
+                best = min(best, time.perf_counter() - start)
             start = time.perf_counter()
-            m = make().fit(x[:rows], y[:rows])
-            best = min(best, time.perf_counter() - start)
-        start = time.perf_counter()
-        error = "-"
-        if hasattr(m, "predict_proba"):
-            p = m.predict_proba(x[n : n + TEST])
-            labels = p.argmax(1)
-            error = f"{np.mean((p - truth) ** 2):.6f}"
-        else:
-            labels = m.predict(x[n : n + TEST])
-        secs = time.perf_counter() - start
-        wrong = 100 * np.mean(labels != truth.argmax(1))
-        print(f"{library}\t{table}\t{model}\t{rows}\t{best:.3f}\t{secs:.3f}\t{error}\t{wrong:.2f}", flush=True)
+            error = "-"
+            if hasattr(m, "predict_proba"):
+                p = m.predict_proba(x[n : n + TEST])
+                labels = p.argmax(1)
+                error = f"{np.mean((p - truth) ** 2):.6f}"
+            else:
+                labels = m.predict(x[n : n + TEST])
+            secs = time.perf_counter() - start
+            wrong = 100 * np.mean(labels != truth.argmax(1))
+            print(f"{library}\t{table}\t{model}\t{rows}\t{best:.3f}\t{secs:.3f}\t{error}\t{wrong:.2f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

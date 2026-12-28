@@ -67,11 +67,13 @@ fn run(model: &str, t: &Table, g: &TcpGroup) -> (f64, Vec<f64>) {
             let m = MlpRegressor::new().counts(t.kind == 1);
             Box::new(m.fit_shared(&t.x, &t.y, g, rng).unwrap())
         } else {
-            let m = GradientBoostingRegressor::new(100)
+            let mut m = GradientBoostingRegressor::new(100)
                 .max_depth(6)
                 .learning_rate(0.1)
-                .loss([Loss::SquaredError, Loss::Poisson][t.kind])
-                .linear_leaves(lines);
+                .loss([Loss::SquaredError, Loss::Poisson][t.kind]);
+            if lines {
+                m = m.linear_leaves(true);
+            }
             Box::new(m.fit_shared(&t.x, &t.y, None, g, rng).unwrap())
         };
         return (done(g), p.predict(&t.test).unwrap());
@@ -80,10 +82,12 @@ fn run(model: &str, t: &Table, g: &TcpGroup) -> (f64, Vec<f64>) {
     let p: Box<dyn PredictProba> = if model == "neural_net" {
         Box::new(MlpClassifier::new().fit_shared(&t.x, &y, g, rng).unwrap())
     } else {
-        let m = GradientBoostingClassifier::new(100)
+        let mut m = GradientBoostingClassifier::new(100)
             .max_depth(6)
-            .learning_rate(0.1)
-            .linear_leaves(lines);
+            .learning_rate(0.1);
+        if lines {
+            m = m.linear_leaves(true);
+        }
         Box::new(m.fit_shared(&t.x, &y, None, g, rng).unwrap())
     };
     let secs = done(g);

@@ -1,6 +1,8 @@
 //! Support vector machines: kernel SVC and SVR by SMO, and linear SVC by
 //! dual coordinate descent.
 
+use super::kernel::{Groups, Kern, Machine, GROUP};
+use super::tree::with_block;
 use super::{
     check_finite, check_len, check_predict, check_train, count_classes, par, try_vec, with_scratch,
     Predict,
@@ -53,15 +55,6 @@ impl Default for Kernel {
     fn default() -> Self {
         Kernel::Rbf(Gamma::Scale)
     }
-}
-
-/// A kernel with its `γ` resolved.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Kern {
-    kind: u8,
-    gamma: f64,
-    coef0: f64,
-    degree: i32,
 }
 
 impl Kern {
@@ -127,16 +120,6 @@ impl Kern {
             }
         })
     }
-
-    #[inline]
-    fn eval(&self, a: &[f64], b: &[f64]) -> f64 {
-        match self.kind {
-            0 => dot(a, b),
-            1 => (-self.gamma * super::sq_dist(a, b)).exp(),
-            2 => (self.gamma * dot(a, b) + self.coef0).powi(self.degree),
-            _ => (self.gamma * dot(a, b) + self.coef0).tanh(),
-        }
-    }
 }
 
 #[inline]
@@ -147,14 +130,33 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 // ---------------------------------------------------------------------------
 // Kernel rows with an LRU cache.
 
+/// A number of a cached row.
+trait Cached: Copy + Default + Send + Sync + Into<f64> {
+    fn of(v: f64) -> Self;
+}
+
+impl Cached for f32 {
+    fn of(v: f64) -> Self {
+        v as f32
+    }
+}
+
+impl Cached for f64 {
+    fn of(v: f64) -> Self {
+        v
+    }
+}
+
 /// Kernel rows `K(sample i, every sample)` for the samples of one problem,
 /// cached up to a memory budget.
-struct KernelCache<'a> {
+struct KernelCache<'a, T> {
     x: &'a Matrix,
     rows: &'a [u32],
-    kern: Kern,
+    /// The samples, to compute rows from.
+    all: Groups,
+    /// The numbers of a cached row: one a sample, and 0 up to whole groups.
     m: usize,
-    slots: Vec<f64>,
+    slots: Vec<T>,
     /// Sample held by each slot.
     owner: Vec<u32>,
     /// Slot of each sample (`u32::MAX` if not cached).
@@ -163,16 +165,21 @@ struct KernelCache<'a> {
     clock: u64,
 }
 
-impl<'a> KernelCache<'a> {
+impl<'a, T: Cached> KernelCache<'a, T> {
     fn new(x: &'a Matrix, rows: &'a [u32], kern: Kern, budget: usize) -> Result<Self> {
-        let m = rows.len();
-        let cap = (budget / (m.max(1) * 8)).clamp(2, m.max(2));
+        let m = rows.len().next_multiple_of(GROUP);
+        let cap = (budget / (m.max(1) * size_of::<T>())).clamp(2, m.max(2));
+        let row = |&i: &u32| x.row(i as usize);
+        let mut all = Groups::new(kern, x.cols(), m / GROUP, rows.iter().map(row))?;
+        for (at, i) in rows.iter().enumerate() {
+            all.put(at, row(i));
+        }
         Ok(Self {
             x,
             rows,
-            kern,
+            all,
             m,
-            slots: try_vec(cap * m, 0.0)?,
+            slots: try_vec(cap * m, T::default())?,
             owner: try_vec(cap, u32::MAX)?,
             place: try_vec(m, u32::MAX)?,
             stamp: try_vec(cap, 0)?,
@@ -182,12 +189,12 @@ impl<'a> KernelCache<'a> {
 
     /// Makes sure sample `i`'s row is cached, never evicting `keep`;
     /// returns its slot.
-    fn load(&mut self, i: usize, keep: Option<usize>) -> usize {
+    fn load(&mut self, i: usize, keep: Option<usize>) -> Result<usize> {
         self.clock += 1;
         let p = self.place[i];
         if p != u32::MAX {
             self.stamp[p as usize] = self.clock;
-            return p as usize;
+            return Ok(p as usize);
         }
         let keep_slot = keep.map(|k| self.place[k]).unwrap_or(u32::MAX);
         let mut slot = 0;
@@ -205,18 +212,44 @@ impl<'a> KernelCache<'a> {
         self.owner[slot] = i as u32;
         self.place[i] = slot as u32;
         self.stamp[slot] = self.clock;
-        let (x, rows, kern) = (self.x, self.rows, self.kern);
-        let xi = x.row(rows[i] as usize);
+        let xi = self.x.row(self.rows[i] as usize);
         let out = &mut self.slots[slot * self.m..(slot + 1) * self.m];
-        par::rows(out, 1, x.cols() * 2, |first, block| {
-            for (j, o) in block.iter_mut().enumerate() {
-                *o = kern.eval(xi, x.row(rows[first + j] as usize));
-            }
-        });
-        slot
+        // Whole groups to a core.
+        let (groups, all) = (self.m / GROUP, &self.all);
+        let share = if self.m.saturating_mul(self.x.cols()) < 1 << 19 {
+            groups
+        } else {
+            groups.div_ceil(4 * looma::current_num_threads()).max(1)
+        };
+        let failed = AtomicBool::new(false);
+        let part = |(b, out): (usize, &mut [T])| {
+            let first = b * share;
+            let last = first + out.len().div_ceil(GROUP);
+            let done = all.each(
+                |_| xi,
+                1,
+                (first, last),
+                |_, g, kernels| {
+                    let at = (g - first) * GROUP;
+                    for (o, v) in out[at..].iter_mut().zip(kernels) {
+                        *o = T::of(*v);
+                    }
+                },
+            );
+            failed.fetch_or(done.is_err(), Ordering::Relaxed);
+        };
+        if share == groups {
+            part((0, out));
+        } else {
+            out.par_chunks_mut(share * GROUP).enumerate().for_each(part);
+        }
+        if failed.into_inner() {
+            return Err(StatError::InvalidParameter("allocation too large"));
+        }
+        Ok(slot)
     }
 
-    fn row(&self, slot: usize) -> &[f64] {
+    fn row(&self, slot: usize) -> &[T] {
         &self.slots[slot * self.m..(slot + 1) * self.m]
     }
 }
@@ -227,15 +260,19 @@ impl<'a> KernelCache<'a> {
 const TAU: f64 = 1e-12;
 
 /// `min ½ αᵀQα + pᵀα` subject to `yᵀα = const` and `0 ≤ αₜ ≤ cₜ`, where
-/// `Q_st = y_s y_t K(map s, map t)`.
-struct Smo<'c, 'a> {
-    cache: &'c mut KernelCache<'a>,
-    map: Vec<u32>,
+/// `Q_st = y_s y_t K(s, t)`, variable `t` being sample `t % m`. The places
+/// between the last sample and `m` hold variables that can't change.
+struct Smo<'c, 'a, T> {
+    cache: &'c mut KernelCache<'a, T>,
     y: Vec<f64>,
-    p: Vec<f64>,
     c: Vec<f64>,
     alpha: Vec<f64>,
+    /// `y` times the gradient `Qα + p`.
     g: Vec<f64>,
+    /// 0 for a variable that can go up in the direction of its label, else
+    /// −∞, and the same for down.
+    up: Vec<f64>,
+    down: Vec<f64>,
     qd: Vec<f64>,
 }
 
@@ -246,35 +283,70 @@ struct SmoResult {
     converged: bool,
 }
 
-impl Smo<'_, '_> {
+/// Variables looked at together.
+const LANES: usize = 8;
+
+/// Variables among which the best is looked for once it is known to be there.
+const RUN: usize = 512;
+
+/// 0 if so, else −∞.
+fn bar(open: bool) -> f64 {
+    if open {
+        0.0
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+impl<T: Cached> Smo<'_, '_, T> {
+    /// Notes which ways variable `t` can go.
+    fn ways(&mut self, t: usize) {
+        let (more, less) = (self.alpha[t] < self.c[t], self.alpha[t] > 0.0);
+        let (up, down) = if self.y[t] > 0.0 {
+            (more, less)
+        } else {
+            (less, more)
+        };
+        (self.up[t], self.down[t]) = (bar(up), bar(down));
+    }
+
     fn solve(mut self, tol: f64, max_iter: usize) -> Result<SmoResult> {
-        // α starts at 0, so the gradient Qα + p starts at p.
-        self.g.clone_from(&self.p);
+        let m = self.cache.m;
+        for t in 0..self.y.len() {
+            self.ways(t);
+        }
+        // α starts at 0, so the gradient starts at p.
+        let mut first = (f64::NEG_INFINITY, 0);
+        let none = (&self.cache.slots[..m], 0.0);
+        for (lot, g) in self.g.chunks_exact_mut(m).enumerate() {
+            step(g, &self.up[lot * m..], none, none, lot * m, &mut first);
+        }
         let mut iterations = 0;
         let mut converged = false;
         while iterations < max_iter {
-            let Some((i, j)) = self.select(tol) else {
+            let Some((i, j)) = self.pair(first, tol)? else {
                 converged = true;
                 break;
             };
             iterations += 1;
-            let (mi, mj) = (self.map[i] as usize, self.map[j] as usize);
-            self.cache.load(mi, None);
-            let sj = self.cache.load(mj, Some(mi));
+            let (mi, mj) = (i % m, j % m);
+            self.cache.load(mi, None)?;
+            let sj = self.cache.load(mj, Some(mi))?;
             // Loading j kept i's row in place.
             let si = self.cache.place[mi] as usize;
-            let (ki, kj) = (self.cache.row(si), self.cache.row(sj));
+            let ki = self.cache.row(si);
             let (yi, yj) = (self.y[i], self.y[j]);
             let (ci, cj) = (self.c[i], self.c[j]);
             let (old_i, old_j) = (self.alpha[i], self.alpha[j]);
-            let qij = yi * yj * ki[mj];
-            let (a, g) = (&mut self.alpha, &self.g);
+            let qij = yi * yj * ki[mj].into();
+            let a = &mut self.alpha;
+            let (gi, gj) = (yi * self.g[i], yj * self.g[j]);
             if yi != yj {
                 let mut quad = self.qd[i] + self.qd[j] + 2.0 * qij;
                 if quad <= 0.0 {
                     quad = TAU;
                 }
-                let delta = (-g[i] - g[j]) / quad;
+                let delta = (-gi - gj) / quad;
                 let diff = a[i] - a[j];
                 a[i] += delta;
                 a[j] += delta;
@@ -301,7 +373,7 @@ impl Smo<'_, '_> {
                 if quad <= 0.0 {
                     quad = TAU;
                 }
-                let delta = (g[i] - g[j]) / quad;
+                let delta = (gi - gj) / quad;
                 let sum = a[i] + a[j];
                 a[i] -= delta;
                 a[j] += delta;
@@ -325,14 +397,14 @@ impl Smo<'_, '_> {
                 }
             }
             let (di, dj) = ((a[i] - old_i) * yi, (a[j] - old_j) * yj);
-            let (map, y) = (&self.map, &self.y);
-            par::rows(&mut self.g, 1, 4, |first, block| {
-                for (t, gt) in block.iter_mut().enumerate() {
-                    let k = first + t;
-                    let mk = map[k] as usize;
-                    *gt += y[k] * (ki[mk] * di + kj[mk] * dj);
-                }
-            });
+            first = (f64::NEG_INFINITY, 0);
+            self.ways(i);
+            self.ways(j);
+            let (ki, kj) = (self.cache.row(si), self.cache.row(sj));
+            for (lot, g) in self.g.chunks_exact_mut(m).enumerate() {
+                let up = &self.up[lot * m..];
+                step(g, up, (ki, di), (kj, dj), lot * m, &mut first);
+            }
         }
         let rho = self.rho();
         Ok(SmoResult {
@@ -343,80 +415,29 @@ impl Smo<'_, '_> {
         })
     }
 
-    #[inline]
-    fn upper(&self, t: usize) -> bool {
-        self.alpha[t] >= self.c[t]
-    }
-
-    #[inline]
-    fn lower(&self, t: usize) -> bool {
-        self.alpha[t] <= 0.0
-    }
-
-    /// The working pair, or `None` when the KKT gap is below `tol`.
-    fn select(&mut self, tol: f64) -> Option<(usize, usize)> {
-        let l = self.y.len();
-        let mut gmax = f64::NEG_INFINITY;
-        let mut imax = usize::MAX;
-        for t in 0..l {
-            if self.y[t] > 0.0 {
-                if !self.upper(t) && -self.g[t] >= gmax {
-                    gmax = -self.g[t];
-                    imax = t;
-                }
-            } else if !self.lower(t) && self.g[t] >= gmax {
-                gmax = self.g[t];
-                imax = t;
-            }
-        }
-        if imax == usize::MAX {
-            return None;
-        }
-        let i = imax;
-        let mi = self.map[i] as usize;
-        let si = self.cache.load(mi, None);
+    /// The working pair, or `None` when the KKT gap is below `tol`. The first
+    /// is the variable that violates most, by `top`, somewhere in the run from
+    /// `run` on.
+    fn pair(&mut self, (top, run): (f64, usize), tol: f64) -> Result<Option<(usize, usize)>> {
+        let m = self.cache.m;
+        let end = (run + RUN).min(self.g.len());
+        let there = (run..end).rfind(|&t| self.up[t] - self.g[t] == top);
+        let Some(i) = there.filter(|_| top > f64::NEG_INFINITY) else {
+            return Ok(None);
+        };
+        let si = self.cache.load(i % m, None)?;
         let ki = self.cache.row(si);
-        let yi = self.y[i];
-        let qdi = self.qd[i];
-        let mut gmax2 = f64::NEG_INFINITY;
-        let mut jmin = usize::MAX;
-        let mut best = f64::INFINITY;
-        for t in 0..l {
-            let qit = yi * self.y[t] * ki[self.map[t] as usize];
-            if self.y[t] > 0.0 {
-                if !self.lower(t) {
-                    let grad_diff = gmax + self.g[t];
-                    if self.g[t] >= gmax2 {
-                        gmax2 = self.g[t];
-                    }
-                    if grad_diff > 0.0 {
-                        let quad = qdi + self.qd[t] - 2.0 * yi * qit;
-                        let obj = -(grad_diff * grad_diff) / if quad > 0.0 { quad } else { TAU };
-                        if obj <= best {
-                            jmin = t;
-                            best = obj;
-                        }
-                    }
-                }
-            } else if !self.upper(t) {
-                let grad_diff = gmax - self.g[t];
-                if -self.g[t] >= gmax2 {
-                    gmax2 = -self.g[t];
-                }
-                if grad_diff > 0.0 {
-                    let quad = qdi + self.qd[t] + 2.0 * yi * qit;
-                    let obj = -(grad_diff * grad_diff) / if quad > 0.0 { quad } else { TAU };
-                    if obj <= best {
-                        jmin = t;
-                        best = obj;
-                    }
-                }
-            }
+        let mut best = Second {
+            at: None,
+            num: 0.0,
+            den: 1.0,
+            most: f64::NEG_INFINITY,
+        };
+        for first in (0..self.g.len()).step_by(m) {
+            let of = [&self.g, &self.down, &self.qd].map(|v| &v[first..first + m]);
+            best.search(first, (top, self.qd[i]), of, ki);
         }
-        if gmax + gmax2 < tol || jmin == usize::MAX {
-            return None;
-        }
-        Some((i, jmin))
+        Ok(best.at.filter(|_| top + best.most >= tol).map(|j| (i, j)))
     }
 
     /// The offset `ρ`: the mean of `y·G` over free variables, else the
@@ -425,22 +446,15 @@ impl Smo<'_, '_> {
         let (mut ub, mut lb) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut free, mut sum) = (0usize, 0.0);
         for t in 0..self.y.len() {
-            let yg = self.y[t] * self.g[t];
-            if self.upper(t) {
-                if self.y[t] < 0.0 {
-                    ub = ub.min(yg);
-                } else {
-                    lb = lb.max(yg);
+            let yg = self.g[t];
+            match (self.up[t] == 0.0, self.down[t] == 0.0) {
+                (true, true) => {
+                    free += 1;
+                    sum += yg;
                 }
-            } else if self.lower(t) {
-                if self.y[t] > 0.0 {
-                    ub = ub.min(yg);
-                } else {
-                    lb = lb.max(yg);
-                }
-            } else {
-                free += 1;
-                sum += yg;
+                (true, false) => ub = ub.min(yg),
+                (false, true) => lb = lb.max(yg),
+                (false, false) => {}
             }
         }
         if free > 0 {
@@ -451,15 +465,130 @@ impl Smo<'_, '_> {
     }
 }
 
-/// A dual problem for [`smo`]: variable `t` is sample `map[t]` with sign
+/// `g += ki di + kj dj`, and the largest `up − g` with the start of the run
+/// that has it, if it is above `best`'s. `first` is where `g` starts.
+fn step<T: Cached>(
+    g: &mut [f64],
+    up: &[f64],
+    (ki, di): (&[T], f64),
+    (kj, dj): (&[T], f64),
+    first: usize,
+    best: &mut (f64, usize),
+) {
+    super::tree::simd::wide(
+        #[inline(always)]
+        || {
+            let runs = g.chunks_mut(RUN).zip(up.chunks(RUN));
+            let kernels = ki.chunks(RUN).zip(kj.chunks(RUN));
+            for (r, ((g, up), (ki, kj))) in runs.zip(kernels).enumerate() {
+                let mut most = [f64::NEG_INFINITY; LANES];
+                let g = g.as_chunks_mut::<LANES>().0.iter_mut();
+                let up = up.as_chunks::<LANES>().0;
+                let ki = ki.as_chunks::<LANES>().0;
+                let kj = kj.as_chunks::<LANES>().0;
+                for (((g, up), ki), kj) in g.zip(up).zip(ki).zip(kj) {
+                    for i in 0..LANES {
+                        g[i] += di * ki[i].into() + dj * kj[i].into();
+                    }
+                    for i in 0..LANES {
+                        let v = up[i] - g[i];
+                        most[i] = if v > most[i] { v } else { most[i] };
+                    }
+                }
+                let most = most.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if most > best.0 {
+                    *best = (most, first + r * RUN);
+                }
+            }
+        },
+    );
+}
+
+/// The second of a working pair: the one with which the objective falls
+/// most, by Fan, Chen and Lin's second-order estimate.
+struct Second {
+    at: Option<usize>,
+    /// What it falls by, as a fraction.
+    num: f64,
+    den: f64,
+    /// The most that a variable that can go down violates.
+    most: f64,
+}
+
+impl Second {
+    /// Looks among the variables from `first` on for one to go down as one
+    /// that violates by `top` goes up, whose own kernel is `own` and whose
+    /// others are `k`. `of` are gradients, ways down and own kernels.
+    fn search<T: Cached>(
+        &mut self,
+        first: usize,
+        (top, own): (f64, f64),
+        of: [&[f64]; 3],
+        k: &[T],
+    ) {
+        let (mut num, mut den) = ([self.num; LANES], [self.den; LANES]);
+        let (mut at, mut most) = ([-1.0f64; LANES], [f64::NEG_INFINITY; LANES]);
+        super::tree::simd::wide(
+            #[inline(always)]
+            || {
+                let [g, down, q] = of.map(|v| v.as_chunks::<LANES>().0);
+                let k = k.as_chunks::<LANES>().0;
+                let mut place = 0.0;
+                for (((g, down), q), k) in g.iter().zip(down).zip(q).zip(k) {
+                    let (mut fall, mut quad) = ([0.0; LANES], [0.0; LANES]);
+                    for i in 0..LANES {
+                        let v = g[i] + down[i];
+                        most[i] = if v > most[i] { v } else { most[i] };
+                        let gap = top + v;
+                        let gap = if gap > 0.0 { gap } else { 0.0 };
+                        fall[i] = gap * gap;
+                    }
+                    for i in 0..LANES {
+                        let v = own + q[i] - 2.0 * k[i].into();
+                        quad[i] = if v > TAU { v } else { TAU };
+                    }
+                    let (mut new, mut old) = ([0.0; LANES], [0.0; LANES]);
+                    for i in 0..LANES {
+                        new[i] = fall[i] * den[i];
+                        old[i] = num[i] * quad[i];
+                    }
+                    for i in 0..LANES {
+                        num[i] = if new[i] > old[i] { fall[i] } else { num[i] };
+                    }
+                    for i in 0..LANES {
+                        den[i] = if new[i] > old[i] { quad[i] } else { den[i] };
+                    }
+                    for i in 0..LANES {
+                        at[i] = if new[i] > old[i] { place } else { at[i] };
+                    }
+                    place += LANES as f64;
+                }
+            },
+        );
+        for i in 0..LANES {
+            self.most = self.most.max(most[i]);
+            if at[i] >= 0.0 && num[i] * self.den > self.num * den[i] {
+                self.at = Some(first + at[i] as usize + i);
+                (self.num, self.den) = (num[i], den[i]);
+            }
+        }
+    }
+}
+
+/// A dual problem for [`smo`]: variable `t` is sample `t % n` with sign
 /// `y[t]`, linear term `p[t]` and upper bound `c[t]`.
 struct Dual {
-    map: Vec<u32>,
     y: Vec<f64>,
     p: Vec<f64>,
     c: Vec<f64>,
 }
 
+/// The least tolerance at which rows of numbers up to 1 are kept in single
+/// precision, as libsvm keeps all: its rounding is far below it, and rows
+/// take half the memory and time.
+const COARSE: f64 = 1e-5;
+
+/// Solves `dual` with rows cached in the precision that `tol` needs.
 fn smo(
     x: &Matrix,
     rows: &[u32],
@@ -469,25 +598,53 @@ fn smo(
     tol: f64,
     max_iter: usize,
 ) -> Result<SmoResult> {
-    let Dual { map, y, p, c } = dual;
-    let l = y.len();
-    let mut cache = KernelCache::new(x, rows, kern, budget)?;
-    let mut qd = try_vec(l, 0.0)?;
-    for (q, &m) in qd.iter_mut().zip(&map) {
-        let r = x.row(rows[m as usize] as usize);
-        *q = kern.eval(r, r);
+    if kern.kind == 1 && tol >= COARSE {
+        smo_in::<f32>(x, rows, kern, budget, dual, tol, max_iter)
+    } else {
+        smo_in::<f64>(x, rows, kern, budget, dual, tol, max_iter)
     }
+}
+
+fn smo_in<T: Cached>(
+    x: &Matrix,
+    rows: &[u32],
+    kern: Kern,
+    budget: usize,
+    dual: Dual,
+    tol: f64,
+    max_iter: usize,
+) -> Result<SmoResult> {
+    let Dual { y, p, c } = dual;
+    let mut cache = KernelCache::<T>::new(x, rows, kern, budget)?;
+    let (n, m) = (rows.len(), cache.m);
+    let size = y.len() / n * m;
+    // Variables that can't change fill the places past the last sample.
+    let place = |t: usize| t / n * m + t % n;
+    let spread = |v: &[f64]| -> Result<Vec<f64>> {
+        let mut out = try_vec(size, 0.0)?;
+        for (t, v) in v.iter().enumerate() {
+            out[place(t)] = *v;
+        }
+        Ok(out)
+    };
+    let mut qd = try_vec(size, 0.0)?;
+    for t in 0..y.len() {
+        qd[place(t)] = kern.own(x.row(rows[t % n] as usize));
+    }
+    let signed: Vec<f64> = p.iter().zip(&y).map(|(p, y)| p * y).collect();
     let solver = Smo {
         cache: &mut cache,
-        map,
-        y,
-        p,
-        c,
-        alpha: try_vec(l, 0.0)?,
-        g: try_vec(l, 0.0)?,
+        g: spread(&signed)?,
+        c: spread(&c)?,
+        alpha: try_vec(size, 0.0)?,
+        up: try_vec(size, 0.0)?,
+        down: try_vec(size, 0.0)?,
         qd,
+        y: spread(&y)?,
     };
-    solver.solve(tol, max_iter)
+    let mut r = solver.solve(tol, max_iter)?;
+    r.alpha = (0..y.len()).map(|t| r.alpha[place(t)]).collect();
+    Ok(r)
 }
 
 // ---------------------------------------------------------------------------
@@ -686,7 +843,6 @@ impl Svc {
                     kern,
                     budget,
                     Dual {
-                        map: (0..l as u32).collect(),
                         y: yv.clone(),
                         p: try_vec(l, -1.0)?,
                         c: cv.clone(),
@@ -735,10 +891,21 @@ impl Svc {
             dual.row_mut(s)
                 .copy_from_slice(&coef[r * (k - 1)..(r + 1) * (k - 1)]);
         }
+        let kinds: Vec<usize> = (0..k)
+            .map(|a| sv_class.iter().filter(|&&c| c as usize == a).count())
+            .collect();
+        // A row's coefficient for class `b` is at column `b`, or one before.
+        let pair = |a: usize, col: usize| {
+            let b = col + usize::from(col >= a);
+            let (lo, hi) = (a.min(b), a.max(b));
+            lo * (2 * k - lo - 1) / 2 + (hi - lo - 1)
+        };
+        let start = rho.iter().map(|r| -r).collect();
+        let weight = |row: usize, col: usize| dual.row(row)[col];
+        let machine = Machine::new(kern, &sv, &kinds, k - 1, start, pair, weight)?;
         Ok(FittedSvc {
-            kern,
+            machine,
             sv,
-            sv_class,
             dual,
             rho,
             n_classes: k,
@@ -795,7 +962,6 @@ impl Svc {
                 kern,
                 budget,
                 Dual {
-                    map: (0..m as u32).collect(),
                     y: train.iter().map(|&t| y[t as usize]).collect(),
                     p: try_vec(m, -1.0)?,
                     c: train.iter().map(|&t| c[t as usize]).collect(),
@@ -803,14 +969,19 @@ impl Svc {
                 self.params.tol,
                 self.params.max_iter(m),
             )?;
-            for &t in &perm[lo..hi] {
-                let xt = x.row(rows[t as usize] as usize);
-                let mut v = -r.rho;
-                for (s, &al) in r.alpha.iter().enumerate() {
-                    if al > 0.0 {
-                        v += al * y[train[s] as usize] * kern.eval(x.row(sub[s] as usize), xt);
-                    }
-                }
+            let used: Vec<usize> = (0..m).filter(|&s| r.alpha[s] > 0.0).collect();
+            let mut sv = Matrix::try_zeros(used.len(), x.cols())?;
+            for (i, &s) in used.iter().enumerate() {
+                sv.row_mut(i).copy_from_slice(x.row(sub[s] as usize));
+            }
+            let weight = |i: usize, _| r.alpha[used[i]] * y[train[used[i]] as usize];
+            let one = |_, _| 0;
+            let machine = Machine::new(kern, &sv, &[used.len()], 1, vec![-r.rho], one, weight)?;
+            let held = &perm[lo..hi];
+            let mut out = try_vec(held.len(), 0.0)?;
+            let row = |i: usize| x.row(rows[held[i] as usize] as usize);
+            machine.sums(row, held.len(), &mut out)?;
+            for (&t, v) in held.iter().zip(out) {
                 dec[t as usize] = v;
             }
         }
@@ -821,9 +992,8 @@ impl Svc {
 /// A fitted [`Svc`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedSvc {
-    kern: Kern,
+    machine: Machine,
     sv: Matrix,
-    sv_class: Vec<u32>,
     /// libsvm's `sv_coef`, one row per support vector, `k − 1` columns.
     dual: Matrix,
     rho: Vec<f64>,
@@ -975,28 +1145,6 @@ impl FittedSvc {
         (self.iterations, self.converged)
     }
 
-    /// The one-vs-one decision values of one row into `dec` (`k(k−1)/2`
-    /// values; positive favours the lower class of the pair).
-    #[inline]
-    fn decisions(&self, row: &[f64], dec: &mut [f64]) {
-        let k = self.n_classes;
-        dec.iter_mut().zip(&self.rho).for_each(|(d, r)| *d = -r);
-        for s in 0..self.sv.rows() {
-            let kv = self.kern.eval(row, self.sv.row(s));
-            let a = self.sv_class[s] as usize;
-            let coefs = self.dual.row(s);
-            for b in 0..k {
-                if b == a {
-                    continue;
-                }
-                let (lo, hi) = (a.min(b), a.max(b));
-                let p = lo * (2 * k - lo - 1) / 2 + (hi - lo - 1);
-                let col = if b > a { b - 1 } else { b };
-                dec[p] += coefs[col] * kv;
-            }
-        }
-    }
-
     /// The signed distance-like score of one row for a two-class model:
     /// positive means class 1 (scikit-learn's `decision_function`).
     pub fn decision_function_one(&self, row: &[f64]) -> Result<f64> {
@@ -1008,7 +1156,7 @@ impl FittedSvc {
         check_len(self.sv.cols(), row.len())?;
         check_finite(row)?;
         let mut d = [0.0];
-        self.decisions(row, &mut d);
+        self.machine.sums(|_| row, 1, &mut d)?;
         Ok(-d[0])
     }
 }
@@ -1041,7 +1189,7 @@ impl super::PredictProba for FittedSvc {
                     let (r, rest) = rest.split_at_mut(k * k);
                     let (q, qp) = rest.split_at_mut(k * k);
                     for (j, o) in block.chunks_exact_mut(k).enumerate() {
-                        self.decisions(x.row(first + j), dec);
+                        self.machine.sums(|_| x.row(first + j), 1, dec)?;
                         let mut p = 0;
                         for a in 0..k {
                             for b in a + 1..k {
@@ -1059,8 +1207,9 @@ impl super::PredictProba for FittedSvc {
                         }
                         couple(k, r, o, q, qp);
                     }
+                    Ok::<_, StatError>(())
                 });
-                if res.is_err() {
+                if !matches!(res, Ok(Ok(()))) {
                     failed.store(true, Ordering::Relaxed);
                 }
             },
@@ -1081,26 +1230,28 @@ impl Predict for FittedSvc {
         let pairs = k * (k - 1) / 2;
         let failed = AtomicBool::new(false);
         par::rows(out, 1, self.sv.rows() * self.sv.cols(), |first, block| {
-            let r = with_scratch(pairs + k, 0.0, |buf| {
-                let (dec, votes) = buf.split_at_mut(pairs);
-                for (j, o) in block.iter_mut().enumerate() {
-                    self.decisions(x.row(first + j), dec);
-                    votes.iter_mut().for_each(|v| *v = 0.0);
-                    let mut p = 0;
-                    for a in 0..k {
-                        for b in a + 1..k {
-                            if dec[p] > 0.0 {
-                                votes[a] += 1.0;
-                            } else {
-                                votes[b] += 1.0;
+            let done = with_scratch(k, 0.0, |votes| {
+                with_block(pairs, |buf| {
+                    let most = buf.len() / pairs;
+                    for (b, out) in block.chunks_mut(most).enumerate() {
+                        let row = |i: usize| x.row(first + b * most + i);
+                        let buf = &mut buf[..out.len() * pairs];
+                        self.machine.sums(row, out.len(), buf)?;
+                        for (o, dec) in out.iter_mut().zip(buf.chunks_exact(pairs)) {
+                            votes.fill(0.0);
+                            let mut dec = dec.iter();
+                            for a in 0..k {
+                                for (b, d) in (a + 1..k).zip(&mut dec) {
+                                    votes[if *d > 0.0 { a } else { b }] += 1.0;
+                                }
                             }
-                            p += 1;
+                            *o = super::argmax(votes);
                         }
                     }
-                    *o = super::argmax(votes);
-                }
+                    Ok::<_, StatError>(())
+                })
             });
-            if r.is_err() {
+            if !matches!(done, Ok(Ok(Ok(())))) {
                 failed.store(true, Ordering::Relaxed);
             }
         });
@@ -1174,7 +1325,6 @@ impl Svr {
         let kern = Kern::new(self.params.kernel, x)?;
         let rows: Vec<u32> = (0..n as u32).collect();
         let l = 2 * n;
-        let map: Vec<u32> = (0..l).map(|t| (t % n) as u32).collect();
         let yv: Vec<f64> = (0..l).map(|t| if t < n { 1.0 } else { -1.0 }).collect();
         let p: Vec<f64> = (0..l)
             .map(|t| {
@@ -1191,7 +1341,6 @@ impl Svr {
             kern,
             self.params.cache_mb.saturating_mul(1 << 20),
             Dual {
-                map,
                 y: yv,
                 p,
                 c: try_vec(l, self.params.c)?,
@@ -1212,8 +1361,11 @@ impl Svr {
         for (s, &i) in support.iter().enumerate() {
             sv.row_mut(s).copy_from_slice(x.row(i));
         }
+        let start = vec![-r.rho];
+        let one = |_, _| 0;
+        let machine = Machine::new(kern, &sv, &[coef.len()], 1, start, one, |i, _| coef[i])?;
         Ok(FittedSvr {
-            kern,
+            machine,
             sv,
             coef,
             intercept: -r.rho,
@@ -1227,7 +1379,7 @@ impl Svr {
 /// A fitted [`Svr`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedSvr {
-    kern: Kern,
+    machine: Machine,
     sv: Matrix,
     coef: Vec<f64>,
     intercept: f64,
@@ -1262,20 +1414,13 @@ impl FittedSvr {
         (self.iterations, self.converged)
     }
 
-    #[inline]
-    fn value(&self, row: &[f64]) -> f64 {
-        let mut s = self.intercept;
-        for (i, c) in self.coef.iter().enumerate() {
-            s += c * self.kern.eval(row, self.sv.row(i));
-        }
-        s
-    }
-
     /// The prediction for one row.
     pub fn predict_one(&self, row: &[f64]) -> Result<f64> {
         check_len(self.sv.cols(), row.len())?;
         check_finite(row)?;
-        Ok(self.value(row))
+        let mut out = [0.0];
+        self.machine.sums(|_| row, 1, &mut out)?;
+        Ok(out[0])
     }
 }
 
@@ -1284,11 +1429,14 @@ impl Predict for FittedSvr {
     fn predict_into(&self, x: &Matrix, out: &mut [f64]) -> Result<()> {
         check_predict(x, self.sv.cols())?;
         check_len(x.rows(), out.len())?;
+        let failed = AtomicBool::new(false);
         par::rows(out, 1, self.sv.rows() * self.sv.cols(), |first, block| {
-            for (j, o) in block.iter_mut().enumerate() {
-                *o = self.value(x.row(first + j));
-            }
+            let done = self.machine.sums(|i| x.row(first + i), block.len(), block);
+            failed.fetch_or(done.is_err(), Ordering::Relaxed);
         });
+        if failed.into_inner() {
+            return Err(StatError::InvalidParameter("allocation too large"));
+        }
         Ok(())
     }
 }

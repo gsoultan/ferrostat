@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased: lower errors for the same processor time
+
+- Boosted trees start from one line over all numeric features, and by default
+  the leaves of the first trees have lines too: those of the first 30 with the
+  squared error and a rate of 0.1, and of the first 20 with other losses.
+  `linear_leaves(true)` gives all trees lines and `linear_leaves(false)` none,
+  as before. The line keeps only what predicts rows it wasn't fitted on better
+  than steps do, so targets that jump lose nothing. Boosters that can't have
+  lines (absolute error, quantiles, monotone constraints, one tree for all
+  classes, trees grown on a GPU) train as before.
+- Importances count what the first line gains.
+- Lines take the values themselves where a bin is wide, as at the ends of a
+  feature, not its mean. Errors with heavy noise fall by almost a half, and
+  counts no longer get answers far too high for a few rows.
+- `MlpClassifier` and `MlpRegressor` are now 15 networks of four hidden layers
+  of 32, in place of 8 of three of 64. With many columns their first layers
+  start with offsets far beyond the inputs. All networks hold back the same rows,
+  and those that got stuck in training, and make the answers for these rows
+  worse, are left out. On smooth targets of ten columns or fewer with a few
+  hundred to a few thousand rows, some errors are higher than before.
+- Classes, Poisson, Gamma and Tweedie losses with lines choose splits on 98,304
+  rows unless `split_rows` says otherwise, and the squared error on 262,144.
+- Trees and forests answer many rows at once with less than half the processor
+  time, and kernel support vector machines with a quarter; these also train
+  with about a fifth.
+- Growing trees allocates less than half as often.
+- `examples/cost.rs` and `benches/mimir/cost.py` and `cost.go` measure what a
+  fit and its answers cost: seconds, processor time, memory and allocations.
+
 ## Unreleased: networks for rare classes
 
 - `MlpClassifier` chooses its weight decay by how much the classes of the rows

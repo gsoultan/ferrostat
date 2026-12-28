@@ -16,6 +16,33 @@ import (
 
 func largest(p []float32) int { return slices.Index(p, slices.Max(p)) }
 
+type classifier struct {
+	model string
+	rows  int // the most to train on
+	fit   tabular.Fit
+}
+
+// classifiers are those of examples/classify.rs for k classes.
+func classifiers(k int) []classifier {
+	return []classifier{
+		{"logistic", math.MaxInt, func(ctx context.Context, d tabular.Data) (tabular.Model, error) {
+			return linear.Logistic(ctx, d)
+		}},
+		{"random_forest", math.MaxInt, func(ctx context.Context, d tabular.Data) (tabular.Model, error) {
+			return tree.RandomForest(ctx, d, tabular.Classification, tree.Classes(k), tree.Trees(50), tree.MaxDepth(12))
+		}},
+		{"neighbors", 100_000, func(ctx context.Context, d tabular.Data) (tabular.Model, error) {
+			return neighbors.Fit(ctx, d, tabular.Classification, neighbors.K(50), neighbors.Raw())
+		}},
+		{"linear_svm", math.MaxInt, func(ctx context.Context, d tabular.Data) (tabular.Model, error) {
+			return svm.Fit(ctx, d, tabular.Classification, svm.Kernel(svm.Linear))
+		}},
+		{"svm", 20_000, func(ctx context.Context, d tabular.Data) (tabular.Model, error) {
+			return svm.Fit(ctx, d, tabular.Classification)
+		}},
+	}
+}
+
 // classify runs the classifiers of examples/classify.rs, and prints what it
 // prints.
 func classify(ctx context.Context, dir string, wanted []string) {
@@ -24,27 +51,7 @@ func classify(ctx context.Context, dir string, wanted []string) {
 		t := read(dir + "/" + name + ".bin")
 		k, d := t.kind, t.train.Features
 		x, truth := t.x[:test*d], t.truth[:test*k]
-		for _, c := range []struct {
-			model string
-			rows  int
-			fit   tabular.Fit
-		}{
-			{"logistic", math.MaxInt, func(ctx context.Context, d tabular.Data) (tabular.Model, error) {
-				return linear.Logistic(ctx, d)
-			}},
-			{"random_forest", math.MaxInt, func(ctx context.Context, d tabular.Data) (tabular.Model, error) {
-				return tree.RandomForest(ctx, d, tabular.Classification, tree.Classes(k), tree.Trees(50), tree.MaxDepth(12))
-			}},
-			{"neighbors", 100_000, func(ctx context.Context, d tabular.Data) (tabular.Model, error) {
-				return neighbors.Fit(ctx, d, tabular.Classification, neighbors.K(50), neighbors.Raw())
-			}},
-			{"linear_svm", math.MaxInt, func(ctx context.Context, d tabular.Data) (tabular.Model, error) {
-				return svm.Fit(ctx, d, tabular.Classification, svm.Kernel(svm.Linear))
-			}},
-			{"svm", 20_000, func(ctx context.Context, d tabular.Data) (tabular.Model, error) {
-				return svm.Fit(ctx, d, tabular.Classification)
-			}},
-		} {
+		for _, c := range classifiers(k) {
 			if len(wanted) > 0 && !slices.Contains(wanted, c.model) {
 				continue
 			}

@@ -1,6 +1,7 @@
 //! Isolation forest anomaly detection.
 
 use super::grow::{Node, Tree};
+use super::walk::each_leaf;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{check_finite, check_len, check_predict, check_train, par, try_vec, Predict};
@@ -229,7 +230,11 @@ impl FittedIsolationForest {
 
     #[inline]
     fn score_row(&self, row: &[f64]) -> f64 {
-        let total: f64 = self.trees.iter().map(|t| t.predict(row)[0]).sum();
+        self.score(self.trees.iter().map(|t| t.predict(row)[0]).sum())
+    }
+
+    /// The score of a row whose depths add up to `total`.
+    fn score(&self, total: f64) -> f64 {
         let mean = total / self.trees.len() as f64;
         if self.norm > 0.0 {
             -(2f64).powf(-mean / self.norm)
@@ -240,9 +245,15 @@ impl FittedIsolationForest {
 
     fn scores(&self, x: &Matrix, out: &mut [f64]) {
         par::rows(out, 1, self.trees.len() * 8, |first, block| {
-            for (j, o) in block.iter_mut().enumerate() {
-                *o = self.score_row(x.row(first + j));
-            }
+            block.fill(0.0);
+            let to = first + block.len();
+            each_leaf(&self.trees, x, first, to, |t, at, leaves| {
+                let values = &self.trees[t].values;
+                for (o, &l) in block[at - first..].iter_mut().zip(leaves) {
+                    *o += values[l as usize];
+                }
+            });
+            block.iter_mut().for_each(|o| *o = self.score(*o));
         });
     }
 

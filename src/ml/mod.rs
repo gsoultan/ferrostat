@@ -56,6 +56,7 @@ mod dbscan;
 mod dense;
 mod gmm;
 mod kdtree;
+mod kernel;
 mod kmeans;
 mod knn;
 mod linear;
@@ -186,8 +187,16 @@ pub(crate) fn check_train(x: &Matrix) -> Result<()> {
 /// Requires finite values: NaN is [`StatError::NaNInput`], ±∞ is an
 /// invalid parameter.
 pub(crate) fn check_finite(data: &[f64]) -> Result<()> {
-    for &v in data {
-        if !v.is_finite() {
+    // Nothing but what isn't finite times 0 is other than 0; a run without
+    // a branch is checked many numbers at a time.
+    for run in data.chunks(1024) {
+        let odd = run
+            .iter()
+            .fold(0u64, |odd, v| odd | (v * 0.0).to_bits() << 1);
+        if odd == 0 {
+            continue;
+        }
+        if let Some(v) = run.iter().find(|v| !v.is_finite()) {
             return Err(if v.is_nan() {
                 StatError::NaNInput
             } else {

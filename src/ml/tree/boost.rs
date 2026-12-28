@@ -5,9 +5,10 @@ use super::category::{check_tree_predict, check_tree_rows, coded, prepare, tag_w
 use super::forged;
 use super::group::{Group, Shared};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Ridge, Tree, CAT_SMOOTH};
-use super::linear::Liner;
+use super::linear::{Liner, Whole};
 use super::quant::{QuantGrower, QuantWork};
 use super::sampled::{Rounds, MAX_OUTPUTS};
+use super::walk::{each_leaf, with_block};
 use crate::engine::Device;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
@@ -141,6 +142,21 @@ impl Obj {
                 let p = (f - lse).exp();
                 let t = if y as usize == class { 1.0 } else { 0.0 };
                 (p - t, (p * (1.0 - p)).max(1e-16))
+            }
+        }
+    }
+
+    /// How far the best score of rows is from `f`, at which their Newton step
+    /// is `v`.
+    fn moved(self, f: f64, v: f64) -> f64 {
+        match self {
+            Self::Squared | Self::Quantile(_) => v,
+            Self::Poisson | Self::Gamma | Self::Tweedie(_) => (1.0 + v).max(1e-3).ln(),
+            Self::Logistic(_) | Self::Softmax(_) => {
+                let p = sigmoid(f);
+                let own = p * (1.0 - p);
+                let to = (p + v * own).clamp(1e-3 * p, 1.0 - 1e-3 * (1.0 - p));
+                (to / (1.0 - to)).ln() - f
             }
         }
     }
@@ -381,6 +397,75 @@ const SPLIT_ROWS: usize = 1 << 17;
 /// of one with lines that adds to a logarithm.
 const CAP: f64 = 3.0;
 
+/// Trees have lines, unless set, for this many rounds at a learning rate of
+/// 1: for squared error, and for the other losses. What they leave is mostly
+/// noise and corners, for which plain leaves do as well in less time.
+const LINED: [f64; 2] = [3.0, 2.0];
+
+/// The line over all rows that each output's scores start with. Where whole
+/// lines would not lower the loss they are made shorter.
+fn start(
+    liner: &Liner,
+    bins: &Bins,
+    obj: Obj,
+    y: &[f64],
+    base: &[f64],
+    lambda: f64,
+    shared: Shared<'_>,
+) -> Result<Vec<Whole>> {
+    let l = log_sum_exp(base);
+    let mut lines = try_vec(0, Whole::default())?;
+    for (class, &from) in base.iter().enumerate() {
+        lines.push(liner.whole(
+            bins,
+            lambda,
+            shared,
+            |i| {
+                let (g, h) = obj.grad(from, y[i], class, l);
+                [h as f32, g as f32]
+            },
+            |v| obj.moved(from, v),
+        )?);
+    }
+    if matches!(obj, Obj::Squared) || lines.iter().all(Whole::is_flat) {
+        return Ok(lines);
+    }
+    let (n, d, k) = (bins.n, bins.d, base.len());
+    // The loss of all rows with lines `by` times as long.
+    let loss = |by: f64| -> Result<f64> {
+        let mut parts = try_vec(par::block_count(n, 1 + k), Vec::new())?;
+        for p in &mut parts {
+            *p = try_vec(1 + k, 0.0)?;
+        }
+        par::blocks(&mut parts, n, 32 * k, |rows, out| {
+            let Some((sum, f)) = out.split_first_mut() else {
+                return;
+            };
+            for i in rows {
+                let codes = &bins.codes[i * d..(i + 1) * d];
+                for ((f, line), base) in f.iter_mut().zip(&lines).zip(base) {
+                    *f = base + by * liner.tell(line, i, codes);
+                }
+                *sum += obj.loss(f, y[i]);
+            }
+        });
+        let mut sum = [parts.iter().map(|p| p[0]).sum()];
+        shared.sum(&mut sum)?;
+        Ok(sum[0])
+    };
+    let none = loss(0.0)?;
+    let mut by = 1.0;
+    while by > 1e-3 {
+        if loss(by)? < none {
+            lines.iter_mut().for_each(|l| l.scale(by));
+            return Ok(lines);
+        }
+        by *= 0.5;
+    }
+    lines.iter_mut().for_each(|l| *l = Whole::default());
+    Ok(lines)
+}
+
 /// Settings shared by both boosters.
 #[derive(Debug, Clone, PartialEq)]
 struct BoostParams {
@@ -406,7 +491,9 @@ struct BoostParams {
     /// than one tree per class.
     multi_output: bool,
     device: Device,
-    linear: bool,
+    /// Unless set, the first trees have lines where the other settings let
+    /// them.
+    linear: Option<bool>,
 }
 
 impl BoostParams {
@@ -432,7 +519,7 @@ impl BoostParams {
             cats: Vec::new(),
             multi_output: false,
             device: Device::Cpu,
-            linear: false,
+            linear: None,
         }
     }
 
@@ -620,11 +707,10 @@ macro_rules! boost_setters {
         /// leaves' values. A tree that may have many leaves draws at least
         /// 1,024 rows for each.
         ///
-        /// Squared error takes every row by default, the other losses
-        /// 131,072. On tables whose noise outweighs what can be predicted,
-        /// a sample predicts as well as all rows or better, in a third of
-        /// the time on a million rows; with little noise it predicts a
-        /// little worse.
+        /// By default squared error draws 262,144 and the other losses
+        /// 98,304. Without lines in the leaves (see
+        /// [`linear_leaves`](Self::linear_leaves)) squared error takes every
+        /// row, and the others draw 131,072.
         ///
         /// `usize::MAX` always takes every row, as do `subsample` below 1,
         /// quantile loss, `colsample_bylevel` or `colsample_bynode` below 1,
@@ -634,24 +720,35 @@ macro_rules! boost_setters {
             self
         }
 
-        /// Gives every leaf a line over the features that its path splits
-        /// on (up to the 7 nearest) instead of one number (default false).
+        /// Whether leaves hold a line over the features that their path splits
+        /// on (up to the 7 nearest) instead of one number.
         ///
-        /// Where the target changes smoothly this predicts much better with
-        /// as many rounds; try more rounds of shallower trees, such as 300
-        /// of `max_depth(4)`. Past the values that a leaf saw in training
-        /// its line goes on flat. All rows fit the lines, and `lambda`
-        /// penalizes slopes too, for features in units of their spread;
-        /// `alpha` only affects which splits are made. A line stays within
+        /// Unless this is set, the first trees do: those of the first 30
+        /// rounds at a learning rate of 0.1 for squared error and of the first
+        /// 20 for the other losses, in proportion more at a lower rate. That
+        /// takes about as long as one number everywhere, and where the target
+        /// changes smoothly it halves the error or better. `true` gives all
+        /// trees lines, which predicts a little better still and takes longer;
+        /// `false` gives them to none.
+        ///
+        /// Trees with lines go on from one line over all rows. A feature is
+        /// part of it if that predicts rows it was not fitted on better than
+        /// steps alone, so not where the target jumps.
+        ///
+        /// Past the values that a leaf saw in training its line goes on flat.
+        /// All rows fit the lines, and `lambda` penalizes slopes too, for
+        /// features in units of their spread; `alpha` only affects which
+        /// splits are made. A leaf's line stays within
         /// [`max_delta_step`](Self::max_delta_step) of 0, or within 3 for
         /// classes, Poisson, Gamma and Tweedie losses if that is not set.
         ///
-        /// Fitting with quantile or absolute-error losses, monotone
-        /// constraints, or one tree for all classes is an error.
-        /// The processor grows such trees, whatever the
-        /// [`device`](Self::device).
+        /// Quantile and absolute-error losses, monotone constraints and one
+        /// tree for all classes leave no room for lines: `true` is an error
+        /// with them. Lines are for the processor: `true` grows trees there
+        /// whatever the [`device`](Self::device), and trees for a GPU have
+        /// none unless asked for.
         pub fn linear_leaves(mut self, on: bool) -> Self {
-            self.params.linear = on;
+            self.params.linear = Some(on);
             self
         }
 
@@ -659,16 +756,18 @@ macro_rules! boost_setters {
         ///
         /// A GPU takes tables of more than 16,384 rows and amounts only,
         /// trees up to 7 deep, and every loss but absolute error and
-        /// quantiles. With other settings (`linear_leaves`, `max_leaves`, `subsample` or a
+        /// quantiles. With other settings (`linear_leaves(true)`, `max_leaves`,
+        /// `subsample` or a
         /// `colsample` below 1, monotone constraints, categories, one tree
         /// for all classes, a group, or statistics too uneven for whole
         /// numbers) the processor grows the trees as if no GPU was set.
         /// The table must fit in the GPU's memory.
         ///
         /// A GPU's model is not the same as the processor's: it rounds and
-        /// draws rows differently, and does not look at pairs of features,
-        /// so where the target depends on products or on one feature
-        /// flipping another's effect it predicts less well. A GPU that the
+        /// draws rows differently, has no lines in its leaves and does not
+        /// look at pairs of features, so where the target changes smoothly,
+        /// depends on products or on one feature flipping another's effect
+        /// it predicts less well. A GPU that the
         /// system does not have is an error.
         pub fn device(mut self, device: Device) -> Self {
             self.params.device = device;
@@ -719,20 +818,19 @@ impl<'a> Watch<'a> {
     ) -> Result<bool> {
         let (k, x) = (obj.outputs(), self.x);
         par::rows(&mut self.scores, k, 8 * k, |first, block| {
-            for (j, row) in block.chunks_exact_mut(k).enumerate() {
-                let xr = x.row(first + j);
-                if multi {
-                    for t in trees {
-                        for (s, v) in row.iter_mut().zip(t.predict(xr)) {
-                            *s += v;
-                        }
-                    }
-                } else {
-                    for (s, t) in row.iter_mut().zip(trees) {
-                        *s += t.output(xr);
-                    }
-                }
-            }
+            let to = first + block.len() / k;
+            each_leaf(trees, x, first, to, |t, at, leaves| {
+                add_leaves(
+                    &trees[t],
+                    multi,
+                    t,
+                    x,
+                    at,
+                    leaves,
+                    &mut block[(at - first) * k..],
+                    k,
+                );
+            });
         });
         let mut sum = [
             (self.scores.chunks_exact(k).zip(self.y))
@@ -764,6 +862,39 @@ pub(super) struct Booster {
     pub vector: bool,
 }
 
+/// Adds what `tree` answers for the rows of `x` from `first` on, which end in
+/// `leaves`, to their `k` scores: to all of them (`multi`), or to `class`'s.
+#[allow(clippy::too_many_arguments)]
+fn add_leaves(
+    tree: &Tree,
+    multi: bool,
+    class: usize,
+    x: &Matrix,
+    first: usize,
+    leaves: &[u32],
+    out: &mut [f64],
+    k: usize,
+) {
+    if multi {
+        for (o, &l) in out.chunks_exact_mut(k).zip(leaves) {
+            for (o, v) in o.iter_mut().zip(tree.values(l as usize)) {
+                *o += v;
+            }
+        }
+        return;
+    }
+    let out = out[class..].iter_mut().step_by(k).zip(leaves);
+    match &tree.lines {
+        None => out.for_each(|(o, &l)| *o += tree.values[l as usize * tree.width]),
+        Some(lines) => {
+            for (j, (o, &l)) in out.enumerate() {
+                let l = l as usize;
+                *o += tree.values[l * tree.width] + lines.add(l, x.row(first + j));
+            }
+        }
+    }
+}
+
 impl Booster {
     /// Raw scores of one row into `out` (`outputs` values).
     #[inline]
@@ -790,12 +921,26 @@ impl Booster {
         }
     }
 
-    fn raw_into(&self, x: &Matrix, out: &mut [f64]) {
+    /// Raw scores of the rows of `x` from `first` on into `out`.
+    fn raw_rows(&self, x: &Matrix, first: usize, out: &mut [f64]) {
         let k = self.outputs;
-        par::rows(out, k, self.trees.len() * 8, |first, block| {
-            for (j, o) in block.chunks_exact_mut(k).enumerate() {
-                self.raw_row(x.row(first + j), o);
-            }
+        for o in out.chunks_exact_mut(k) {
+            o.copy_from_slice(&self.base);
+        }
+        let to = first + out.len() / k;
+        each_leaf(&self.trees, x, first, to, |t, at, leaves| {
+            let class = match &self.groups {
+                Some(g) => g[t] as usize,
+                None => t % k,
+            };
+            let out = &mut out[(at - first) * k..];
+            add_leaves(&self.trees[t], self.vector, class, x, at, leaves, out, k);
+        });
+    }
+
+    fn raw_into(&self, x: &Matrix, out: &mut [f64]) {
+        par::rows(out, self.outputs, self.trees.len() * 8, |first, block| {
+            self.raw_rows(x, first, block);
         });
     }
 }
@@ -1241,22 +1386,34 @@ fn boost(
     // Where nearly all rows are of one class the Hessian is close to 0, and
     // a Newton step for the few others many times too long.
     let classes = matches!(obj, Obj::Logistic(_) | Obj::Softmax(_));
-    let cap = match params.max_delta_step {
-        None if classes || params.linear && obj.log_link() => CAP,
+    let multi = params.multi_output && k > 1;
+    let tied = params.monotone.iter().any(|&m| m != 0);
+    let fits = !multi && !tied && !matches!(obj, Obj::Quantile(_));
+    let tree_features = ((params.colsample_bytree * da as f64).ceil() as usize).clamp(1, da);
+    let by_level = params.colsample_bylevel < 1.0;
+    let node_features =
+        ((params.colsample_bynode * tree_features as f64).ceil() as usize).clamp(1, tree_features);
+    let sample_rows = ((params.subsample * n as f64).round() as usize).clamp(1, n);
+    // How many rounds' trees have lines.
+    let lines = match params.linear {
+        Some(true) => usize::MAX,
+        None if fits => (LINED[usize::from(!matches!(obj, Obj::Squared))]
+            / params.learning_rate.max(1e-6))
+        .ceil() as usize,
+        _ => 0,
+    };
+    let cap = |lines: usize| match params.max_delta_step {
+        None if classes || lines > 0 && obj.log_link() => CAP,
         _ => max_delta,
     };
     let crit = BoostCrit {
         lambda: params.lambda,
         alpha: params.alpha,
         max_delta,
-        cap,
+        cap: cap(lines),
         min_child_weight: params.min_child_weight,
         monotone: &params.monotone,
     };
-    let tree_features = ((params.colsample_bytree * da as f64).ceil() as usize).clamp(1, da);
-    let by_level = params.colsample_bylevel < 1.0;
-    let node_features =
-        ((params.colsample_bynode * tree_features as f64).ceil() as usize).clamp(1, tree_features);
     let config = GrowConfig {
         max_depth: params.max_depth,
         max_leaves: params.max_leaves.unwrap_or(usize::MAX),
@@ -1272,20 +1429,16 @@ fn boost(
         level_frac: params.colsample_bylevel,
         node_frac: params.colsample_bynode,
     };
-    let sample_rows = ((params.subsample * n as f64).round() as usize).clamp(1, n);
 
     let nk = n
         .checked_mul(k)
         .ok_or(StatError::InvalidParameter("allocation too large"))?;
-    let multi = params.multi_output && k > 1;
-    if multi && params.monotone.iter().any(|&m| m != 0) {
+    if multi && tied {
         return Err(StatError::InvalidParameter(
             "monotone constraints need one tree per class",
         ));
     }
-    if params.linear
-        && (multi || matches!(obj, Obj::Quantile(_)) || params.monotone.iter().any(|&m| m != 0))
-    {
+    if params.linear == Some(true) && !fits {
         return Err(StatError::InvalidParameter(
             "linear leaves can't be used with quantile or absolute-error losses, monotone \
              constraints, or one tree for all classes",
@@ -1296,7 +1449,7 @@ fn boost(
         lambda: params.lambda,
         alpha: params.alpha,
         max_delta,
-        cap,
+        cap: cap(lines),
         min_child_weight: params.min_child_weight,
     };
     let pairs = if multi { k } else { 1 };
@@ -1312,22 +1465,24 @@ fn boost(
             .checked_shl(params.max_depth.min(40) as u32)
             .unwrap_or(usize::MAX),
     );
-    let usual = if matches!(obj, Obj::Squared) {
-        usize::MAX
-    } else {
-        SPLIT_ROWS
+    let want = |lines: usize| {
+        let usual = match obj {
+            Obj::Squared if lines == 0 => usize::MAX,
+            Obj::Squared => 2 * SPLIT_ROWS,
+            _ if lines == 0 => SPLIT_ROWS,
+            _ => SPLIT_ROWS / 4 * 3,
+        };
+        let rows = params.split_rows.unwrap_or(usual);
+        rows.max(leaves.saturating_mul(1024))
     };
-    let want = params
-        .split_rows
-        .unwrap_or(usual)
-        .max(leaves.saturating_mul(1024));
+    // What a device takes.
     let far = y.iter().any(|y| (y - base[0]).abs() >= MOST);
     let far = shared.max(usize::from(far))? > 0;
     let simple = n > EXACT_ROWS
         && !far
         && !shared.on()
         && !multi
-        && !params.linear
+        && params.linear != Some(true)
         && params.max_leaves.is_none()
         && sample_rows == n
         && tree_features == d
@@ -1336,6 +1491,8 @@ fn boost(
         && params.monotone.iter().all(|&m| m == 0)
         && bins.kinds.cats.iter().all(|&c| c == 0);
     if params.device != Device::Cpu {
+        // Its trees have no lines.
+        let (want, cap) = (want(0), cap(0));
         let task = forged::Task {
             device: params.device,
             bins: &bins,
@@ -1369,6 +1526,7 @@ fn boost(
         }
         watch = watching()?;
     }
+    let (want, cap) = (want(lines), cap(lines));
     // The fast grower takes whole-number statistics; the general one small
     // tables, whose fits it makes exact, and the settings the fast one
     // leaves.
@@ -1395,8 +1553,8 @@ fn boost(
     } else {
         None
     };
-    let mut liner = if params.linear {
-        Some(Liner::new(&prep.x, &bins, shared)?)
+    let mut liner = if lines > 0 {
+        Some(Liner::new(&prep.x, &bins, obj.log_link(), shared)?)
     } else {
         None
     };
@@ -1423,7 +1581,26 @@ fn boost(
         rows.extend(0..n as u32);
     }
 
+    let mut whole = match &liner {
+        Some(liner) => start(liner, &bins, obj, y, &base, params.lambda, shared)?,
+        None => Vec::new(),
+    };
+    if let Some(liner) = &liner {
+        // Trees would have gained as much in many steps, each of which leaves
+        // most for the next to gain again.
+        let left = (1.0 - params.learning_rate).powi(2);
+        for (f, gain) in whole.iter().flat_map(Whole::gains) {
+            importance[f] += gain / (1.0 - left).max(params.learning_rate);
+        }
+        for (class, line) in whole.iter().enumerate() {
+            match &mut rounds {
+                Some(r) => r.add_whole(class, line, &bins, liner),
+                None => liner.add_whole(line, &bins, &mut scores, k, 1, |s, _, v| s[class] += v),
+            }
+        }
+    }
     for round in 0..params.n_rounds {
+        let lined = round < lines;
         if !all_rows {
             sample_sorted(n, sample_rows, rng, &mut rows);
         }
@@ -1472,7 +1649,7 @@ fn boost(
                         .grow(q, &mut importance)?
                     };
                     let mut tree = grown.tree;
-                    if let Some(liner) = &mut liner {
+                    if let Some(liner) = liner.as_mut().filter(|_| lined) {
                         liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
                             r.stat(g, i)
                         })?;
@@ -1511,7 +1688,7 @@ fn boost(
                         rng,
                         &mut importance,
                     )?;
-                    if let Some(liner) = &mut liner {
+                    if let Some(liner) = liner.as_mut().filter(|_| lined) {
                         let mut tree = tree;
                         liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
                             r.stat(g, i)
@@ -1604,7 +1781,7 @@ fn boost(
                         refit_leaf(&mut grown.tree, l, rows, y, &scores, a, &mut buf);
                     }
                 }
-                if let Some(liner) = &mut liner {
+                if let Some(liner) = liner.as_mut().filter(|_| lined) {
                     let gr = &grads;
                     liner.fit(&mut grown.tree, &bins, params.lambda, cap, shared, |i| {
                         [gr[2 * i], gr[2 * i + 1]]
@@ -1657,7 +1834,7 @@ fn boost(
                         refit_leaf(&mut tree, l, general.rows(s, e), y, &scores, a, &mut buf);
                     }
                 }
-                if let Some(liner) = &mut liner {
+                if let Some(liner) = liner.as_mut().filter(|_| lined) {
                     let st = &general.stats;
                     liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
                         [st[2 * i] as f32, st[2 * i + 1] as f32]
@@ -1675,6 +1852,9 @@ fn boost(
             // this round read only their own scores and the log-sum-exp
             // taken at the start of the round.
             round_trees.push(tree);
+        }
+        for (t, line) in round_trees.iter_mut().zip(whole.drain(..)) {
+            Liner::fold(t, &line);
         }
         let stop = match &mut watch {
             Some(w) => w.stops(round, &round_trees, multi, obj, shared)?,
@@ -2150,6 +2330,25 @@ impl FittedGradientBoostingClassifier {
         Ok(())
     }
 
+    /// The probabilities of the rows of `x` from `first` on.
+    fn proba_rows(&self, x: &Matrix, first: usize, out: &mut [f64]) {
+        if self.b.outputs > 1 {
+            self.b.raw_rows(x, first, out);
+            out.chunks_exact_mut(self.n_classes)
+                .for_each(softmax_in_place);
+            return;
+        }
+        let mut raw = [0.0; 64];
+        for (b, out) in out.chunks_mut(2 * raw.len()).enumerate() {
+            let raw = &mut raw[..out.len() / 2];
+            self.b.raw_rows(x, first + 64 * b, raw);
+            for (o, f) in out.as_chunks_mut::<2>().0.iter_mut().zip(raw) {
+                let p = sigmoid(*f);
+                *o = [1.0 - p, p];
+            }
+        }
+    }
+
     #[inline]
     fn proba_row(&self, row: &[f64], out: &mut [f64]) {
         if self.b.outputs == 1 {
@@ -2173,10 +2372,14 @@ impl Predict for FittedGradientBoostingClassifier {
         let k = self.n_classes;
         let failed = std::sync::atomic::AtomicBool::new(false);
         par::rows(out, 1, self.b.trees.len() * 8, |first, block| {
-            let r = crate::ml::with_scratch(k, 0.0, |p| {
-                for (j, o) in block.iter_mut().enumerate() {
-                    self.proba_row(x.row(first + j), p);
-                    *o = argmax(p);
+            let r = with_block(k, |p| {
+                let rows = p.len() / k;
+                for (b, out) in block.chunks_mut(rows).enumerate() {
+                    let p = &mut p[..out.len() * k];
+                    self.proba_rows(x, first + b * rows, p);
+                    for (o, p) in out.iter_mut().zip(p.chunks_exact(k)) {
+                        *o = argmax(p);
+                    }
                 }
             });
             if r.is_err() {
@@ -2203,9 +2406,7 @@ impl PredictProba for FittedGradientBoostingClassifier {
             k,
             self.b.trees.len() * 8,
             |first, block| {
-                for (j, o) in block.chunks_exact_mut(k).enumerate() {
-                    self.proba_row(x.row(first + j), o);
-                }
+                self.proba_rows(x, first, block);
             },
         );
         Ok(())

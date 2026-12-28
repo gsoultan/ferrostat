@@ -173,11 +173,15 @@ func trainNetwork(ctx context.Context, t table) (tabular.Model, error) {
 
 func main() {
 	if len(os.Args) < 2 {
-		check(fmt.Errorf("bench DIR [REPEATS] | bench classify DIR [MODEL ...]"))
+		check(fmt.Errorf("bench DIR [REPEATS] | bench classify DIR [MODEL ...] | bench cost TABLE MODEL"))
 	}
 	ctx := context.Background()
 	if os.Args[1] == "classify" && len(os.Args) > 2 {
 		classify(ctx, os.Args[2], os.Args[3:])
+		return
+	}
+	if os.Args[1] == "cost" && len(os.Args) > 3 {
+		cost(ctx, os.Args[2], os.Args[3])
 		return
 	}
 	repeats := 3
