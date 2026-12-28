@@ -4,6 +4,9 @@ use super::moments::{column_means, scatter};
 use super::{check_out, check_predict, check_train, par, Transform};
 use crate::error::{Result, StatError};
 use crate::linalg::{Matrix, SymmetricEigen};
+use crate::ml::saved::{Builder, Describe, Restore, Tables, DAMAGED};
+use crate::model::Model;
+use mim::Opcode;
 
 /// How many components to keep.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -231,6 +234,55 @@ impl FittedPca {
         let mut out = Matrix::try_zeros(z.rows(), self.components.cols())?;
         self.inverse_transform_into(z, &mut out)?;
         Ok(out)
+    }
+}
+
+/// A file's output is the scores, `[rows, components]`.
+impl Describe for FittedPca {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let (k, d) = self.components.shape();
+        b.own();
+        b.shape(format!(
+            r#"{{"Features":{d},"Components":{k},"Whiten":{},"Noise":{}}}"#,
+            self.whiten, self.noise_variance
+        ));
+        let x = b.input(d)?;
+        let mean = b.floats("Mean", &[1, d], self.mean.iter().copied())?;
+        let table = b.floats("Axes", &[k, d], self.components.as_slice().iter().copied())?;
+        b.keep("Variance", &[k], self.explained_variance.iter().copied());
+        b.keep("Share", &[k], self.explained_variance_ratio.iter().copied());
+        b.keep("Singular", &[k], self.singular_values.iter().copied());
+        let x = b.less(x, mean)?;
+        let mut y = b.product_turned(x, table)?;
+        if self.whiten {
+            let by = |v: &f64| if *v > 0.0 { 1.0 / v.sqrt() } else { 0.0 };
+            let by = b.floats("Whiten", &[1, k], self.explained_variance.iter().map(by))?;
+            y = b.two(Opcode::MUL, y, by)?;
+        }
+        b.output("output", y)
+    }
+}
+
+impl Restore for FittedPca {
+    fn restore(model: &Model) -> Result<Self> {
+        let t = Tables::of(model, "Axes")?;
+        let (k, d) = (t.size("Components")?, t.size("Features")?);
+        if k == 0 || d == 0 {
+            return Err(DAMAGED);
+        }
+        let explained_variance = t.floats("Variance", k)?;
+        if explained_variance.iter().any(|v| *v < 0.0) {
+            return Err(DAMAGED);
+        }
+        Ok(Self {
+            mean: t.floats("Mean", d)?,
+            components: t.matrix("Axes", k, d)?,
+            explained_variance,
+            explained_variance_ratio: t.floats("Share", k)?,
+            singular_values: t.floats("Singular", k)?,
+            noise_variance: t.number("Noise").ok_or(DAMAGED)?,
+            whiten: t.is("Whiten"),
+        })
     }
 }
 

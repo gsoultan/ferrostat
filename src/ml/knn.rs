@@ -8,6 +8,9 @@ use super::{
 use crate::engine::wide;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
+use crate::ml::saved::{self, Builder, Describe, Restore, Scaling, Tables, DAMAGED, OTHER, V};
+use crate::model::Model;
+use mim::{DType, Opcode};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How the distance between two rows is measured.
@@ -251,6 +254,8 @@ struct Search {
     x: Matrix,
     distance: Distance,
     by: By,
+    /// What makes queries like the rows of `x`.
+    scaling: Option<Scaling>,
 }
 
 impl Search {
@@ -269,6 +274,7 @@ impl Search {
             x: x.clone(),
             distance,
             by,
+            scaling: None,
         })
     }
 
@@ -517,6 +523,8 @@ impl FittedKnnClassifier {
         check_len(self.search.x.cols(), query.len())?;
         check_len(self.config.k, out.len())?;
         check_finite(query)?;
+        let scaled = self.search.scaling.as_ref().map(|s| s.row(query));
+        let query = scaled.as_deref().unwrap_or(query);
         (self.search).nearest(|_| query, self.config.k, out);
         Ok(())
     }
@@ -543,6 +551,8 @@ fn search_all<T: Send>(
     each: impl Fn(&mut [T], &[(f64, usize)], &mut [f64]) + Sync,
 ) -> Result<()> {
     check_predict(x, search.x.cols())?;
+    let scaled = search.scaling.as_ref().map(|s| s.rows(x)).transpose()?;
+    let x = scaled.as_ref().unwrap_or(x);
     let failed = AtomicBool::new(false);
     let work = search.x.rows() * search.x.cols();
     par::rows(out, width, work, |first, block| {
@@ -660,6 +670,262 @@ impl Predict for FittedKnnRegressor {
                 o.fill(sum / total);
             },
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files, with the tables of mimir's `neighbors`.
+
+/// How many more rows than asked for are measured again, as the first look
+/// rounds.
+const SPARE: usize = 8;
+
+/// The distances of each row from each of `table`, `[rows, n]`, as their
+/// absolute differences add up. One column after another, so that nothing is
+/// larger than the result.
+fn sums(b: &mut Builder, distance: Distance, x: V, table: V, (n, d): (usize, usize)) -> Result<V> {
+    let (x, table) = (b.permute(x, &[1, 0])?, b.permute(table, &[1, 0])?);
+    let mut sum = None;
+    for j in 0..d {
+        let v = b.part(x, j, j + 1)?;
+        let v = b.reshape(v, &[saved::ROWS, 1])?;
+        let at = b.part(table, j, j + 1)?;
+        let at = b.reshape(at, &[1, saved::int(n)?])?;
+        let off = b.less(v, at)?;
+        let back = b.one(Opcode::NEG, off)?;
+        let mut off = b.two(Opcode::MAX, off, back)?;
+        if let Distance::Minkowski(p) = distance {
+            let p = b.number(p, 2)?;
+            off = b.two(Opcode::POW, off, p)?;
+        }
+        let add = if distance == Distance::Chebyshev {
+            Opcode::MAX
+        } else {
+            Opcode::ADD
+        };
+        sum = Some(match sum {
+            Some(s) => b.two(add, s, off)?,
+            None => off,
+        });
+    }
+    let sum = sum.ok_or(DAMAGED)?;
+    let Distance::Minkowski(p) = distance else {
+        return Ok(sum);
+    };
+    let root = b.number(1.0 / p, 2)?;
+    b.two(Opcode::POW, sum, root)
+}
+
+/// Rows near each row by Euclidean distance, `[rows, m]`: which, how far, and
+/// 1 for the `k` nearest. Products find `m`, whose differences tell which are
+/// nearest: they are exact where products are not.
+fn euclidean(
+    b: &mut Builder,
+    x: V,
+    table: V,
+    (n, d): (usize, usize),
+    middle: Vec<f64>,
+    k: usize,
+) -> Result<(V, V, V)> {
+    let (rows, m) = (saved::ROWS, n.min(k + SPARE));
+    let wide = saved::int(m)?;
+    let middle = b.floats("Middle", &[1, d], middle)?;
+    let (q, t) = (b.less(x, middle)?, b.less(table, middle)?);
+    let dots = b.product_turned(q, t)?;
+    let size = b.two(Opcode::MUL, t, t)?;
+    let size = b.reduce(size, false, 1)?;
+    let size = b.permute(size, &[1, 0])?;
+    let twice = b.number(-2.0, 2)?;
+    let dots = b.two(Opcode::MUL, dots, twice)?;
+    // The query's own size changes nothing in the order.
+    let about = b.two(Opcode::ADD, dots, size)?;
+    let (_, at) = b.least(about, m)?;
+
+    let near = b.take(table, at)?;
+    let from = b.reshape(x, &[rows, 1, saved::int(d)?])?;
+    let off = b.less(from, near)?;
+    let off = b.two(Opcode::MUL, off, off)?;
+    let far = b.reduce(off, false, 2)?;
+    // How many come before each: the nearer, and the earlier as near.
+    let of = b.cast(at, DType::I32)?;
+    let of = b.reshape(of, &[rows, wide, 1])?;
+    let (far_too, of_too) = (
+        b.reshape(far, &[rows, 1, wide])?,
+        b.reshape(of, &[rows, 1, wide])?,
+    );
+    let (one, none) = (b.number(1.0, 3)?, b.number(0.0, 3)?);
+    let earlier = b.two(Opcode::CMPLT, of_too, of)?;
+    let earlier = b.choose(earlier, one, none)?;
+    let same = b.two(Opcode::CMPEQ, far_too, far)?;
+    let before = b.choose(same, earlier, none)?;
+    let nearer = b.two(Opcode::CMPLT, far_too, far)?;
+    let before = b.choose(nearer, one, before)?;
+    let before = b.reduce(before, false, 2)?;
+    let before = b.reshape(before, &[rows, wide])?;
+    let most = b.number(k as f64, 2)?;
+    let within = b.two(Opcode::CMPLT, before, most)?;
+    let within = b.cast(within, DType::F32)?;
+    let far = b.reshape(far, &[rows, wide])?;
+    Ok((at, b.one(Opcode::SQRT, far)?, within))
+}
+
+/// The mean of the nearest rows' answers, `[rows, width]`.
+fn describe(
+    b: &mut Builder,
+    config: &Config,
+    search: &Search,
+    classes: usize,
+    answers: impl Iterator<Item = f64>,
+) -> Result<V> {
+    let shape @ (n, d) = search.x.shape();
+    let k = config.k;
+    let (metric, p) = match config.distance {
+        Distance::Euclidean => ("euclidean", 2.0),
+        Distance::Manhattan => ("manhattan", 1.0),
+        Distance::Chebyshev => ("chebyshev", 0.0),
+        Distance::Minkowski(p) => ("minkowski", p),
+    };
+    if matches!(metric, "chebyshev" | "minkowski") {
+        b.own();
+    }
+    let weighted = config.weights == Weights::Distance;
+    b.shape(format!(
+        r#"{{"Rows":{n},"Features":{d},"Classes":{classes},"K":{k},"Distance":{weighted},"Metric":"{metric}","P":{p}}}"#
+    ));
+    let width = classes.max(1);
+    let x = b.input(d)?;
+    let table = b.floats("X", &[n, d], search.x.as_slice().iter().copied())?;
+    let y = b.floats("Y", &[n, width], answers)?;
+    let x = Scaling::describe(search.scaling.as_ref(), b, x, d)?;
+    let (at, far, share) = if config.distance == Distance::Euclidean {
+        let (at, far, within) = euclidean(b, x, table, shape, saved::middle(&search.x), k)?;
+        (at, far, Some(within))
+    } else {
+        let far = sums(b, config.distance, x, table, shape)?;
+        let (far, at) = b.least(far, k)?;
+        (at, far, None)
+    };
+    let share = if weighted {
+        // A row at no distance outweighs the others.
+        let least = b.number(1e-30, 2)?;
+        let far = b.two(Opcode::MAX, far, least)?;
+        let w = b.one(Opcode::RECIP, far)?;
+        let w = match share {
+            Some(s) => b.two(Opcode::MUL, w, s)?,
+            None => w,
+        };
+        let all = b.reduce(w, false, 1)?;
+        let all = b.one(Opcode::RECIP, all)?;
+        b.two(Opcode::MUL, w, all)?
+    } else {
+        let each = b.number(1.0 / k as f64, 2)?;
+        match share {
+            Some(s) => b.two(Opcode::MUL, s, each)?,
+            None => {
+                let every = b.two(Opcode::CMPEQ, far, far)?;
+                let none = b.number(0.0, 2)?;
+                b.choose(every, each, none)?
+            }
+        }
+    };
+    let m = saved::int(if config.distance == Distance::Euclidean {
+        n.min(k + SPARE)
+    } else {
+        k
+    })?;
+    let share = b.reshape(share, &[saved::ROWS, m, 1])?;
+    let picked = b.take(y, at)?;
+    let sum = b.two(Opcode::MUL, picked, share)?;
+    let sum = b.reduce(sum, false, 1)?;
+    b.reshape(sum, &[saved::ROWS, saved::int(width)?])
+}
+
+/// The settings, the rows, the class count and the answers of a file.
+fn read(model: &Model) -> Result<(Config, Search, usize, Vec<f64>)> {
+    let t = Tables::of(model, "X")?;
+    if t.len("Y").is_none() || t.len("Std").is_none() {
+        return Err(OTHER);
+    }
+    let (n, d) = (t.size("Rows")?, t.size("Features")?);
+    let (k, classes) = (t.size("K")?, t.size("Classes")?);
+    if n == 0 || d == 0 || k == 0 || k > n {
+        return Err(DAMAGED);
+    }
+    let distance = match t.text("Metric") {
+        "euclidean" | "" => Distance::Euclidean,
+        "manhattan" => Distance::Manhattan,
+        "chebyshev" => Distance::Chebyshev,
+        "minkowski" => Distance::Minkowski(t.number("P").ok_or(DAMAGED)?),
+        _ => {
+            return Err(StatError::Unsupported(
+                "nearest neighbours by the angle between rows",
+            ))
+        }
+    };
+    let config = Config {
+        k,
+        distance,
+        weights: if t.is("Distance") {
+            Weights::Distance
+        } else {
+            Weights::Uniform
+        },
+    };
+    config.check(n)?;
+    let scaling = Scaling::read(&t, d)?;
+    let x = t.matrix("X", n, d)?;
+    let width = classes.max(1);
+    let y = t.floats("Y", n.checked_mul(width).ok_or(DAMAGED)?)?;
+    let mut search = Search::new(&x, distance)?;
+    search.scaling = scaling;
+    Ok((config, search, classes, y))
+}
+
+/// A file holds the training rows. Its outputs are the logarithms of the
+/// probabilities, and those.
+impl Describe for FittedKnnClassifier {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let k = self.n_classes;
+        let one = |y: &usize| {
+            let y = *y;
+            (0..k).map(move |c| f64::from(u8::from(c == y)))
+        };
+        let answers = self.y.iter().flat_map(one);
+        let p = describe(b, &self.config, &self.search, k, answers)?;
+        b.shares(p)
+    }
+}
+
+impl Restore for FittedKnnClassifier {
+    fn restore(model: &Model) -> Result<Self> {
+        let (config, search, n_classes, y) = read(model)?;
+        if n_classes == 0 {
+            return Err(OTHER);
+        }
+        Ok(Self {
+            config,
+            search,
+            y: y.chunks_exact(n_classes).map(argmax).collect(),
+            n_classes,
+        })
+    }
+}
+
+/// A file holds the training rows.
+impl Describe for FittedKnnRegressor {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let y = describe(b, &self.config, &self.search, 0, self.y.iter().copied())?;
+        b.output("output", y)
+    }
+}
+
+impl Restore for FittedKnnRegressor {
+    fn restore(model: &Model) -> Result<Self> {
+        let (config, search, classes, y) = read(model)?;
+        if classes != 0 {
+            return Err(OTHER);
+        }
+        Ok(Self { config, search, y })
     }
 }
 

@@ -1076,6 +1076,10 @@ impl Describe for FittedLogisticRegression {
 
 impl Restore for FittedLogisticRegression {
     fn restore(model: &Model) -> Result<Self> {
+        if saved::Tables::of(model, "Weight")?.is("Machine") {
+            // A linear machine's decision values are no log-odds.
+            return Err(OTHER);
+        }
         let (coefficients, intercepts, n_classes) = saved::read_linear(model)?;
         let scores = if n_classes == 2 { 1 } else { n_classes };
         if n_classes < 2 || intercepts.len() != scores {

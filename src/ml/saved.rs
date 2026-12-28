@@ -178,6 +178,17 @@ impl Builder {
         self.table(name, DType::F32, dims, data.collect())
     }
 
+    /// A table that the graph has no use for, but the model read again.
+    pub fn keep(&mut self, name: &str, dims: &[usize], data: impl IntoIterator<Item = f64>) {
+        let data = data.into_iter().flat_map(|v| single(v).to_le_bytes());
+        self.tables.push(Table {
+            name: name.to_owned(),
+            of: DType::F32,
+            dims: dims.iter().map(|&d| d as u64).collect(),
+            data: data.collect(),
+        });
+    }
+
     /// A table of 32-bit integers.
     pub fn ints(
         &mut self,
@@ -228,6 +239,27 @@ impl Builder {
         ];
         all.extend(attrs);
         self.op(Opcode::CALL, inputs, of, shape, all)
+    }
+
+    /// The `k` smallest of each row, smallest first, and where they are. The
+    /// first of equal ones comes first.
+    pub fn least(&mut self, a: V, k: usize) -> Result<(V, V)> {
+        let shape = [ROWS, int(k)?];
+        let v = self.value("", self.of(a), &shape, ValueKind::Intermediate)?;
+        let at = self.value("", DType::I64, &shape, ValueKind::Intermediate)?;
+        self.main()?.ops.push(OpBuf {
+            opcode: Opcode::CALL,
+            inputs: vec![a],
+            outputs: vec![v, at],
+            attrs: vec![
+                attr("name", AttrValueBuf::String("top_k".to_owned())),
+                attr("version", AttrValueBuf::Int(1)),
+                attr("k", AttrValueBuf::Int(int(k)?)),
+                attr("axis", AttrValueBuf::Int(1)),
+                attr("largest", AttrValueBuf::Int(0)),
+            ],
+        });
+        Ok((v, at))
     }
 
     /// `a` for every element.
@@ -409,8 +441,8 @@ pub trait Describe {
 /// many as there are. Its first output, `output`, is what mimir's models of
 /// the kind answer: the value of each row, `[rows, 1]`, or its logits,
 /// `[rows, classes]`, whose softmax gives the probabilities. Classifiers
-/// have those as a second output, `probabilities`. Features that the model
-/// can miss may be NaN.
+/// have those as a second output, `probabilities`, but for support vector
+/// machines without them. Features that the model can miss may be NaN.
 ///
 /// Files hold 32-bit numbers, so answers agree with the model's own to
 /// about five digits.
@@ -518,6 +550,17 @@ impl<'a> Tables<'a> {
     pub fn size(&self, key: &str) -> Result<usize> {
         let v = self.shape.get(key).ok_or(DAMAGED)?.whole();
         v.filter(|&v| v <= 1 << 31).ok_or(DAMAGED)
+    }
+
+    /// A number of the shape, if it has it.
+    pub fn number(&self, key: &str) -> Option<f64> {
+        let v = self.shape.get(key)?.num();
+        v.filter(|v| v.is_finite())
+    }
+
+    /// Whether the shape says so.
+    pub fn is(&self, key: &str) -> bool {
+        self.number(key).is_some_and(|v| v != 0.0)
     }
 
     pub fn text(&self, key: &str) -> &str {
@@ -636,4 +679,121 @@ impl Builder {
         let b = self.permute(b, &[1, 0])?;
         self.product(a, b)
     }
+}
+
+/// Stands for the logarithm of 0 in a file, which 0 times is 0.
+const NONE: f64 = -1e30;
+
+/// A logarithm as a file holds it.
+pub fn log(v: f64) -> f64 {
+    v.max(NONE)
+}
+
+/// The logarithm that a file holds as `v`.
+pub fn unlog(v: f64) -> f64 {
+    if v <= f64::from(single(NONE)) {
+        f64::NEG_INFINITY
+    } else {
+        v
+    }
+}
+
+/// How the columns of rows are shifted and scaled before a model that mimir
+/// trained compares them with its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scaling {
+    shift: Vec<f64>,
+    by: Vec<f64>,
+}
+
+impl Scaling {
+    /// That of the tables `Mean` and `Std`, unless it changes nothing.
+    pub fn read(t: &Tables<'_>, d: usize) -> Result<Option<Self>> {
+        let shift = t.floats("Mean", d)?;
+        let by = t.floats("Std", d)?;
+        if by.iter().any(|v| *v <= 0.0) {
+            return Err(DAMAGED);
+        }
+        let plain = shift.iter().all(|v| *v == 0.0) && by.iter().all(|v| *v == 1.0);
+        Ok((!plain).then_some(Self { shift, by }))
+    }
+
+    pub fn row(&self, row: &[f64]) -> Vec<f64> {
+        let mut out = row.to_vec();
+        self.fit(&mut out);
+        out
+    }
+
+    fn fit(&self, row: &mut [f64]) {
+        for ((v, s), b) in row.iter_mut().zip(&self.shift).zip(&self.by) {
+            *v = (*v - s) / b;
+        }
+    }
+
+    /// The rows of `x`, or an error if they have other columns.
+    pub fn rows(&self, x: &Matrix) -> Result<Matrix> {
+        super::check_predict(x, self.by.len())?;
+        let mut out = Matrix::try_zeros(x.rows(), x.cols())?;
+        out.as_mut_slice().copy_from_slice(x.as_slice());
+        for row in out.as_mut_slice().chunks_exact_mut(self.by.len()) {
+            self.fit(row);
+        }
+        Ok(out)
+    }
+
+    /// Writes the tables, and scales `x` by them if they change anything.
+    pub fn describe(of: Option<&Self>, b: &mut Builder, x: V, d: usize) -> Result<V> {
+        let Some(s) = of else {
+            b.keep("Mean", &[1, d], (0..d).map(|_| 0.0));
+            b.keep("Std", &[1, d], (0..d).map(|_| 1.0));
+            return Ok(x);
+        };
+        let mean = b.floats("Mean", &[1, d], s.shift.iter().copied())?;
+        let std = b.floats("Std", &[1, d], s.by.iter().copied())?;
+        let x = b.less(x, mean)?;
+        let by = b.one(Opcode::RECIP, std)?;
+        b.two(Opcode::MUL, x, by)
+    }
+}
+
+/// The mean of the columns, as near as 32 bits have it: what rows are taken
+/// less before they are multiplied, so that large columns lose no digits.
+pub fn middle(x: &Matrix) -> Vec<f64> {
+    let n = x.rows().max(1) as f64;
+    let mut out = vec![0.0; x.cols()];
+    for row in x.as_slice().chunks_exact(x.cols().max(1)) {
+        for (o, v) in out.iter_mut().zip(row) {
+            *o += v / n;
+        }
+    }
+    out.iter_mut().for_each(|v| *v = f64::from(single(*v)));
+    out
+}
+
+/// The squares of what each row is off the rows of `from`, `[k, d]`, times
+/// those of `weights`, and summed: `[rows, k]`. One row of `from` after
+/// another, as differences lose no digits and products would.
+pub fn squares(b: &mut Builder, x: V, from: V, weights: V, k: usize) -> Result<V> {
+    let x = b.permute(x, &[1, 0])?;
+    let mut parts = Vec::with_capacity(k);
+    for c in 0..k {
+        let at = b.part(from, c, c + 1)?;
+        let at = b.permute(at, &[1, 0])?;
+        let off = b.less(x, at)?;
+        let off = b.two(Opcode::MUL, off, off)?;
+        let w = b.part(weights, c, c + 1)?;
+        parts.push(b.product(w, off)?);
+    }
+    while parts.len() > 1 {
+        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
+        for two in parts.chunks(2) {
+            next.push(match *two {
+                [one, other] => b.after(one, other)?,
+                _ => two.first().copied().ok_or(FULL)?,
+            });
+        }
+        parts = next;
+    }
+    let all = parts.first().copied().ok_or(FULL)?;
+    b.permute(all, &[1, 0])
 }
