@@ -6,7 +6,7 @@ use super::forged;
 use super::group::{Group, Shared};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Ridge, Tree, CAT_SMOOTH};
 use super::linear::{Liner, Whole};
-use super::quant::{QuantGrower, QuantWork};
+use super::quant::{QuantGrower, QuantWork, MAX_CLASSES};
 use super::sampled::{Rounds, MAX_OUTPUTS};
 use super::walk::{each_leaf, with_block};
 use crate::engine::Device;
@@ -17,6 +17,7 @@ use crate::ml::{
     Predict, PredictProba,
 };
 use crate::random::Rng;
+use looma::prelude::*;
 
 /// The loss a [`GradientBoostingRegressor`] minimizes.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -498,6 +499,19 @@ struct BoostParams {
     /// Unless set, the first trees have lines where the other settings let
     /// them.
     linear: Option<bool>,
+    symmetric: Option<bool>,
+    /// The kind of trees, where that is settled.
+    plan: Option<Plan>,
+}
+
+/// The kind of trees that a model has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Plan {
+    /// Whether all nodes of a level split on the same question.
+    even: bool,
+    /// Whether the trees go on from a line over all rows, and the first ones
+    /// have lines in their leaves.
+    lines: bool,
 }
 
 impl BoostParams {
@@ -524,6 +538,8 @@ impl BoostParams {
             multi_output: false,
             device: Device::Cpu,
             linear: None,
+            symmetric: None,
+            plan: None,
         }
     }
 
@@ -731,9 +747,10 @@ macro_rules! boost_setters {
         /// rounds at a learning rate of 0.1 for squared error and of the first
         /// 20 for the other losses, in proportion more at a lower rate. That
         /// takes about as long as one number everywhere, and where the target
-        /// changes smoothly it halves the error or better. `true` gives all
-        /// trees lines, which predicts a little better still and takes longer;
-        /// `false` gives them to none.
+        /// changes smoothly it halves the error or better. A model of 50 rounds
+        /// or more tries small ones with and without lines first, each on half
+        /// of up to 20,000 rows, and has none if those predict the other half
+        /// better. `true` gives all trees lines; `false` gives them to none.
         ///
         /// Trees with lines go on from one line over all rows. A feature is
         /// part of it if that predicts rows it was not fitted on better than
@@ -754,6 +771,32 @@ macro_rules! boost_setters {
         /// rate of 0.1).
         pub fn linear_leaves(mut self, on: bool) -> Self {
             self.params.linear = Some(on);
+            self
+        }
+
+        /// Whether all nodes of a level split on the same question, as in
+        /// CatBoost's trees, rather than each on its own.
+        ///
+        /// A question that serves a whole level is far less likely to seem
+        /// good by chance, so these trees learn less of the noise and more of
+        /// them can be added before a model gets worse. Each learns a little
+        /// less, but takes less time to grow. A node that gains nothing from
+        /// its level's question sits it out.
+        ///
+        /// Unless this is set, small models of each kind are tried on some of the
+        /// rows, with lines and without (see
+        /// [`linear_leaves`](Self::linear_leaves)), and what predicts other rows
+        /// best is used. Where rounds times learning rate come to 20 or more,
+        /// trees are symmetric unless free ones do clearly better. Shorter
+        /// models of more than 100,000 rows, those of fewer than 50 rounds, and
+        /// those that a group trains get free trees without a trial, and longer
+        /// ones of fewer than 50 rounds or in a group symmetric ones.
+        ///
+        /// They can't be used with [`max_leaves`](Self::max_leaves),
+        /// `colsample_bylevel` or `colsample_bynode` below 1, or one tree for
+        /// more than 8 classes.
+        pub fn symmetric(mut self, on: bool) -> Self {
+            self.params.symmetric = Some(on);
             self
         }
 
@@ -1326,6 +1369,157 @@ pub(super) fn exp_neg(x: f32) -> f32 {
     p * two_n
 }
 
+/// Rounds times learning rate from which symmetric trees, which learn a
+/// little less each, have the time to learn all there is.
+const LONG: f64 = 20.0;
+
+/// The fewest rounds that a trial of the kinds of trees is worth.
+const WORTH: usize = 50;
+/// The most that each round of a trial learns.
+const TRIAL_RATE: f64 = 0.5;
+/// The rounds and the most rows of a trial, and those of one that has the last
+/// word: it takes that long to tell how well symmetric trees do in the end.
+const TRIAL: [usize; 2] = [20, 20_000];
+const LAST: [usize; 2] = [60, 60_000];
+/// Rows from which short models get trees whose nodes each ask their own
+/// question without a trial: so many leave little noise to learn, of which a
+/// trial on fewer has more.
+const MANY: usize = 100_000;
+/// By how much of the loss trees without lines have to do better, and by how
+/// much free ones in a trial that has the last word.
+const CLEARLY: [f64; 2] = [0.005, 0.05];
+
+/// Chooses the kind of trees among those that the settings allow: `can` tells
+/// whether trees may be symmetric and whether they may have lines.
+///
+/// Small models of each kind are tried on some of the rows. A model of enough
+/// rounds gets symmetric trees unless free ones do better, and in a longer trial
+/// much better.
+fn settle(
+    params: &BoostParams,
+    obj: Obj,
+    x: &Matrix,
+    y: &[f64],
+    can: [bool; 2],
+    shared: Shared<'_>,
+) -> Result<Plan> {
+    let (n, learned) = (x.rows(), params.n_rounds as f64 * params.learning_rate);
+    let long = learned >= LONG;
+    let tries = params.n_rounds >= WORTH && n >= 100 && !shared.on();
+    let evens: &[bool] = match params.symmetric {
+        _ if !can[0] => &[false],
+        Some(true) => &[true],
+        Some(false) => &[false],
+        None if !tries => &[long],
+        None if !long && n > MANY => &[false],
+        None => &[long, !long],
+    };
+    let lines: &[bool] = match params.linear {
+        _ if !can[1] => &[false],
+        Some(true) => &[true],
+        _ => &[true, false],
+    };
+    let mut plans = [Plan {
+        even: evens[0],
+        lines: lines[0],
+    }; 4];
+    let all = (evens.iter()).flat_map(|&even| lines.iter().map(move |&lines| Plan { even, lines }));
+    plans.iter_mut().zip(all).for_each(|(p, a)| *p = a);
+    let (usual, plans) = (plans[0], &plans[..evens.len() * lines.len()]);
+    if plans.len() == 1 || !tries {
+        return Ok(usual);
+    }
+    let trial = |plans: &[Plan], size| try_out(params, obj, x, y, plans, size);
+    let Some(losses) = trial(plans, TRIAL)? else {
+        return Ok(usual);
+    };
+    // The best of each kind, the usual one first.
+    let best = |even: bool| {
+        let all = plans.iter().zip(&losses).filter(|p| p.0.even == even);
+        let all = all.map(|(p, l)| match p.lines {
+            false if lines.len() > 1 => (l * (1.0 + CLEARLY[0]), *p),
+            _ => (*l, *p),
+        });
+        all.fold((f64::INFINITY, usual), |a, b| if b.0 < a.0 { b } else { a })
+    };
+    let (own, other) = (best(usual.even), best(!usual.even));
+    if own.0 <= other.0 {
+        return Ok(own.1);
+    }
+    if long {
+        let last = trial(&[own.1, other.1], LAST)?;
+        if last.is_none_or(|l| l[0] <= l[1] * (1.0 + CLEARLY[1])) {
+            return Ok(own.1);
+        }
+    }
+    Ok(other.1)
+}
+
+/// The loss of a small model of each of up to 4 `plans`, of as many rounds and
+/// at most as many rows as `size` says, on rows that it was not trained on. Half
+/// of the rows train it and the others tell, and where they are few the other
+/// way around too. Nothing if a half does not do for training.
+fn try_out(
+    params: &BoostParams,
+    obj: Obj,
+    x: &Matrix,
+    y: &[f64],
+    plans: &[Plan],
+    [rounds, most]: [usize; 2],
+) -> Result<Option<[f64; 4]>> {
+    let n = x.rows();
+    let m = n.min(most);
+    let half = |h: usize| -> Result<(Matrix, Vec<f64>)> {
+        let at = |i: usize| (i as u128 * n as u128 / m as u128) as usize;
+        let len = (m - h).div_ceil(2);
+        let mut rows = try_vec(len * x.cols(), 0.0)?;
+        let mut to = try_vec(len, 0.0)?;
+        for ((i, row), to) in (h..m)
+            .step_by(2)
+            .zip(rows.chunks_exact_mut(x.cols()))
+            .zip(&mut to)
+        {
+            row.copy_from_slice(x.row(at(i)));
+            *to = y[at(i)];
+        }
+        Ok((Matrix::from_vec(len, x.cols(), rows)?, to))
+    };
+    let halves = [half(0)?, half(1)?];
+    let ways = if m > TRIAL[1] { 1 } else { 2 };
+    let k = obj.outputs();
+    let learned = params.n_rounds as f64 * params.learning_rate;
+    let loss = |plan: Plan, way: usize| -> Result<f64> {
+        let ((xa, ya), (xb, yb)) = (&halves[way], &halves[1 - way]);
+        let params = BoostParams {
+            n_rounds: rounds,
+            learning_rate: (learned / rounds as f64).min(TRIAL_RATE),
+            early_stopping: None,
+            device: Device::Cpu,
+            plan: Some(plan),
+            ..params.clone()
+        };
+        let mut rng = Rng::seed_from_u64(1);
+        let b = boost(&params, obj, xa, ya, None, &mut rng, Shared(None))?;
+        let mut raw = try_vec(yb.len() * k, 0.0)?;
+        b.raw_into(xb, &mut raw);
+        Ok((raw.chunks_exact(k).zip(yb))
+            .map(|(f, &y)| obj.loss(f, y))
+            .sum())
+    };
+    let mut parts: [Result<f64>; 8] = [const { Ok(0.0) }; 8];
+    parts[..plans.len() * ways]
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, part)| *part = loss(plans[i / ways], i % ways));
+    let mut losses = [0.0; 4];
+    for (i, part) in parts.into_iter().take(plans.len() * ways).enumerate() {
+        // Half of the rows may be too few, or all of one class.
+        let Ok(part) = part else { return Ok(None) };
+        losses[i / ways] += part;
+    }
+    Ok(Some(losses))
+}
+
 type Validation<'a> = Option<(&'a Matrix, &'a [f64])>;
 
 fn boost(
@@ -1400,42 +1594,17 @@ fn boost(
     let node_features =
         ((params.colsample_bynode * tree_features as f64).ceil() as usize).clamp(1, tree_features);
     let sample_rows = ((params.subsample * n as f64).round() as usize).clamp(1, n);
-    // How many rounds' trees have lines.
-    let lines = match params.linear {
+    let lines_fit = fits && params.linear != Some(false);
+    // How many rounds' trees have lines, if any have.
+    let lined = match params.linear {
         Some(true) => usize::MAX,
-        None if fits => (LINED[usize::from(!matches!(obj, Obj::Squared))]
-            / params.learning_rate.max(1e-6))
-        .ceil() as usize,
-        _ => 0,
+        _ => (LINED[usize::from(!matches!(obj, Obj::Squared))] / params.learning_rate.max(1e-6))
+            .ceil() as usize,
     };
     let cap = |lines: usize| match params.max_delta_step {
         None if classes || lines > 0 && obj.log_link() => CAP,
         _ => max_delta,
     };
-    let crit = BoostCrit {
-        lambda: params.lambda,
-        alpha: params.alpha,
-        max_delta,
-        cap: cap(lines),
-        min_child_weight: params.min_child_weight,
-        monotone: &params.monotone,
-    };
-    let config = GrowConfig {
-        max_depth: params.max_depth,
-        max_leaves: params.max_leaves.unwrap_or(usize::MAX),
-        min_gain: 2.0 * params.gamma,
-        min_split: 0.0,
-        node_features: if by_level || node_features >= tree_features {
-            0
-        } else {
-            node_features
-        },
-        allow_equal: false,
-        hist_budget: super::grow::HIST_BUDGET,
-        level_frac: params.colsample_bylevel,
-        node_frac: params.colsample_bynode,
-    };
-
     let nk = n
         .checked_mul(k)
         .ok_or(StatError::InvalidParameter("allocation too large"))?;
@@ -1450,14 +1619,6 @@ fn boost(
              constraints, or one tree for all classes",
         ));
     }
-    let multi_crit = MultiCrit {
-        k,
-        lambda: params.lambda,
-        alpha: params.alpha,
-        max_delta,
-        cap: cap(lines),
-        min_child_weight: params.min_child_weight,
-    };
     let pairs = if multi { k } else { 1 };
     let watching = || match (val, params.early_stopping) {
         (Some((xv, yv)), Some(p)) => Watch::new(xv, yv, p, &base).map(Some),
@@ -1481,6 +1642,17 @@ fn boost(
         let rows = params.split_rows.unwrap_or(usual);
         rows.max(leaves.saturating_mul(1024))
     };
+    // Symmetric trees leave out some settings.
+    let free = params.max_leaves.is_some()
+        || by_level
+        || node_features < tree_features
+        || pairs > MAX_CLASSES;
+    if params.symmetric == Some(true) && free {
+        return Err(StatError::InvalidParameter(
+            "symmetric trees can't be used with max_leaves, colsample_bylevel, \
+             colsample_bynode, or one tree for more than 8 classes",
+        ));
+    }
     // What a device takes.
     let far = y.iter().any(|y| (y - base[0]).abs() >= MOST);
     let far = shared.max(usize::from(far))? > 0;
@@ -1498,7 +1670,7 @@ fn boost(
         && bins.kinds.cats.iter().all(|&c| c == 0);
     // Settings that the CPU takes should not hide a missing device.
     params.device.check()?;
-    let device = forged::Task {
+    let mut device = forged::Task {
         device: params.device,
         bins: &bins,
         y,
@@ -1510,23 +1682,65 @@ fn boost(
         },
         obj,
         depth: params.max_depth,
-        draw: Some(match obj {
-            Obj::Squared => want(lines),
-            _ => want(0),
-        })
-        .filter(|&w| w < n / 2),
+        draw: None,
         crit: [
             params.lambda,
             params.alpha,
             max_delta,
             params.min_child_weight,
         ],
-        cap: cap(lines),
-        min_gain: config.min_gain,
+        cap: 0.0,
+        min_gain: 2.0 * params.gamma,
         learning_rate: params.learning_rate,
+        even: false,
+    };
+    let handing = params.device != Device::Cpu && simple && device.fits();
+    let plan = match params.plan {
+        Some(p) => p,
+        None => settle(params, obj, x, y, [!free, lines_fit], shared)?,
+    };
+    let lines = if plan.lines { lined } else { 0 };
+    (device.even, device.cap) = (plan.even, cap(lines));
+    let draw = match obj {
+        Obj::Squared => want(lines),
+        _ => want(0),
+    };
+    device.draw = Some(draw).filter(|&w| w < n / 2);
+    let crit = BoostCrit {
+        lambda: params.lambda,
+        alpha: params.alpha,
+        max_delta,
+        cap: cap(lines),
+        min_child_weight: params.min_child_weight,
+        monotone: &params.monotone,
+    };
+    let config = GrowConfig {
+        max_depth: params.max_depth,
+        max_leaves: params.max_leaves.unwrap_or(usize::MAX),
+        min_gain: 2.0 * params.gamma,
+        min_split: 0.0,
+        node_features: if by_level || node_features >= tree_features {
+            0
+        } else {
+            node_features
+        },
+        allow_equal: false,
+        hist_budget: super::grow::HIST_BUDGET,
+        level_frac: params.colsample_bylevel,
+        node_frac: params.colsample_bynode,
+        even: plan.even,
+    };
+
+    let multi_crit = MultiCrit {
+        k,
+        lambda: params.lambda,
+        alpha: params.alpha,
+        max_delta,
+        cap: cap(lines),
+        min_child_weight: params.min_child_weight,
     };
     // The round from which a device grows the trees: those before have lines.
-    let handed = if params.device != Device::Cpu && simple && device.fits() {
+    let handed = if handing {
         lines.min((HANDED / params.learning_rate.max(1e-6)).ceil() as usize)
     } else {
         usize::MAX
@@ -1535,12 +1749,14 @@ fn boost(
     // The fast grower takes whole-number statistics; the general one small
     // tables, whose fits it makes exact, and the settings the fast one
     // leaves.
-    let mut quant =
-        if total > EXACT_ROWS && !far && QuantGrower::<BoostCrit<'_>>::takes(&config, pairs) {
-            Some(QuantWork::new(n, pairs)?)
-        } else {
-            None
-        };
+    let mut quant = if (total > EXACT_ROWS || plan.even)
+        && !far
+        && QuantGrower::<BoostCrit<'_>>::takes(&config, pairs)
+    {
+        Some(QuantWork::new(n, pairs)?)
+    } else {
+        None
+    };
     let grads_len = n
         .checked_mul(2 * pairs)
         .ok_or(StatError::InvalidParameter("allocation too large"))?;

@@ -90,6 +90,9 @@ pub(crate) struct Plan {
     pub min_child_weight: f32,
     pub min_gain: f32,
     pub learning_rate: f32,
+    /// Whether all nodes of a level split on the same question, as the CPU's
+    /// `quant::common` has it.
+    pub even: bool,
     /// Features that pairs are made of, first those that gained most.
     pub order: Vec<usize>,
 }
@@ -149,6 +152,9 @@ pub(crate) enum Grown {
     /// The number does not occur.
     None,
     Leaf(f32),
+    /// Its level's question gains it nothing: its left child, twice its
+    /// number, stands for it.
+    Pass,
     Split {
         feature: usize,
         bin: usize,
@@ -166,6 +172,7 @@ struct Kernels {
     clear: u64,
     hist: u64,
     scan: u64,
+    ask: u64,
     pick: u64,
     step: u64,
     assign: u64,
@@ -210,6 +217,8 @@ pub(crate) struct Forge {
     hist: Mem,
     /// Every feature's best split of every node.
     best: Mem,
+    /// Of a level that asks one question, what each gains each node.
+    gains: Mem,
     /// Of each node its feature, code, and gain.
     tree: Mem,
     /// The sums of each node.
@@ -555,14 +564,18 @@ const HIST: &str = "
 ";
 
 /// Takes the larger children's histograms as a difference, and finds the
-/// best split of each node by each feature. Buffers: histograms, best;
-/// features, slots, tree, scale.
+/// best split of each node by each feature, or what each of its splits gains.
+/// Buffers: histograms, best, gains; features, slots, tree, scale.
 const SCAN: &str = "
 	int nodes = 1 << @level;
 	if (int(gid) >= nodes * @d) return;
 	int f = int(gid) % @d, node = nodes + int(gid) / @d;
 	GLOBAL int* out = &o1[(node * @d + f) * 6];
 	out[0] = int(ubits(-1.0f));
+#if EVEN
+	GLOBAL float* to = &o2[(int(gid) * SLOTS) * 2];
+	for (int i = 0; i < @bins * 2; i++) to[i] = 0.0f;
+#endif
 	if (@level > 0 && i2[(node >> 1) * 3] < 0) return;
 	GLOBAL int* h = &o0[(node * @d + f) * SLOTS * 2];
 	if (i1[node] < 0) {
@@ -578,7 +591,9 @@ const SCAN: &str = "
 	int cuts = i0[2 * f];
 	bool holes = i0[2 * f + 1] != 0;
 	int mh = holes ? h[2 * (cuts + 1)] : 0, mg = holes ? h[2 * (cuts + 1) + 1] : 0;
+#if !EVEN
 	holes = mh != 0 || mg != 0;
+#endif
 	float parent = score_(float(th) * uh, float(tg) * ug, lambda, alpha, delta);
 	float top = -1.0f;
 	int code = 0, bh = 0, bg = 0, lh = 0, lg = 0;
@@ -586,7 +601,9 @@ const SCAN: &str = "
 	int last = holes ? cuts + 1 : cuts;
 	for (int b = 0; b < last; b++) {
 		int ch = h[2 * b], cg = h[2 * b + 1];
+#if !EVEN
 		if (ch == 0 && cg == 0) continue;
+#endif
 		lh += ch; lg += cg;
 		for (int m = 0; m < (holes ? 2 : 1); m++) {
 			int ah = m ? lh + mh : lh, ag = m ? lg + mg : lg;
@@ -594,10 +611,81 @@ const SCAN: &str = "
 			if (!(hl > 0.0f && hr > 0.0f && hl >= least && hr >= least)) continue;
 			float gain = score_(hl, float(ag) * ug, lambda, alpha, delta)
 				+ score_(hr, float(tg - ag) * ug, lambda, alpha, delta) - parent;
+#if EVEN
+			if (gain > fbits(@gain) && gain < 3e38f) to[2 * b + m] = gain;
+#endif
 			if (gain > top) { top = gain; code = 2 * b + m; bh = ah; bg = ag; }
 		}
 	}
 	out[0] = int(ubits(top)); out[1] = code; out[2] = bh; out[3] = bg;
+";
+
+/// Adds up what each split by a feature gains the nodes of a level, and finds
+/// the best, which goes where the node of number 0 would have it. Buffers:
+/// best; gains.
+const ASK: &str = "
+	SHARED float part[GROUP];
+	SHARED int code[GROUP];
+	int nodes = 1 << @level, f = int(bid), b = int(tid);
+	float top = 0.0f;
+	int own = 2 * SLOTS;
+	for (int m = 0; m < 2 && b < @bins; m++) {
+		float sum = 0.0f;
+		for (int nd = 0; nd < nodes; nd++) sum += i0[((nd * @d + f) * SLOTS + b) * 2 + m];
+		if (sum > top) { top = sum; own = m * SLOTS + b; }
+	}
+	part[tid] = top; code[tid] = own;
+	SYNC;
+	for (uint s = GROUP / 2; s > 0; s >>= 1) {
+		if (tid < s && (part[tid + s] > part[tid] || (part[tid + s] == part[tid] && code[tid + s] < code[tid]))) {
+			part[tid] = part[tid + s]; code[tid] = code[tid + s];
+		}
+		SYNC;
+	}
+	if (tid == 0) {
+		int c = code[0] < 2 * SLOTS ? code[0] : 0;
+		o0[f * 6] = int(ubits(part[0]));
+		o0[f * 6 + 1] = 2 * (c % SLOTS) + c / SLOTS;
+	}
+";
+
+/// Splits the nodes of a level by the question that gains them the most
+/// together. One that gains nothing passes: all its rows go left, to a node
+/// that stands for it. Buffers: tree, sums; best, histograms, features, scale.
+const AGREE: &str = "
+	int nodes = 1 << @level;
+	if (int(gid) >= nodes) return;
+	int node = nodes + int(gid);
+	if (@level > 0 && o0[(node >> 1) * 3] < 0) return;
+	if (@level == 0) { o1[2] = i0[@d * 6 + 4]; o1[3] = i0[@d * 6 + 5]; }
+	float top = 0.0f;
+	int f = -1;
+	for (int q = 0; q < @d; q++) {
+		float v = fbits(i0[q * 6]);
+		if (v > top) { top = v; f = q; }
+	}
+	int th = o1[2 * node], tg = o1[2 * node + 1];
+	o0[node * 3] = -1;
+	if (f < 0 || (th == 0 && tg == 0)) return;
+	int code = i0[f * 6 + 1], lh = 0, lg = 0;
+	const GLOBAL int* h = &i1[(node * @d + f) * SLOTS * 2];
+	for (int b = 0; b <= (code >> 1); b++) { lh += h[2 * b]; lg += h[2 * b + 1]; }
+	if ((code & 1) != 0) { int b = i2[2 * f] + 1; lh += h[2 * b]; lg += h[2 * b + 1]; }
+	float uh = i3[0], ug = i3[1];
+	float lambda = fbits(@lambda), alpha = fbits(@alpha), delta = fbits(@delta), least = fbits(@least);
+	float hl = float(lh) * uh, hr = float(th - lh) * uh, gain = -1.0f;
+	if (hl > 0.0f && hr > 0.0f && hl >= least && hr >= least)
+		gain = score_(hl, float(lg) * ug, lambda, alpha, delta)
+			+ score_(hr, float(tg - lg) * ug, lambda, alpha, delta)
+			- score_(float(th) * uh, float(tg) * ug, lambda, alpha, delta);
+	if (!(gain > fbits(@gain) && gain < 3e38f)) {
+		if (@level + 1 == @depth) return;
+		code = 2 * SLOTS - 1; lh = th; lg = tg; gain = -1.0f;
+	}
+	o0[node * 3] = f; o0[node * 3 + 1] = code; o0[node * 3 + 2] = int(ubits(gain));
+	o0[2 * node * 3] = -1; o0[(2 * node + 1) * 3] = -1;
+	o1[4 * node] = lh; o1[4 * node + 1] = lg;
+	o1[4 * node + 2] = th - lh; o1[4 * node + 3] = tg - lg;
 ";
 
 /// Splits the nodes of a level by the best of their features. Buffers:
@@ -1051,9 +1139,10 @@ fn source(d: Dialect, plan: &Plan, t: &Text<'_>) -> String {
         "#define GROUP {GROUP}\n#define HEAP {HEAP}\n#define SLOTS {SLOTS}\n#define PASS {PASS}\n\
          #define RUN {RUN}\n#define SPAN {SPAN}\n#define CELLS {CELLS}\n#define SAMPLE {SAMPLE}\n\
          #define SQUARE 32768\n#define LOOKS {LOOKS}\n#define PAIRS {PAIRS}\n#define NEAR (2 * SLOTS / CELLS + 3)\n\
-         #define OUTPUTS {}\n#define DRAWS {}\n",
+         #define OUTPUTS {}\n#define DRAWS {}\n#define EVEN {}\n",
         plan.outputs,
         u8::from(plan.draw.is_some()),
+        u8::from(plan.even),
     );
     d.source(
         &[&consts, add, HELP, SIDE, look],
@@ -1078,14 +1167,14 @@ fn groups(threads: usize) -> u32 {
 }
 
 /// Kernels, what they are for, and their device.
-type Kept = (Arc<dyn Driver>, (Grad, usize, bool), Arc<Kernels>);
+type Kept = (Arc<dyn Driver>, (Grad, usize, [bool; 2]), Arc<Kernels>);
 
 /// The kernels compiled so far, which live as long as the program.
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
 impl Kernels {
     fn kept(dev: &Arc<dyn Driver>, plan: &Plan) -> Result<Arc<Self>> {
-        let what = (plan.grad, plan.outputs, plan.draw.is_some());
+        let what = (plan.grad, plan.outputs, [plan.draw.is_some(), plan.even]);
         let mut all = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(k) = (all.iter()).find(|k| Arc::ptr_eq(&k.0, dev) && k.1 == what) {
             return Ok(Arc::clone(&k.2));
@@ -1106,8 +1195,21 @@ impl Kernels {
             };
             dev.compile(&source(dev.dialect(), plan, &t))
         };
-        let crit = ["level", "d", "bins", "lambda", "alpha", "delta", "least"];
-        let draws = plan.draw.is_some();
+        let crit = [
+            "level", "d", "bins", "lambda", "alpha", "delta", "least", "gain",
+        ];
+        let (draws, even) = (plan.draw.is_some(), plan.even);
+        // What only trees of one kind need.
+        let only = |on: bool, outs: &[Ty], ins: &[Ty], params: &[&str], body: &str| {
+            if on {
+                make(outs, ins, params, body)
+            } else {
+                Ok(0)
+            }
+        };
+        let agree = [
+            "level", "d", "depth", "lambda", "alpha", "delta", "least", "gain",
+        ];
         Ok(Self {
             grad: make(&[F, F, F, F], &[F, B, F], &["n", "stride"], GRAD)?,
             rate: make(
@@ -1122,11 +1224,7 @@ impl Kernels {
             } else {
                 make(&[I, B], &[F, F, F], &["c", "n", "stride", "seed"], TAKE)?
             },
-            gather: if draws {
-                make(&[B, B], &[B, I, I], &["room", "d", "stride"], GATHER)?
-            } else {
-                0
-            },
+            gather: only(draws, &[B, B], &[B, I, I], &["room", "d", "stride"], GATHER)?,
             clear: make(&[I], &[], &["n"], CLEAR)?,
             hist: make(
                 &[I],
@@ -1134,35 +1232,48 @@ impl Kernels {
                 &["d", "tiles", "tile", "slots", "level", "room", "at"],
                 HIST,
             )?,
-            scan: make(&[I, I], &[I, I, I, F], &crit, SCAN)?,
-            pick: make(&[I, I], &[I], &["level", "d", "gain"], PICK)?,
+            scan: if even {
+                make(&[I, I, F], &[I, I, I, F], &crit, SCAN)?
+            } else {
+                make(&[I, I], &[I, I, I, F], &crit[..7], SCAN)?
+            },
+            ask: only(even, &[I], &[F], &["level", "d", "bins"], ASK)?,
+            pick: if even {
+                make(&[I, I], &[I, I, I, F], &agree, AGREE)?
+            } else {
+                make(&[I, I], &[I], &["level", "d", "gain"], PICK)?
+            },
             step: make(&[B, I], &[B, I, I, I], &["level", "room", "at"], STEP)?,
             assign: make(&[I], &[I], &["level"], ASSIGN)?,
-            place: if draws {
-                let p = ["c", "n", "stride", "depth"];
-                make(&[B, I], &[B, I, I, F, F, F], &p, PLACE)?
-            } else {
-                0
-            },
+            place: only(
+                draws,
+                &[B, I],
+                &[B, I, I, F, F, F],
+                &["c", "n", "stride", "depth"],
+                PLACE,
+            )?,
             leaf: make(
                 &[F, I],
                 &[I, I, I, F],
                 &["c", "tree", "lambda", "alpha", "cap", "eta"],
                 LEAF,
             )?,
-            pair: make(
+            pair: only(
+                !even,
                 &[I, F],
                 &[B, I, B, I, I, I, I, F, I, I],
                 &["level", "c", "m", "turns", "room", "at"],
                 PAIR,
             )?,
-            lead: make(
+            lead: only(
+                !even,
                 &[I],
                 &[I, F, I, F, I],
                 &["level", "c", "m", "lambda", "least"],
                 LEAD,
             )?,
-            refine: make(
+            refine: only(
+                !even,
                 &[I, I, I],
                 &[I, F, I, B, I, B, I, I, F, I, I, I],
                 &[
@@ -1171,7 +1282,7 @@ impl Kernels {
                 ],
                 REFINE,
             )?,
-            turn: make(&[I], &[], &["c"], TURN)?,
+            turn: only(!even, &[I], &[], &["c"], TURN)?,
         })
     }
 }
@@ -1298,6 +1409,11 @@ impl Forge {
             node: draws(words(room))?,
             hist: new(nodes * d * SLOTS * 2)?,
             best: new(nodes * d * 6)?,
+            gains: new(if plan.even {
+                nodes / 2 * d * SLOTS * 2
+            } else {
+                1
+            })?,
             tree: new(HEAP * 3)?,
             sums: new(HEAP * 2)?,
             slot: new(HEAP * 2 + 2)?,
@@ -1429,7 +1545,7 @@ impl Forge {
         let tiles = room.div_ceil(TILE);
         let tile = room.div_ceil(tiles).next_multiple_of(SPAN);
         // Only two splits and more need a look, and rows enough for it.
-        let looked = self.paired > 1 && p.depth > 1 && p.rows >= 4096;
+        let looked = self.paired > 1 && p.depth > 1 && p.rows >= 4096 && !p.even;
         for level in 0..p.depth {
             let slots = (1usize << level).div_ceil(2);
             let passes = slots.div_ceil(PASS);
@@ -1452,26 +1568,33 @@ impl Forge {
                 &params,
                 err,
             )?;
-            let params = [
+            let (least, floor) = (bits(p.min_child_weight), bits(p.min_gain));
+            let mut params = [
                 l,
                 int(d),
                 int(self.bins),
                 crit[0],
                 crit[1],
                 crit[2],
-                bits(p.min_child_weight),
+                least,
+                floor,
             ];
-            let bufs = [hist, best, feats, slot, tree, scale];
-            launch(dev, k.scan, groups(d << level), &bufs, &params, err)?;
-            let params = [l, int(d), bits(p.min_gain)];
-            launch(
-                dev,
-                k.pick,
-                groups(1 << level),
-                &[tree, sums, best],
-                &params,
-                err,
-            )?;
+            let (scans, all) = (groups(d << level), groups(1 << level));
+            if p.even {
+                let gains = self.gains.written();
+                let bufs = [hist, best, gains, feats, slot, tree, scale];
+                launch(dev, k.scan, scans, &bufs, &params, err)?;
+                let some = int(d).unsigned_abs();
+                launch(dev, k.ask, some, &[best, gains], &params[..3], err)?;
+                params[2] = int(p.depth);
+                let bufs = [tree, sums, best, hist, feats, scale];
+                launch(dev, k.pick, all, &bufs, &params, err)?;
+            } else {
+                let bufs = [hist, best, feats, slot, tree, scale];
+                launch(dev, k.scan, scans, &bufs, &params[..7], err)?;
+                let bufs = [tree, sums, best];
+                launch(dev, k.pick, all, &bufs, &[l, int(d), floor], err)?;
+            }
             if looked && level < LOOKS && level + 1 < p.depth {
                 let (grid, seen, leads) = (
                     self.grid.written(),
@@ -1579,6 +1702,7 @@ impl Forge {
                 let (f, code) = (v[0].to_bits().cast_signed(), v[1].to_bits() as usize);
                 *o = match usize::try_from(f) {
                     _ if i == 0 => Grown::None,
+                    Ok(_) if self.plan.even && v[2] < 0.0 && 2 * i + 1 < HEAP => Grown::Pass,
                     Ok(feature) if feature < features && code < 2 * bins && 2 * i + 1 < HEAP => {
                         Grown::Split {
                             feature,
@@ -1667,6 +1791,7 @@ mod tests {
                 min_child_weight: 1.0,
                 min_gain: 0.0,
                 learning_rate: 0.5,
+                even: false,
                 // Without looks each split is the best alone.
                 order: Vec::new(),
             },
@@ -1687,6 +1812,7 @@ mod tests {
                 match t[p] {
                     Grown::Leaf(v) => return (p, v),
                     Grown::None => panic!("a row at no node"),
+                    Grown::Pass => p *= 2,
                     Grown::Split {
                         feature,
                         bin,
@@ -1760,7 +1886,7 @@ mod tests {
                 let part = |s: [f64; 2]| s[1] * s[1] / (s[0] + f64::from(t.plan.lambda));
                 for (p, node) in tree.iter().enumerate() {
                     match *node {
-                        Grown::None => {}
+                        Grown::None | Grown::Pass => {}
                         Grown::Leaf(v) => {
                             let want = -0.5 * sums[p][1] / (sums[p][0] + 1.0);
                             assert!((f64::from(v) - want).abs() < 2e-3, "leaf {v}, not {want}");
@@ -1797,9 +1923,90 @@ mod tests {
     fn trees_have_the_gains_and_leaves_of_their_rows() {
         for (name, dev) in devices() {
             for (grad, k) in LOSSES {
-                eprintln!("{name}: {grad:?}");
-                let trees = check(&table(9_001, grad, k), dev, 0.02);
-                assert!(trees.iter().all(|t| matches!(t[1], Grown::Split { .. })));
+                for even in [false, true] {
+                    eprintln!("{name}: {grad:?}, even {even}");
+                    let mut t = table(9_001, grad, k);
+                    t.plan.even = even;
+                    let trees = check(&t, dev, 0.02);
+                    assert!(trees.iter().all(|t| matches!(t[1], Grown::Split { .. })));
+                }
+            }
+        }
+    }
+
+    /// The sums of the rows of each node of a level, by feature and code.
+    fn level_sums(t: &Table, tree: &[Grown], level: usize) -> Vec<Vec<[f64; 2]>> {
+        let nodes = 1 << level;
+        let mut sums = vec![vec![[0.0; 2]; 5 * SLOTS]; nodes];
+        for i in 0..t.plan.rows {
+            let mut p = t.leaf(tree, i).0;
+            while p >= 2 * nodes {
+                p /= 2;
+            }
+            let (g, h) = t.grads(&[0.0], t.y[i], 0);
+            for f in 0..5 {
+                let c = usize::from(t.codes[f * t.plan.rows + i]);
+                let s = &mut sums[p - nodes][f * SLOTS + c];
+                (s[0], s[1]) = (s[0] + h, s[1] + g);
+            }
+        }
+        sums
+    }
+
+    #[test]
+    fn a_level_asks_what_gains_its_nodes_the_most() {
+        for (name, dev) in devices() {
+            let mut t = table(6_000, Grad::Squared, 1);
+            t.plan.even = true;
+            let mut forge = t.forge(dev);
+            forge.round(1).unwrap();
+            let mut trees = Vec::new();
+            assert!(forge.take(|g| trees.push(g.to_vec())).unwrap());
+            let part = |s: [f64; 2]| s[1] * s[1] / (s[0] + 1.0);
+            for level in 0..4 {
+                let sums = level_sums(&t, &trees[0], level);
+                // What a question gains the level's nodes, each at least 0.
+                let worth = |(f, bin, miss): (usize, usize, bool)| -> f64 {
+                    let own = |all: &Vec<[f64; 2]>| {
+                        let mut s = [[0.0; 2]; 2];
+                        for (c, v) in all[f * SLOTS..(f + 1) * SLOTS].iter().enumerate() {
+                            let left = c <= bin || miss && c == t.cuts[f].0 + 1;
+                            let to = &mut s[usize::from(!left)];
+                            (to[0], to[1]) = (to[0] + v[0], to[1] + v[1]);
+                        }
+                        let [l, r] = s;
+                        let gain = part(l) + part(r) - part([l[0] + r[0], l[1] + r[1]]);
+                        if l[0] >= 1.0 && r[0] >= 1.0 {
+                            gain.max(0.0)
+                        } else {
+                            0.0
+                        }
+                    };
+                    sums.iter().map(own).sum()
+                };
+                let mut asked: Vec<_> = (trees[0][1 << level..2 << level].iter())
+                    .filter_map(|n| match *n {
+                        Grown::Split {
+                            feature,
+                            bin,
+                            miss_left,
+                            ..
+                        } => Some((feature, bin, miss_left)),
+                        _ => None,
+                    })
+                    .collect();
+                asked.dedup();
+                assert_eq!(asked.len(), 1, "{name}, level {level}: {asked:?}");
+                let all = (0..5).flat_map(|f| {
+                    let last = t.cuts[f].0 + usize::from(t.cuts[f].1);
+                    (0..last).flat_map(move |b| [(f, b, false), (f, b, true)])
+                });
+                let best = all.map(worth).fold(0.0, f64::max);
+                let got = worth(asked[0]);
+                assert!(
+                    got > 0.99 * best,
+                    "{name}, level {level}: {got}, not {best}"
+                );
             }
         }
     }
@@ -1859,9 +2066,11 @@ mod tests {
         for (name, dev) in devices() {
             for (grad, k) in LOSSES {
                 eprintln!("{name}: {grad:?}");
-                let mut t = table(40_000, grad, k);
-                t.plan.draw = Some(12_000);
-                check(&t, dev, 0.05);
+                for even in [false, true] {
+                    let mut t = table(40_000, grad, k);
+                    (t.plan.draw, t.plan.even) = (Some(12_000), even);
+                    check(&t, dev, 0.05);
+                }
             }
         }
     }
@@ -1871,6 +2080,10 @@ mod tests {
         for (_, dev) in devices() {
             let mut t = table(30_000, Grad::Squared, 1);
             (t.plan.depth, t.plan.min_child_weight) = (MAX_DEPTH, 2.0);
+            t.plan.even = true;
+            let trees = check(&t, dev, 0.02);
+            assert!(trees[0][128..].iter().any(|n| matches!(n, Grown::Leaf(_))));
+            t.plan.even = false;
             let trees = check(&t, dev, 0.02);
             assert!(trees[0][128..].iter().any(|n| matches!(n, Grown::Leaf(_))));
             // The bottom of the shallowest tree.
@@ -1886,8 +2099,11 @@ mod tests {
             let mut t = table(5_000, Grad::Squared, 1);
             t.y.fill(0.25);
             t.plan.min_gain = 1.0;
-            let trees = check(&t, dev, 0.02);
-            assert!(trees.iter().all(|t| matches!(t[1], Grown::Leaf(_))));
+            for even in [false, true] {
+                t.plan.even = even;
+                let trees = check(&t, dev, 0.02);
+                assert!(trees.iter().all(|t| matches!(t[1], Grown::Leaf(_))));
+            }
         }
     }
 

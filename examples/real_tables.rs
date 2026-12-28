@@ -1,0 +1,90 @@
+//! Boosted trees on the real tables that `benches/mimir/real.py` makes:
+//!
+//! `cargo run --release --example real_tables -- DIR [rounds=N] [rate=R] [patience=N]`
+//!
+//! The settings and the lines written are those of `real.py run`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use ferrostat::linalg::Matrix;
+use ferrostat::ml::{
+    Category, GradientBoostingClassifier, GradientBoostingRegressor, Predict, PredictProba,
+};
+use ferrostat::random::Rng;
+use std::time::Instant;
+
+/// Processor seconds of this process (Linux).
+fn cpu() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let f: Vec<&str> = stat.rsplit(") ").next().unwrap_or("").split(' ').collect();
+    let of = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    (of(11) + of(12)) / 100.0
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let set = |key: &str, or: f64| {
+        let of = |a: &String| a.strip_prefix(key)?.strip_prefix('=')?.parse().ok();
+        args[1..].iter().find_map(of).unwrap_or(or)
+    };
+    let (rounds, rate) = (set("rounds", 2000.0) as usize, set("rate", 0.1));
+    let patience = set("patience", 50.0) as usize;
+    let mut files: Vec<_> = (std::fs::read_dir(&args[0]).unwrap())
+        .map(|f| f.unwrap().path())
+        .filter(|f| f.extension().is_some_and(|e| e == "bin"))
+        .collect();
+    files.sort();
+    for file in files {
+        let bytes = std::fs::read(&file).unwrap();
+        let words = bytes.as_chunks::<8>().0;
+        let count = |i: usize| i64::from_le_bytes(words[i]) as usize;
+        let [n, d, a, b, two] = [0, 1, 2, 3, 4].map(count);
+        let v: Vec<f64> = (words[5 + d..].iter())
+            .map(|w| f64::from_le_bytes(*w))
+            .collect();
+        let (x, y) = v.split_at(n * d);
+        let part = |i: usize, j: usize| Matrix::from_vec(j - i, d, x[i * d..j * d].to_vec());
+        let (train, stop, test) = (
+            part(0, a).unwrap(),
+            part(a, b).unwrap(),
+            part(b, n).unwrap(),
+        );
+        // Codes above 255 are amounts to ferrostat.
+        let most = |j: usize| x.iter().skip(j).step_by(d).fold(0.0f64, |m, v| m.max(*v));
+        let categories: Vec<Category> = (0..d)
+            .filter(|&j| count(5 + j) == 1 && most(j) < 255.0)
+            .map(Category::codes)
+            .collect();
+        let mut rng = Rng::seed_from_u64(1);
+        let (t, c, wanted) = (Instant::now(), cpu(), &y[b..]);
+        let mean = |sum: f64| sum / wanted.len() as f64;
+        let (kind, error, trees) = if two == 1 {
+            let class = |y: &[f64]| y.iter().map(|v| *v as usize).collect::<Vec<_>>();
+            let m = GradientBoostingClassifier::new(rounds)
+                .learning_rate(rate)
+                .early_stopping(patience)
+                .categorical(&categories)
+                .fit_with_validation(&train, &class(&y[..a]), &stop, &class(&y[a..b]), &mut rng)
+                .unwrap();
+            let p = m.predict_proba(&test).unwrap();
+            let loss = |(i, y): (usize, &f64)| -p.row(i)[usize::from(*y > 0.5)].max(1e-15).ln();
+            let sum = wanted.iter().enumerate().map(loss).sum();
+            ("classes", mean(sum), m.n_rounds())
+        } else {
+            let m = GradientBoostingRegressor::new(rounds)
+                .learning_rate(rate)
+                .early_stopping(patience)
+                .categorical(&categories)
+                .fit_with_validation(&train, &y[..a], &stop, &y[a..b], &mut rng)
+                .unwrap();
+            let p = m.predict(&test).unwrap();
+            let sum = wanted.iter().zip(&p).map(|(y, p)| (y - p).powi(2)).sum();
+            ("amounts", mean(sum).sqrt(), m.n_rounds())
+        };
+        println!(
+            "{}\t{kind}\tferrostat\t{error:.6}\t{:.2}\t{:.2}\t{trees}",
+            file.file_stem().unwrap().to_string_lossy(),
+            t.elapsed().as_secs_f64(),
+            cpu() - c,
+        );
+    }
+}

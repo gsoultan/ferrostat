@@ -32,6 +32,9 @@ use crate::error::{Result, StatError};
 use crate::ml::{par, try_vec, with_scratch};
 use looma::prelude::*;
 
+mod common;
+use common::Common;
+
 /// Nodes with no more rows than this are never worth sharing out.
 const SMALL: usize = 1 << 12;
 
@@ -47,6 +50,9 @@ const BATCH: usize = 64;
 
 /// How many rows ahead to start loading a row's record.
 const AHEAD: usize = 12;
+
+/// The most bins of a feature.
+const B: usize = 256;
 
 /// The most classes a tree with a value per class may have here.
 pub(super) const MAX_CLASSES: usize = 8;
@@ -81,6 +87,7 @@ pub(super) struct QuantWork {
     total: usize,
     /// Which trees are looked at for pairs of features.
     pub looks: Looks,
+    common: Common,
 }
 
 /// Rows `idx[start..end]` ending at `node`: a leaf, or a split of the last
@@ -376,36 +383,11 @@ impl Recs<'_> {
         parent: f64,
         empty: f64,
     ) -> (f64, usize) {
-        const B: usize = 256;
         super::simd::wide(
             #[inline(always)]
             || {
-                // Per bin, sums over all the bins up to it.
                 let (mut gain, mut hess) = ([0.0f64; B], [0.0f64; B]);
-                let (mut h, mut g) = ([0i32; B], [0i32; B]);
-                let mut whole = 0.0;
-                for c in 0..self.pairs {
-                    let (mut sh, mut sg) = (0i32, 0i32);
-                    for ((e, h), g) in hist.chunks_exact(lanes).zip(&mut h).zip(&mut g) {
-                        sh += e[2 * c];
-                        sg += e[2 * c + 1];
-                        (*h, *g) = (sh, sg);
-                    }
-                    let [uh, ug] = self.unit;
-                    let (th, tg) = (f64::from(sh) * uh, f64::from(sg) * ug);
-                    whole += th;
-                    for (((gain, hess), &h), &g) in
-                        gain[..n].iter_mut().zip(&mut hess[..n]).zip(&h).zip(&g)
-                    {
-                        let (hl, gl) = (f64::from(h) * uh, f64::from(g) * ug);
-                        *hess += hl;
-                        // Both sides over one division; a side with no
-                        // Hessian is refused below.
-                        let (dl, dr) = (hl + ridge.lambda, th - hl + ridge.lambda);
-                        let gr = tg - gl;
-                        *gain += (gl * gl * dr + gr * gr * dl) / (dl * dr);
-                    }
-                }
+                let whole = self.ridge_gains(ridge, hist, lanes, n, &mut gain, &mut hess);
                 let least = ridge.least;
                 let mut best = (f64::NEG_INFINITY, 0);
                 for (bin, (&gain, &h)) in gain[..n].iter().zip(&hess[..n]).enumerate() {
@@ -418,6 +400,45 @@ impl Recs<'_> {
                 best
             },
         )
+    }
+
+    /// Adds to `gain` and `hess`, for each of the first `n` bins, the score of
+    /// both sides of the threshold after it and the left one's Hessian, and
+    /// returns the Hessian of all. A side may have none.
+    #[inline(always)]
+    fn ridge_gains(
+        &self,
+        ridge: Ridge,
+        hist: &[i32],
+        lanes: usize,
+        n: usize,
+        gain: &mut [f64; B],
+        hess: &mut [f64; B],
+    ) -> f64 {
+        // Per bin, sums over all the bins up to it.
+        let (mut h, mut g) = ([0i32; B], [0i32; B]);
+        let mut whole = 0.0;
+        for c in 0..self.pairs {
+            let (mut sh, mut sg) = (0i32, 0i32);
+            for ((e, h), g) in hist.chunks_exact(lanes).zip(&mut h).zip(&mut g) {
+                sh += e[2 * c];
+                sg += e[2 * c + 1];
+                (*h, *g) = (sh, sg);
+            }
+            let [uh, ug] = self.unit;
+            let (th, tg) = (f64::from(sh) * uh, f64::from(sg) * ug);
+            whole += th;
+            for (((gain, hess), &h), &g) in gain[..n].iter_mut().zip(&mut hess[..n]).zip(&h).zip(&g)
+            {
+                let (hl, gl) = (f64::from(h) * uh, f64::from(g) * ug);
+                *hess += hl;
+                // Both sides over one division.
+                let (dl, dr) = (hl + ridge.lambda, th - hl + ridge.lambda);
+                let gr = tg - gl;
+                *gain += (gl * gl * dr + gr * gr * dl) / (dl * dr);
+            }
+        }
+        whole
     }
 
     /// One slot's whole numbers as the statistics the criterion reads: the
@@ -462,6 +483,7 @@ impl QuantWork {
             sampled: false,
             total: n,
             looks: Looks::default(),
+            common: Common::default(),
         })
     }
 
@@ -703,6 +725,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
             sampled,
             total,
             looks,
+            common,
         } = work;
         let r = Recs {
             recs: &recs[..*n * *stride],
@@ -728,16 +751,31 @@ impl<C: Criterion> QuantGrower<'_, C> {
         let mut done: Vec<Cand> = Vec::new();
         let mut spans: Vec<Span> = Vec::new();
         let mut open: Vec<Cand> = Vec::new();
+        let even = self.config.even;
         // Leaves only follow the root's split, or too few rows for a sample.
-        let look = self.crit.look().is_some()
+        let look = !even
+            && self.crit.look().is_some()
             && *pairs == 1
             && self.config.max_depth > 1
             && *total >= 16 * RUN
             && looks.due();
         let mut found = false;
-        settle(root, &mut open, &mut done, pool, &mut held, max_held);
+        // With one question a level, the nodes yet to hear theirs, and their
+        // histograms' number.
+        let mut waiting: Vec<Cand> = Vec::new();
+        if even {
+            self.sort_categories(r, shape, &root, common)?;
+            common.clear(2 * shape.slots * features.len())?;
+            self.ask(r, shape, std::slice::from_ref(&root), common)?;
+            held += 1;
+            waiting.push(root);
+            let to = (&mut open, &mut done);
+            self.decide(r, shape, idx, common, &mut waiting, to, pool, &mut held)?;
+        } else {
+            settle(root, &mut open, &mut done, pool, &mut held, max_held);
+        }
 
-        let best_first = self.config.max_leaves != usize::MAX;
+        let best_first = self.config.max_leaves != usize::MAX && !even;
         let mut next: Vec<Cand> = Vec::new();
         while !open.is_empty() {
             let mut batch: Vec<Cand> = if best_first {
@@ -756,6 +794,9 @@ impl<C: Criterion> QuantGrower<'_, C> {
                 // The level's nodes are in order of their rows.
                 std::mem::take(&mut open)
             };
+            if even {
+                self.ask_again(r, shape, idx, &mut waiting, common, pool)?;
+            }
             while !batch.is_empty() {
                 let rest = batch.split_off(batch.len().min(BATCH));
                 let mut jobs: Vec<Job<'_>> = Vec::with_capacity(batch.len());
@@ -792,6 +833,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
                     });
                 }
                 self.level(r, shape, &mut jobs, states)?;
+                let asked = waiting.len();
                 // Write the splits down in the level's order.
                 for mut j in jobs {
                     if let Some(e) = j.failed.take() {
@@ -824,7 +866,10 @@ impl<C: Criterion> QuantGrower<'_, C> {
                                     "more than 65 534 category splits in one tree",
                                 ));
                             }
-                            sets.push(CatSet { bits, width: 0 });
+                            // A level's nodes share theirs.
+                            if sets.last().is_none_or(|s| s.bits != bits) {
+                                sets.push(CatSet { bits, width: 0 });
+                            }
                             (sets.len() - 1) as u16
                         }
                         None => NO_SET,
@@ -851,10 +896,29 @@ impl<C: Criterion> QuantGrower<'_, C> {
                         (left.start, left.end) = (0, 0);
                         (right.start, right.end) = (0, 0);
                     }
+                    if even {
+                        waiting.extend([left, right]);
+                        continue;
+                    }
                     settle(left, &mut next, &mut done, pool, &mut held, max_held);
                     settle(right, &mut next, &mut done, pool, &mut held, max_held);
                 }
                 batch = rest;
+                if even {
+                    let new = &mut waiting[asked..];
+                    self.ask(r, shape, new, common)?;
+                    for c in new {
+                        if held < max_held && c.hist.is_some() {
+                            held += 1;
+                        } else {
+                            pool.extend(c.hist.take());
+                        }
+                    }
+                }
+            }
+            if even {
+                let to = (&mut next, &mut done);
+                self.decide(r, shape, idx, common, &mut waiting, to, pool, &mut held)?;
             }
             open.append(&mut next);
         }
@@ -885,6 +949,96 @@ impl<C: Criterion> QuantGrower<'_, C> {
             spans,
             bounds: done.iter().map(|c| (c.lo, c.hi)).collect(),
         })
+    }
+
+    /// Asks the nodes of `waiting` that sat out the last level again.
+    fn ask_again(
+        &self,
+        r: Recs<'_>,
+        shape: Shape,
+        idx: &[u32],
+        waiting: &mut [Cand],
+        common: &mut Common,
+        pool: &mut Vec<Vec<i32>>,
+    ) -> Result<()> {
+        common.clear(2 * shape.slots * r.features.len())?;
+        self.ask(r, shape, waiting, common)?;
+        for c in waiting.iter_mut().filter(|c| c.hist.is_none()) {
+            c.hist = Some(self.refill(r, shape, &idx[c.start..c.end], pool)?);
+            self.ask(r, shape, std::slice::from_ref(c), common)?;
+            pool.extend(c.hist.take());
+        }
+        Ok(())
+    }
+
+    /// The histogram of a node that was not kept.
+    fn refill(
+        &self,
+        r: Recs<'_>,
+        shape: Shape,
+        rows: &[u32],
+        pool: &mut Vec<Vec<i32>>,
+    ) -> Result<Vec<i32>> {
+        let mut hist = take(pool, r.features.len() * shape.slots * shape.lanes)?;
+        shape.fill(r, rows, &mut hist);
+        if self.shared.on() {
+            self.shared.sum_whole(&mut hist)?;
+        }
+        Ok(hist)
+    }
+
+    /// Splits the nodes of `waiting` by the question that gains them the most
+    /// together. Those that it splits go to `open` and those that no later
+    /// question may split to `done`.
+    #[allow(clippy::too_many_arguments)]
+    fn decide(
+        &self,
+        r: Recs<'_>,
+        shape: Shape,
+        idx: &[u32],
+        common: &Common,
+        waiting: &mut Vec<Cand>,
+        to: (&mut Vec<Cand>, &mut Vec<Cand>),
+        pool: &mut Vec<Vec<i32>>,
+        held: &mut usize,
+    ) -> Result<()> {
+        let question = common.best(shape);
+        let (open, done) = to;
+        let mut nodes = std::mem::take(waiting);
+        let mut end = |mut c: Cand, pool: &mut Vec<Vec<i32>>| {
+            *held -= usize::from(c.hist.is_some());
+            pool.extend(c.hist.take());
+            done.push(c);
+        };
+        // `open` has to be in the order of the rows.
+        nodes.sort_unstable_by_key(|c| c.start);
+        for mut c in nodes {
+            let may = question.filter(|_| self.splittable(&c));
+            if let Some(q) = may {
+                c.split = match &c.hist {
+                    Some(h) => self.answer(r, shape, q, &c, h, common)?,
+                    None => {
+                        let h = self.refill(r, shape, &idx[c.start..c.end], pool)?;
+                        let split = self.answer(r, shape, q, &c, &h, common)?;
+                        pool.push(h);
+                        split
+                    }
+                };
+            }
+            if c.split.is_some() {
+                open.push(c);
+            } else if may.is_some() && c.depth + 1 < self.config.max_depth {
+                c.depth += 1;
+                waiting.push(c);
+            } else {
+                end(c, pool);
+            }
+        }
+        // No node took a question that gained next to nothing.
+        if open.is_empty() {
+            waiting.drain(..).for_each(|c| end(c, pool));
+        }
+        Ok(())
     }
 
     /// Gives a node near the top the split that does best with those after
@@ -1271,7 +1425,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
             for p in &plans {
                 let pair = jobs[p.job].children.as_ref().map(|(l, r)| {
                     let one = |c: &Cand| {
-                        (self.splittable(c) && c.hist.is_some())
+                        (self.picks() && self.splittable(c) && c.hist.is_some())
                             .then(|| (c.sums.clone(), c.lo, c.hi))
                     };
                     (one(l), one(r))
@@ -1345,6 +1499,9 @@ impl<C: Criterion> QuantGrower<'_, C> {
                 }
                 Finish::Search(s) => self.search_some(r, shape, hl, s),
             });
+        }
+        if !self.picks() {
+            return Ok(());
         }
         for (p, best) in plans.iter().zip(best.chunks_exact(2 * d)) {
             let Some((left, right)) = &mut jobs[p.job].children else {
@@ -1423,8 +1580,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
         };
         let mut best = with_best(d)?;
         {
-            let ctx = self
-                .splittable(&root)
+            let ctx = (self.picks() && self.splittable(&root))
                 .then(|| self.ctx(&root.sums, root.lo, root.hi));
             let some = d.div_ceil(4 * threads).max(1);
             let steps = hist
@@ -1454,7 +1610,9 @@ impl<C: Criterion> QuantGrower<'_, C> {
             }
         }
         root.hist = Some(hist);
-        self.choose(r, shape, &mut root, &best)?;
+        if self.picks() {
+            self.choose(r, shape, &mut root, &best)?;
+        }
         Ok(root)
     }
 
@@ -1572,6 +1730,11 @@ impl<C: Criterion> QuantGrower<'_, C> {
         }
     }
 
+    /// Whether nodes pick their own splits.
+    fn picks(&self) -> bool {
+        !self.config.even
+    }
+
     fn try_run(&self, r: Recs<'_>, shape: Shape, j: &mut Job<'_>) -> Result<()> {
         let p = &mut j.parent;
         let Some(split) = &p.split else {
@@ -1606,8 +1769,10 @@ impl<C: Criterion> QuantGrower<'_, C> {
                 } else {
                     (large, Some(small))
                 };
-                self.search(r, shape, &mut left)?;
-                self.search(r, shape, &mut right)?;
+                if self.picks() {
+                    self.search(r, shape, &mut left)?;
+                    self.search(r, shape, &mut right)?;
+                }
             }
         }
         j.children = Some((left, right));

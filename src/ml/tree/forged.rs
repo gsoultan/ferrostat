@@ -34,6 +34,8 @@ pub(super) struct Task<'a> {
     pub cap: f64,
     pub min_gain: f64,
     pub learning_rate: f64,
+    /// Whether all nodes of a level split on the same question.
+    pub even: bool,
 }
 
 impl Task<'_> {
@@ -72,6 +74,7 @@ impl Task<'_> {
             min_child_weight,
             min_gain: self.min_gain as f32,
             learning_rate: self.learning_rate as f32,
+            even: self.even,
             order,
         };
         (self.depth <= MAX_DEPTH && plan.fits()).then_some(plan)
@@ -137,7 +140,10 @@ impl Task<'_> {
         let mut numbers = vec![1];
         nodes.push(Node::leaf(0));
         let mut at = 0;
-        while let Some(&p) = numbers.get(at) {
+        while let Some(&(mut p)) = numbers.get(at) {
+            while let Some(Grown::Pass) = heap.get(p) {
+                p *= 2;
+            }
             match heap.get(p) {
                 Some(&Grown::Split {
                     feature,

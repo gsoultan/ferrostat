@@ -1745,6 +1745,7 @@ fn steps_that_leave_one_class_far_behind_are_kept_short() {
     for lines in [false, true] {
         let m = GradientBoostingClassifier::new(60)
             .max_depth(4)
+            .symmetric(false)
             .linear_leaves(lines);
         let error = |m: GradientBoostingClassifier| {
             let m = m.fit(&x, &y, &mut Rng::seed_from_u64(0)).unwrap();
