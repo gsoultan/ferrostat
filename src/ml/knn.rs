@@ -896,6 +896,13 @@ impl Describe for FittedKnnClassifier {
     }
 }
 
+impl FittedKnnClassifier {
+    /// Takes the scaling away, for a caller that scales the rows itself.
+    pub(super) fn unscale(&mut self) -> Option<Scaling> {
+        self.search.scaling.take()
+    }
+}
+
 impl Restore for FittedKnnClassifier {
     fn restore(model: &Model) -> Result<Self> {
         let (config, search, n_classes, y) = read(model)?;
@@ -916,6 +923,13 @@ impl Describe for FittedKnnRegressor {
     fn describe(&self, b: &mut Builder) -> Result<()> {
         let y = describe(b, &self.config, &self.search, 0, self.y.iter().copied())?;
         b.output("output", y)
+    }
+}
+
+impl FittedKnnRegressor {
+    /// Takes the scaling away, for a caller that scales the rows itself.
+    pub(super) fn unscale(&mut self) -> Option<Scaling> {
+        self.search.scaling.take()
     }
 }
 

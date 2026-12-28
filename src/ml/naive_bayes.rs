@@ -48,6 +48,71 @@ trait JointLogLikelihood: Sync {
     fn joint(&self, row: &[f64], out: &mut [f64]);
 }
 
+/// Rows of which some values are missing.
+pub(super) trait Gaps {
+    /// The class probabilities by the features that aren't NaN.
+    fn with_gaps(&self, row: &[f64], out: &mut [f64]);
+}
+
+/// The sum over the present values of what `of` says of each.
+fn present(row: &[f64], of: impl Fn(usize, f64) -> f64) -> f64 {
+    let there = row.iter().enumerate().filter(|(_, v)| !v.is_nan());
+    there.map(|(j, &v)| of(j, v)).sum()
+}
+
+/// Probabilities from log-likelihoods, some of which may be no number.
+fn settle(out: &mut [f64]) {
+    for o in out.iter_mut().filter(|o| o.is_nan()) {
+        *o = f64::NEG_INFINITY;
+    }
+    softmax_in_place(out);
+}
+
+impl Gaps for FittedGaussianNb {
+    fn with_gaps(&self, row: &[f64], out: &mut [f64]) {
+        for (c, o) in out.iter_mut().enumerate() {
+            let (mean, half) = (self.means.row(c), self.half_precision.row(c));
+            let of = |j: usize, v: f64| {
+                let off = v - mean[j];
+                0.5 * (half[j] / std::f64::consts::PI).ln() - half[j] * off * off
+            };
+            *o = self.log_prior[c] + present(row, of);
+        }
+        settle(out);
+    }
+}
+
+impl Gaps for FittedMultinomialNb {
+    fn with_gaps(&self, row: &[f64], out: &mut [f64]) {
+        for (c, o) in out.iter_mut().enumerate() {
+            let p = self.feature_log_prob.row(c);
+            let of = |j: usize, v: f64| if v == 0.0 { 0.0 } else { v * p[j] };
+            *o = self.log_prior[c] + present(row, of);
+        }
+        settle(out);
+    }
+}
+
+impl Gaps for FittedBernoulliNb {
+    fn with_gaps(&self, row: &[f64], out: &mut [f64]) {
+        for (c, o) in out.iter_mut().enumerate() {
+            let (p, q) = (self.feature_log_prob.row(c), self.feature_log_neg.row(c));
+            let of = |j: usize, v: f64| {
+                let b = binary(v, self.threshold);
+                if b == 1.0 {
+                    p[j]
+                } else if b == 0.0 {
+                    q[j]
+                } else {
+                    b * p[j] + (1.0 - b) * q[j]
+                }
+            };
+            *o = self.log_prior[c] + present(row, of);
+        }
+        settle(out);
+    }
+}
+
 fn predict_joint<M: JointLogLikelihood>(m: &M, x: &Matrix, out: &mut [usize]) -> Result<()> {
     check_predict(x, m.features())?;
     check_len(x.rows(), out.len())?;

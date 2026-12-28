@@ -550,6 +550,13 @@ pub struct Tables<'a> {
 impl<'a> Tables<'a> {
     /// Those of a file with a table called `name`.
     pub fn of(model: &'a Model, name: &str) -> Result<Self> {
+        let t = Self::any(model)?;
+        t.file.tensor(name).ok_or(OTHER)?;
+        Ok(t)
+    }
+
+    /// Those of a file with the shape of a learned model.
+    pub fn any(model: &'a Model) -> Result<Self> {
         let file = model.file()?;
         let shape = {
             let about = file.metadata().map_err(file_error)?;
@@ -557,7 +564,6 @@ impl<'a> Tables<'a> {
             let text = text.ok_or(OTHER)?;
             json(text.as_bytes()).map_err(|_| DAMAGED)?
         };
-        file.tensor(name).ok_or(OTHER)?;
         Ok(Self { file, shape })
     }
 
@@ -739,7 +745,12 @@ impl Scaling {
         out
     }
 
-    fn fit(&self, row: &mut [f64]) {
+    /// What a missing value counts as.
+    pub fn shift(&self) -> &[f64] {
+        &self.shift
+    }
+
+    pub fn fit(&self, row: &mut [f64]) {
         for ((v, s), b) in row.iter_mut().zip(&self.shift).zip(&self.by) {
             *v = (*v - s) / b;
         }
