@@ -118,6 +118,14 @@ impl Builder {
         Ok(v)
     }
 
+    /// The pictures given: `[rows, height, width, colours]`.
+    pub fn pictures(&mut self, [h, w, c]: [usize; 3]) -> Result<V> {
+        let shape = [ROWS, int(h)?, int(w)?, int(c)?];
+        let v = self.value("input", DType::F32, &shape, ValueKind::Input)?;
+        self.main()?.inputs.push(v);
+        Ok(v)
+    }
+
     /// Names a computed value as an output. The first is the answer.
     pub fn output(&mut self, name: &str, v: V) -> Result<()> {
         // A value is an output once.
@@ -393,6 +401,33 @@ impl Builder {
         shape.extend(self.dims(table).iter().skip(1));
         let attrs = vec![attr("axis", AttrValueBuf::Int(0))];
         self.op(Opcode::GATHER, &[table, at], self.of(table), &shape, attrs)
+    }
+
+    /// The slices of `a` along `axis` at `at`, a list.
+    pub fn along(&mut self, a: V, at: V, axis: usize) -> Result<V> {
+        let mut shape = self.dims(a);
+        if let (Some(d), Some(&n)) = (shape.get_mut(axis), self.dims(at).first()) {
+            *d = n;
+        }
+        let attrs = vec![attr("axis", AttrValueBuf::Int(int(axis)?))];
+        self.op(Opcode::GATHER, &[a, at], self.of(a), &shape, attrs)
+    }
+
+    /// The largest of every 2 × 2 of `[rows, channels, ..]`: `h` by `w` of
+    /// them, from the first on.
+    pub fn pooled(&mut self, a: V, [h, w]: [usize; 2]) -> Result<V> {
+        let (h, w) = (int(h)?, int(w)?);
+        let c = self.dims(a).get(1).copied().unwrap_or(0);
+        let shape = [ROWS, c, h * 2, w * 2];
+        let attrs = vec![
+            attr("begin", AttrValueBuf::Ints(vec![0; 4])),
+            attr("end", AttrValueBuf::Ints(shape.to_vec())),
+        ];
+        let v = self.op(Opcode::SHRINK, &[a], self.of(a), &shape, attrs)?;
+        let v = self.reshape(v, &[ROWS, c, h, 2, w, 2])?;
+        let v = self.reduce(v, true, 3)?;
+        let v = self.reduce(v, true, 5)?;
+        self.reshape(v, &[ROWS, c, h, w])
     }
 
     /// The sum or the largest along `axis`, which stays, with size 1.

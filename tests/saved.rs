@@ -225,6 +225,11 @@ fn boosted_trees() {
                 }
             }
         }
+        let m = GradientBoostingRegressor::new(40)
+            .symmetric(true)
+            .categorical(&[Category::codes(4)]);
+        let m = m.fit(&x, &y, &mut Rng::seed_from_u64(9)).unwrap();
+        regressor(&m, &more, "symmetric trees");
         let counts: Vec<f64> = y.iter().map(|v| (v / 2.0).exp().round()).collect();
         let m = GradientBoostingRegressor::new(30).loss(Loss::Poisson);
         let m = m.fit(&x, &counts, &mut Rng::seed_from_u64(8)).unwrap();
@@ -268,6 +273,43 @@ fn networks() {
     regressor(&m, &x, "network");
     let m = MlpClassifier::new().fit(&x, &classes(&x, 3), &mut rng);
     classifier(&m.unwrap(), &x, "network of classes");
+}
+
+/// Noisy pictures of 9 × 11 pixels in two colours, some brighter at the left.
+fn pictures(n: usize, seed: u64) -> (Vec<u8>, Vec<usize>) {
+    let mut rng = Rng::seed_from_u64(seed);
+    let y: Vec<usize> = (0..n).map(|i| i % 2).collect();
+    let light = |i: usize| {
+        let left = i % (11 * 2) < 8 && y[i / (9 * 11 * 2)] == 1;
+        (rng.next_f64() * 200.0) as u8 + if left { 50 } else { 0 }
+    };
+    let x = (0..n * 9 * 11 * 2).map(light).collect();
+    (x, y)
+}
+
+#[test]
+fn networks_for_pictures() {
+    let ((x, y), size) = (pictures(150, 21), [9, 11, 2]);
+    let floats: Vec<f32> = x.iter().map(|v| f32::from(*v)).collect();
+    let x = Pictures::new(&x, size).unwrap();
+    for (flips, shifts) in [(false, 2), (true, 0), (true, 1)] {
+        let m = ConvClassifier::new().widths(&[6, 9]).epochs(3.0);
+        let m = m.flips(flips).shifts(shifts);
+        let m = m.fit(&x, &y, &mut Rng::seed_from_u64(22)).unwrap();
+        let mut want = vec![0.0; 2 * x.len()];
+        m.predict_proba_into(&x, &mut want).unwrap();
+        let file = Model::from_map(Map::from_bytes(&m.to_mim().unwrap()).unwrap()).unwrap();
+        // The graph takes the pictures as they are.
+        let mut run = file.session().unwrap();
+        run.run(&[("input", Feed::Floats(&floats, &[x.len(), 9, 11, 2]))])
+            .unwrap();
+        for (a, b) in run.floats("probabilities").unwrap().iter().zip(&want) {
+            assert!((a - b).abs() < 1e-4, "{a} for {b}");
+        }
+        assert_eq!(FittedConvClassifier::restore(&file).unwrap(), m);
+        assert!(FittedMlpClassifier::restore(&file).is_err());
+        assert!(TableModel::from_model(&file).unwrap().is_none());
+    }
 }
 
 /// The first of the largest of each `k`.
@@ -798,6 +840,11 @@ fn damaged_files_of_the_others() {
     }
     let m = IsolationForest::new(5).fit(&x, &mut Rng::seed_from_u64(82));
     all.push(damage(&m.unwrap(), 83, |m| drop(m.predict(&x))));
+    let (p, y) = pictures(30, 84);
+    let p = Pictures::new(&p, [9, 11, 2]).unwrap();
+    let m = ConvClassifier::new().widths(&[3, 4]).epochs(1.0);
+    let m = m.fit(&p, &y, &mut Rng::seed_from_u64(85)).unwrap();
+    all.push(damage(&m, 86, |m| drop(m.predict(&p))));
     assert!(all.iter().all(|(read, _)| *read > 0), "{all:?}");
     assert!(all.iter().any(|(_, refused)| *refused > 0), "{all:?}");
 }

@@ -37,6 +37,7 @@ pub mod half;
 pub(crate) mod kernels;
 mod qkernel;
 pub mod quant;
+pub(crate) mod strips;
 pub(crate) mod tape;
 mod transform;
 

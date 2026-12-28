@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased: networks for pictures
+
+- `ConvClassifier` learns what is on a picture: the network of airbench94
+  (first filters that make neighbours' colours independent, blocks of two 3 × 3
+  convolutions, the largest value of each channel), whose convolutions move by
+  Muon. Batches are normalized 64 pictures at a time, convolutions go through
+  Winograd's transform and matrix units where the processor has them, and
+  training allocates nothing by the step. Batch size and epochs follow the number
+  of pictures unless set.
+- A step moves a bias or a last weight only so far. Without that limit, the first
+  steps threw the network off: small ones learned nothing on MNIST, and
+  CIFAR-10 lost two points.
+- `Export` and `Restore` take these networks too. The file's graph takes the
+  pictures as they are and answers as the model does.
+- `benches/mimir/pictures.py` trains the same network with PyTorch and
+  TensorFlow, and `examples/pictures.rs` with ferrostat.
+
+## Unreleased: boosted trees that learn less of the noise
+
+- `symmetric(true)` on both boosters gives trees whose nodes of a level all split
+  on the same question, as CatBoost's do. They are harder to fool by chance, and
+  quicker to grow, on the processor and on a GPU.
+- By default a booster now chooses: models of 50 rounds or more first try small
+  ones of each kind, with and without lines in the leaves, on up to 20,000 rows,
+  and those of which rounds times learning rate come to 20 or more take
+  symmetric trees unless free ones do clearly better. `symmetric(false)` and
+  `linear_leaves` leave out what they settle.
+- On 59 real tables (OpenML's tabular benchmark), up to 2,000 rounds with early
+  stopping err less than before on 47, by 1.4% on average for amounts and 1.2%
+  of the log loss for classes. That is 2.5% and 2.2% less than CatBoost, 4.7% and
+  2.0% less than XGBoost, and 4.1% and 1.0% less than LightGBM. The numbers that
+  the choice goes by were set on these tables.
+- On tables of 200,000 rows that are smooth but for noise, 400 rounds at a rate
+  of 0.1 err 4% to 68% less and take 40 s for all nine in place of 49 s; 100
+  rounds at 0.3 err 11% to 66% less.
+- Lines take values that are far out for what they are at the ends of the middle
+  98%, plus twice its width, so that a few of them don't tilt a line.
+- `benches/mimir/real.py` and `examples/real_tables.rs` download these tables and
+  repeat the comparison.
+
 ## Unreleased: trained models as `.mim` files
 
 - `Export` writes linear and logistic regressions, decision trees, forests,

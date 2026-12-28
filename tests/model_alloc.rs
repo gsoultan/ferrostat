@@ -306,3 +306,33 @@ fn any_table_model_answers_without_allocating() {
         settles(name, || m.answer_into(&rows, &mut out).unwrap());
     }
 }
+
+#[test]
+fn a_network_for_pictures_allocates_nothing_by_the_step_or_answer() {
+    use ferrostat::ml::{ConvClassifier, Pictures};
+    use ferrostat::random::Rng;
+    let mut r = Rng::seed_from_u64(1);
+    let x: Vec<u8> = (0..600 * 12 * 12).map(|_| r.next_u64() as u8).collect();
+    let y: Vec<usize> = (0..600)
+        .map(|_| (r.next_u64() >> 40) as usize % 3)
+        .collect();
+    let x = Pictures::new(&x, [12, 12, 1]).unwrap();
+    let fit = |epochs: f64| {
+        let m = ConvClassifier::new().widths(&[8, 20]).batch_size(200);
+        let m = m.epochs(epochs);
+        m.fit(&x, &y, &mut Rng::seed_from_u64(1)).unwrap()
+    };
+    let count = |epochs: f64| {
+        let _turn = TURN.lock().unwrap();
+        let before = ALLOCS.load(Relaxed);
+        fit(epochs);
+        ALLOCS.load(Relaxed) - before
+    };
+    // As many for 9 more steps, whatever the pool's threads need at first.
+    let more = (0..50).any(|_| count(1.0) == count(4.0));
+    assert!(more, "{} for 3 steps, {} for 12", count(1.0), count(4.0));
+
+    let m = fit(1.0);
+    let mut p = vec![0.0; 600 * 3];
+    settles("pictures", || m.predict_proba_into(&x, &mut p).unwrap());
+}
