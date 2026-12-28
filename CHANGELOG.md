@@ -9,7 +9,14 @@
   as before. The line keeps only what predicts rows it wasn't fitted on better
   than steps do, so targets that jump lose nothing. Boosters that can't have
   lines (absolute error, quantiles, monotone constraints, one tree for all
-  classes, trees grown on a GPU) train as before.
+  classes) train as before.
+- With a GPU the processor grows the first 10 trees, with lines, and the GPU
+  goes on from what they predict. It looks at pairs of features for a tree's
+  first split, and chooses the splits for the squared error on 262,144 rows. On
+  1,000,000 rows and an Apple M5 Pro the errors are 1.1 to 11 times lower than
+  before and at most 1.3 times the processor's. Amounts train in about the time
+  they took, counts and classes take about 1.4 to 1.5 times as long, and
+  training uses 3.5 times the processor time it did, for the first trees.
 - Importances count what the first line gains.
 - Lines take the values themselves where a bin is wide, as at the ends of a
   feature, not its mean. Errors with heavy noise fall by almost a half, and
@@ -18,7 +25,8 @@
   of 32, in place of 8 of three of 64. With many columns their first layers
   start with offsets far beyond the inputs. All networks hold back the same rows,
   and those that got stuck in training, and make the answers for these rows
-  worse, are left out. On smooth targets of ten columns or fewer with a few
+  worse, are left out. Fewer than 50,000 rows of three columns or fewer get 8
+  networks of four layers of 64. On smooth targets of ten columns or fewer with a few
   hundred to a few thousand rows, some errors are higher than before.
 - Classes, Poisson, Gamma and Tweedie losses with lines choose splits on 98,304
   rows unless `split_rows` says otherwise, and the squared error on 262,144.

@@ -43,6 +43,19 @@ const NODE: usize = 4;
 /// Trees after which the CPU reads those finished.
 pub(crate) const BATCH: usize = 64;
 
+/// Groups of bins a feature is cut into for a look at pairs of features, as
+/// `ml::tree::pairs` takes on the CPU.
+const CELLS: usize = 16;
+/// The most features a look pairs.
+const MOST: usize = 32;
+/// Rows a look takes from all nodes of a level.
+const SAMPLE: usize = 1 << 16;
+/// Levels that are looked at. The CPU looks at two, but the second adds little
+/// where trees are looked at one after another, and costs as much.
+const LOOKS: usize = 1;
+/// Pairs whose sums a group's shared memory holds, for each node.
+const PAIRS: usize = 4;
+
 /// The loss, as the kernels compute it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Grad {
@@ -77,6 +90,8 @@ pub(crate) struct Plan {
     pub min_child_weight: f32,
     pub min_gain: f32,
     pub learning_rate: f32,
+    /// Features that pairs are made of, first those that gained most.
+    pub order: Vec<usize>,
 }
 
 impl Plan {
@@ -98,6 +113,24 @@ impl Plan {
     /// The room of a column: the rows, and as many as fill the last run.
     pub fn stride(&self) -> usize {
         self.rows.next_multiple_of(64)
+    }
+
+    /// The features that looks pair, some for each look in turn, and how
+    /// many each takes.
+    fn lists(&self) -> (Vec<i32>, usize) {
+        let all: Vec<i32> = self.order.iter().map(|&f| int(f)).collect();
+        if all.len() <= MOST {
+            let m = all.len();
+            return (all, m);
+        }
+        let (first, rest) = all.split_at(MOST / 2);
+        let mut lists = Vec::new();
+        for turn in 0..rest.len().div_ceil(MOST / 2) {
+            lists.extend_from_slice(first);
+            let next = rest.iter().cycle().skip(turn * (MOST / 2));
+            lists.extend(next.take(MOST / 2));
+        }
+        (lists, MOST)
     }
 
     /// The room for the rows that choose the splits.
@@ -138,6 +171,10 @@ struct Kernels {
     assign: u64,
     place: u64,
     leaf: u64,
+    pair: u64,
+    lead: u64,
+    refine: u64,
+    turn: u64,
 }
 
 /// A table on a device, and the rounds so far.
@@ -182,6 +219,23 @@ pub(crate) struct Forge {
     slot: Mem,
     /// All rows' sums of each leaf.
     whole: Mem,
+    /// The features that looks at pairs take, how many a look, and how many
+    /// lists there are.
+    lists: Mem,
+    paired: usize,
+    turns: usize,
+    /// By output: how long the last fruitless looks make the next wait, how
+    /// many trees are left of it, whether this tree's looks found something,
+    /// and how many trees were looked at.
+    wait: Mem,
+    /// The places of the rows drawn that looks take, and their number.
+    picked: Mem,
+    picks: Mem,
+    /// Of each node looked at the sums of its pairs, those of its rows, and
+    /// for each cut of each feature the best that may follow.
+    grid: Mem,
+    seen: Mem,
+    leads: Mem,
     /// The finished trees that the CPU has yet to read.
     log: Mem,
     errors: Mem,
@@ -283,7 +337,8 @@ const GRAD: &str = "
 ";
 
 /// Sets the units and the rate of a tree, and clears what it adds to.
-/// Buffers: scale, count, tree, sums, whole, slot; sizes, g, h.
+/// Buffers: scale, count, tree, sums, whole, slot, number of rows looks
+/// take; sizes, g, h.
 const RATE: &str = "
 	SHARED float part[GROUP * 5];
 	float own[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -361,11 +416,13 @@ const RATE: &str = "
 		uh = uh > 0.0f ? uh : 1.0f; ug = ug > 0.0f ? ug : 1.0f;
 		o0[0] = uh; o0[1] = ug;
 		o0[2] = share; o0[3] = per; o0[4] = least;
+		o0[8] = sg;
 		o0[5] = mh > 0.0f ? mh / 262144.0f : 1.0f;
 		o0[6] = mg > 0.0f ? mg / 262144.0f : 1.0f;
 		// Statistics too uneven for integers, or not finite.
 		o0[7] = ug * sg <= 0.01f * sq && sq < 1e37f && sh < 1e37f ? 0.0f : 1.0f;
 		o1[0] = DRAWS ? 0 : @n;
+		o6[0] = 0;
 	}
 	o2[tid * 3] = -2;
 	o3[tid * 2] = 0; o3[tid * 2 + 1] = 0;
@@ -376,8 +433,8 @@ const RATE: &str = "
 	if (tid < 2) o5[2 * HEAP + tid] = tid == 0 ? 1 : 0;
 ";
 
-/// Draws rows, and rounds their statistics. Buffers: rows, count, stats;
-/// g, h, scale.
+/// Draws rows, and rounds their statistics. Buffers: rows, count, stats, the
+/// places of those that looks take and their number; g, h, scale.
 const DRAW: &str = "
 	SHARED int part[GROUP];
 	SHARED int base[1];
@@ -409,6 +466,12 @@ const DRAW: &str = "
 		o0[to + q] = int(r);
 		ROUND
 		o2[to + q] = (qg << 16) | (qh & 0xffff);
+		// Which rows a look takes depends on the row alone, for the places
+		// of the drawn differ from run to run.
+		if (unif(r, uint(@seed) + 0x3C6EF372u) < fbits(@share)) {
+			int at_ = ADDG(o4, 1);
+			if (at_ < 2 * SAMPLE) o3[at_] = to + q;
+		}
 	}
 ";
 
@@ -560,6 +623,259 @@ const PICK: &str = "
 	o0[2 * node * 3] = -1; o0[(2 * node + 1) * 3] = -1;
 	o1[4 * node] = h; o1[4 * node + 1] = g;
 	o1[4 * node + 2] = o1[2 * node] - h; o1[4 * node + 3] = o1[2 * node + 1] - g;
+";
+
+/// Helpers of the looks at pairs: a code's group, from what `by_` gives
+/// for the number of codes; the place of the `i`th row of a sample of `all`; a statistic within bounds, a
+/// leaf's score, and the best score of the groups' sums `v`, split or not.
+const LOOK: &str = "#define NEVER -1e30f
+DECL int by_(int n) { return (CELLS * (1 << 20) + n - 1) / n; }
+DECL int cell_(int c, int by) { int v = (c * by) >> 20; return v < CELLS ? v : CELLS - 1; }
+DECL uint spread_(uint i, uint all) {
+	uint runs = all / RUN, many = runs < SAMPLE / RUN ? runs : SAMPLE / RUN, k = i / RUN;
+	return (k * (runs / many) + k * (runs % many) / many) * RUN + i % RUN;
+}
+DECL uint sample_(uint all) {
+	uint n = all / RUN * RUN;
+	return n < SAMPLE ? n : SAMPLE;
+}
+DECL int within_(int g, int most) { return g > most ? most : g < -most ? -most : g; }
+DECL float part_(float h, float g, float lambda, float least) {
+	return h < least || !(h > 0.0f) ? NEVER : g * g / (h + lambda);
+}
+DECL float best_(const THREAD int* v, float uh, float ug, float lambda, float least) {
+	int th = 0, tg = 0, lh = 0, lg = 0;
+	for (int b = 0; b < CELLS; b++) { th += v[2 * b]; tg += v[2 * b + 1]; }
+	float top = part_(float(th) * uh, float(tg) * ug, lambda, least);
+	for (int b = 0; b < CELLS - 1; b++) {
+		lh += v[2 * b]; lg += v[2 * b + 1];
+		float s = part_(float(lh) * uh, float(lg) * ug, lambda, least)
+			+ part_(float(th - lh) * uh, float(tg - lg) * ug, lambda, least);
+		if (s > top) top = s;
+	}
+	return top;
+}
+";
+
+/// Adds up a sample of the rows of a level's nodes by the groups of two
+/// features, for some pairs of features. Buffers: sums, and by node the
+/// rows, their squared gradients, Hessians and gradients; codes, statistics,
+/// nodes, number of rows, waits, lists, features, scale, the places of the
+/// sample if rows were drawn and their number.
+const PAIR: &str = "
+	SHARED int h[PAIRS * LOOKS * CELLS * CELLS * 2];
+	SHARED int part[GROUP * LOOKS * 4];
+	if (i4[@c * 4 + 1] != 0) return;
+	const GLOBAL int* list = &i5[(i4[@c * 4 + 3] % @turns) * @m];
+	int nodes = 1 << @level, fs[PAIRS * 2], ns[PAIRS * 2], used = 0;
+	for (int u = int(bid) * PAIRS; u < (int(bid) + 1) * PAIRS && u < @m * (@m - 1) / 2; u++) {
+		int a = 0, rest = u;
+		while (rest >= @m - 1 - a) { rest -= @m - 1 - a; a++; }
+		fs[2 * used] = list[a]; fs[2 * used + 1] = list[a + 1 + rest];
+		used++;
+	}
+	for (int q = 0; q < 2 * used; q++) ns[q] = by_(i6[2 * fs[q]] + 1 + i6[2 * fs[q] + 1]);
+	for (uint i = tid; i < PAIRS * LOOKS * CELLS * CELLS * 2; i += GROUP) h[i] = 0;
+	SYNC;
+	// A few huge gradients would drown the rest.
+	float mean = i7[8] / float(i3[0]) / i7[1];
+	int most = 5.0f * mean < 32767.0f ? int(5.0f * mean) + 1 : 32767;
+	// Whole numbers, whose sums are the same in any order.
+	int own[LOOKS * 4];
+	for (int q = 0; q < LOOKS * 4; q++) own[q] = 0;
+#if DRAWS
+	uint many = i9[0] < 2 * SAMPLE ? uint(i9[0]) : uint(2 * SAMPLE);
+#else
+	uint many = sample_(uint(i3[0]));
+#endif
+	for (uint i = tid; i < many; i += GROUP) {
+#if DRAWS
+		uint r = uint(i8[i]);
+#else
+		uint r = spread_(i, uint(i3[0]));
+#endif
+		int nd = int(i2[uint(@at) + r]) - nodes;
+		if (nd < 0 || nd >= nodes) continue;
+		int sh = (i1[r] << 16) >> 16, sg = within_(i1[r] >> 16, most);
+		for (int u = 0; u < used; u++) {
+			int a = cell_(int(i0[uint(fs[2 * u]) * uint(@room) + r]), ns[2 * u]);
+			int b = cell_(int(i0[uint(fs[2 * u + 1]) * uint(@room) + r]), ns[2 * u + 1]);
+			int to = (((u * LOOKS + nd) * CELLS + a) * CELLS + b) * 2;
+			adds(&h[to], sh);
+			adds(&h[to + 1], sg);
+		}
+		own[nd * 4]++; own[nd * 4 + 1] += (sg * sg + SQUARE / 2) / SQUARE;
+		own[nd * 4 + 2] += sh; own[nd * 4 + 3] += sg;
+	}
+	for (int q = 0; q < LOOKS * 4; q++) part[q * GROUP + tid] = own[q];
+	SYNC;
+	for (uint s = GROUP / 2; s > 0; s >>= 1) {
+		if (tid < s) for (int q = 0; q < LOOKS * 4; q++) part[q * GROUP + tid] += part[q * GROUP + tid + s];
+		SYNC;
+	}
+	if (bid == 0 && tid < LOOKS * 4) {
+		float uh = i7[0], ug = i7[1], v = float(part[tid * GROUP]);
+		uint q = tid & 3u;
+		o1[tid] = q == 0 ? v : q == 1 ? v * float(SQUARE) * ug * ug : q == 2 ? v * uh : v * ug;
+	}
+	for (uint i = tid; i < uint(used) * LOOKS * CELLS * CELLS * 2; i += GROUP)
+		o0[bid * PAIRS * LOOKS * CELLS * CELLS * 2 + i] = h[i];
+";
+
+/// Scores a cut of a feature with the best splits that may follow it on
+/// each side. Buffers: of each side the score and the feature that follows;
+/// the pairs' sums, the nodes' rows, waits, scale, the nodes' sums.
+const LEAD: &str = "
+	int nodes = 1 << @level, cuts = CELLS - 1;
+	if (int(gid) >= nodes * @m * cuts || i2[@c * 4 + 1] != 0) return;
+	int cut = int(gid) % cuts, f = (int(gid) / cuts) % @m, nd = int(gid) / cuts / @m;
+	float uh = i3[0], ug = i3[1];
+	float share = i1[nd * 4 + 2] / (float(i4[2 * (nodes + nd)]) * uh);
+	float lambda = fbits(@lambda) * share, least = fbits(@least) * share;
+	float top[2] = {2.0f * NEVER, 2.0f * NEVER};
+	int then[2] = {0, 0};
+	for (int g = 0; g < @m; g++) {
+		if (g == f) continue;
+		int a = f < g ? f : g, b = f < g ? g : f;
+		int u = a * (2 * @m - a - 1) / 2 + b - a - 1;
+		const GLOBAL int* v = &i0[(u * LOOKS + nd) * CELLS * CELLS * 2];
+		int by = f < g ? CELLS : 1, on = f < g ? 1 : CELLS, side[2][CELLS * 2];
+		for (int e = 0; e < CELLS * 2; e++) { side[0][e] = 0; side[1][e] = 0; }
+		for (int q = 0; q < CELLS; q++) {
+			int to = q <= cut ? 0 : 1;
+			for (int e = 0; e < CELLS; e++) {
+				side[to][2 * e] += v[(q * by + e * on) * 2];
+				side[to][2 * e + 1] += v[(q * by + e * on) * 2 + 1];
+			}
+		}
+		for (int w = 0; w < 2; w++) {
+			float s = best_(side[w], uh, ug, lambda, least);
+			if (s > top[w]) { top[w] = s; then[w] = g; }
+		}
+	}
+	o0[gid * 4] = int(ubits(top[0] + top[1]));
+	o0[gid * 4 + 1] = then[0]; o0[gid * 4 + 2] = then[1];
+";
+
+/// Gives a node the split that does best with those after it, if that is
+/// clearly better than the one that does best alone. Buffers: tree, sums,
+/// waits; the cuts' scores, the nodes' rows, lists, codes, statistics,
+/// nodes, number of rows, features, scale, histograms, the places of the
+/// sample if rows were drawn and their number.
+const REFINE: &str = "
+	SHARED int h[2 * NEAR * CELLS * 2];
+	SHARED float part[GROUP];
+	SHARED int pick[4];
+	if (o2[@c * 4 + 1] != 0) return;
+	const GLOBAL int* list = &i2[(o2[@c * 4 + 3] % @turns) * @m];
+	int nd = int(bid), node = (1 << @level) + nd;
+	float uh = i8[0], ug = i8[1], share = 0.0f, lambda = 0.0f, least = 0.0f;
+	float old = 2.0f * NEVER, best = 2.0f * NEVER;
+	if (tid == 0) {
+		pick[0] = -1;
+		int f = o0[node * 3];
+		if (f >= 0 && i1[nd * 4] >= 4096.0f) {
+			share = i1[nd * 4 + 2] / (float(o1[2 * node]) * uh);
+			int now = -1, lead = -1, cut = 0;
+			const GLOBAL int* v = &i0[nd * @m * (CELLS - 1) * 4];
+			for (int u = 0; u < @m; u++) if (list[u] == f) now = u;
+			for (int u = 0; u < @m; u++) {
+				for (int q = 0; q < CELLS - 1; q++) {
+					float s = fbits(v[(u * (CELLS - 1) + q) * 4]);
+					if (u == now) old = most_(old, s);
+					else if (s > best) { best = s; lead = u; cut = q; }
+				}
+			}
+			// By more than chance gives the best of so many pairs.
+			float hh = i1[nd * 4 + 2], g = i1[nd * 4 + 3];
+			float chance = i1[nd * 4 + 1] / hh, base = g * g / (hh + fbits(@lambda) * share);
+			if (now >= 0 && lead >= 0 && old > NEVER && best - old > 10.0f * chance && best - base > 1.03f * (old - base)) {
+				int at = (lead * (CELLS - 1) + cut) * 4;
+				pick[0] = list[lead]; pick[1] = cut;
+				pick[2] = list[v[at + 1]]; pick[3] = list[v[at + 2]];
+			}
+		}
+	}
+	for (uint i = tid; i < 2 * NEAR * CELLS * 2; i += GROUP) h[i] = 0;
+	SYNC;
+	int f = pick[0], cut = pick[1];
+	if (f < 0) return;
+	share = i1[nd * 4 + 2] / (float(o1[2 * node]) * uh);
+	lambda = fbits(@lambda) * share; least = fbits(@least) * share;
+	// The bins of the groups on both sides of the cut, one by one; those
+	// before and after together.
+	int n = i7[2 * f] + 1 + i7[2 * f + 1], low = (cut * n + CELLS - 1) / CELLS;
+	int then[2] = {pick[2], pick[3]};
+	int ns[2] = {by_(i7[2 * then[0]] + 1 + i7[2 * then[0] + 1]), by_(i7[2 * then[1]] + 1 + i7[2 * then[1] + 1])};
+	float mean = i8[8] / float(i6[0]) / ug;
+	int most = 5.0f * mean < 32767.0f ? int(5.0f * mean) + 1 : 32767;
+#if DRAWS
+	uint many = i11[0] < 2 * SAMPLE ? uint(i11[0]) : uint(2 * SAMPLE);
+#else
+	uint many = sample_(uint(i6[0]));
+#endif
+	for (uint i = tid; i < many; i += GROUP) {
+#if DRAWS
+		uint r = uint(i10[i]);
+#else
+		uint r = spread_(i, uint(i6[0]));
+#endif
+		if (int(i5[uint(@at) + r]) != node) continue;
+		int sh = (i4[r] << 16) >> 16, sg = within_(i4[r] >> 16, most);
+		int a = int(i3[uint(f) * uint(@room) + r]) - low + 1;
+		a = a < 0 ? 0 : a < NEAR ? a : NEAR - 1;
+		for (int e = 0; e < 2; e++) {
+			int b = cell_(int(i3[uint(then[e]) * uint(@room) + r]), ns[e]);
+			adds(&h[((e * NEAR + a) * CELLS + b) * 2], sh);
+			adds(&h[((e * NEAR + a) * CELLS + b) * 2 + 1], sg);
+		}
+	}
+	SYNC;
+	int bin = low - 1 + int(tid);
+	part[tid] = 2.0f * NEVER;
+	if (tid < NEAR - 1 && bin >= 0 && bin < n - 1) {
+		float top[2] = {NEVER, NEVER};
+		for (int e = 0; e < 2; e++) {
+			int side[2][CELLS * 2];
+			for (int q = 0; q < CELLS * 2; q++) { side[0][q] = 0; side[1][q] = 0; }
+			for (int a = 0; a < NEAR; a++)
+				for (int q = 0; q < CELLS * 2; q++) side[a <= int(tid) ? 0 : 1][q] += h[(e * NEAR + a) * CELLS * 2 + q];
+			for (int w = 0; w < 2; w++) top[w] = most_(top[w], best_(side[w], uh, ug, lambda, least));
+		}
+		part[tid] = top[0] + top[1];
+	}
+	SYNC;
+	if (tid != 0) return;
+	int to = -1;
+	float score = NEVER;
+	for (int q = 0; q < NEAR - 1; q++) if (part[q] > score) { score = part[q]; to = q; }
+	if (to < 0) return;
+	bin = low - 1 + to;
+	const GLOBAL int* v = &i9[(node * @d + f) * SLOTS * 2];
+	int lh = 0, lg = 0, th = o1[2 * node], tg = o1[2 * node + 1];
+	for (int b = 0; b <= bin; b++) { lh += v[2 * b]; lg += v[2 * b + 1]; }
+	float hl = float(lh) * uh, hr = float(th - lh) * uh, min_ = fbits(@least);
+	if (!(hl > 0.0f && hr > 0.0f && hl >= min_ && hr >= min_)) return;
+	float la = fbits(@lambda), al = fbits(@alpha), de = fbits(@delta);
+	// Alone it may gain nothing; the feature counts for what it adds.
+	float own = score_(hl, float(lg) * ug, la, al, de) + score_(hr, float(tg - lg) * ug, la, al, de)
+		- score_(float(th) * uh, float(tg) * ug, la, al, de);
+	o0[node * 3] = f; o0[node * 3 + 1] = 2 * bin;
+	o0[node * 3 + 2] = int(ubits(most_(own, (best - old) / share)));
+	o1[4 * node] = lh; o1[4 * node + 1] = lg;
+	o1[4 * node + 2] = th - lh; o1[4 * node + 3] = tg - lg;
+	o2[@c * 4 + 2] = 1;
+";
+
+/// Notes whether the looks changed the tree, and so when to look again.
+/// Buffers: waits.
+const TURN: &str = "
+	if (tid != 0) return;
+	GLOBAL int* w = &o0[@c * 4];
+	if (w[1] > 0) { w[1]--; return; }
+	int next = 2 * w[0];
+	w[0] = w[2] != 0 ? 0 : next < 1 ? 1 : next > 8 ? 8 : next;
+	w[1] = w[0]; w[2] = 0; w[3]++;
 ";
 
 /// Which child of a split a row of code `c` goes to.
@@ -727,14 +1043,20 @@ fn source(d: Dialect, plan: &Plan, t: &Text<'_>) -> String {
     } else {
         TREE_CUDA
     };
+    let look = &LOOK.replace(
+        "THREAD ",
+        if d.lang == Lang::Metal { "thread " } else { "" },
+    );
     let consts = format!(
         "#define GROUP {GROUP}\n#define HEAP {HEAP}\n#define SLOTS {SLOTS}\n#define PASS {PASS}\n\
-         #define RUN {RUN}\n#define SPAN {SPAN}\n#define OUTPUTS {}\n#define DRAWS {}\n",
+         #define RUN {RUN}\n#define SPAN {SPAN}\n#define CELLS {CELLS}\n#define SAMPLE {SAMPLE}\n\
+         #define SQUARE 32768\n#define LOOKS {LOOKS}\n#define PAIRS {PAIRS}\n#define NEAR (2 * SLOTS / CELLS + 3)\n\
+         #define OUTPUTS {}\n#define DRAWS {}\n",
         plan.outputs,
         u8::from(plan.draw.is_some()),
     );
     d.source(
-        &[&consts, add, HELP, SIDE],
+        &[&consts, add, HELP, SIDE, look],
         t.outs,
         t.ins,
         t.params.len(),
@@ -789,14 +1111,14 @@ impl Kernels {
         Ok(Self {
             grad: make(&[F, F, F, F], &[F, B, F], &["n", "stride"], GRAD)?,
             rate: make(
-                &[F, I, I, I, I, I],
+                &[F, I, I, I, I, I, I],
                 &[F, F, F],
                 &["groups", "outputs", "c", "n", "want", "stride", "room"],
                 RATE,
             )?,
             draw: if draws {
-                let p = ["c", "n", "stride", "seed", "room"];
-                make(&[I, I, I], &[F, F, F], &p, DRAW)?
+                let p = ["c", "n", "stride", "seed", "room", "share"];
+                make(&[I, I, I, I, I], &[F, F, F], &p, DRAW)?
             } else {
                 make(&[I, B], &[F, F, F], &["c", "n", "stride", "seed"], TAKE)?
             },
@@ -828,6 +1150,28 @@ impl Kernels {
                 &["c", "tree", "lambda", "alpha", "cap", "eta"],
                 LEAF,
             )?,
+            pair: make(
+                &[I, F],
+                &[B, I, B, I, I, I, I, F, I, I],
+                &["level", "c", "m", "turns", "room", "at"],
+                PAIR,
+            )?,
+            lead: make(
+                &[I],
+                &[I, F, I, F, I],
+                &["level", "c", "m", "lambda", "least"],
+                LEAD,
+            )?,
+            refine: make(
+                &[I, I, I],
+                &[I, F, I, B, I, B, I, I, F, I, I, I],
+                &[
+                    "level", "c", "m", "turns", "room", "at", "d", "lambda", "alpha", "delta",
+                    "least",
+                ],
+                REFINE,
+            )?,
+            turn: make(&[I], &[], &["c"], TURN)?,
         })
     }
 }
@@ -840,16 +1184,17 @@ fn words(bytes: usize) -> usize {
 impl Forge {
     /// Brings a table to a device. `codes` are by column, `cuts` has each
     /// feature's number of cuts and whether values are missing, whose code
-    /// is one past the last bin. The scores start at `base`.
+    /// is one past the last bin. `start` has the rows' scores so far, output by
+    /// output.
     pub fn new(
         device: Device,
         plan: &Plan,
         codes: &[u8],
         cuts: &[(usize, bool)],
         y: &[f32],
-        base: &[f32],
+        start: &[f32],
     ) -> Result<Self> {
-        Self::over(&opened(device)?, plan, codes, cuts, y, base)
+        Self::over(&opened(device)?, plan, codes, cuts, y, start)
     }
 
     pub(super) fn over(
@@ -858,14 +1203,15 @@ impl Forge {
         codes: &[u8],
         cuts: &[(usize, bool)],
         y: &[f32],
-        base: &[f32],
+        start: &[f32],
     ) -> Result<Self> {
         let (n, d, k) = (plan.rows, plan.features, plan.outputs);
         if !plan.fits()
             || codes.len() != n * d
             || cuts.len() != d
             || y.len() != n
-            || base.len() != k
+            || start.len() != n * k
+            || plan.order.iter().any(|&f| f >= d)
         {
             return Err(StatError::InvalidParameter("a table of another shape"));
         }
@@ -896,14 +1242,25 @@ impl Forge {
         let mut targets = new(stride)?;
         targets.host_mut(n)?.copy_from_slice(y);
         let mut score = new(stride * k)?;
-        for (s, &b) in score.host_mut(stride * k)?.chunks_mut(stride).zip(base) {
-            s.fill(b);
+        for (s, from) in (score.host_mut(stride * k)?.chunks_mut(stride)).zip(start.chunks(n)) {
+            let (s, rest) = s.split_at_mut(n);
+            s.copy_from_slice(from);
+            rest.fill(0.0);
         }
         // No tree yet: every row at a leaf worth nothing.
         let mut place = new(words(stride) * k)?;
         place.host_mut(words(stride) * k)?.fill(0.0);
         let mut value = new(HEAP * k)?;
         value.host_mut(HEAP * k)?.fill(0.0);
+        let (table, paired) = plan.lists();
+        let mut lists = new(table.len())?;
+        if !table.is_empty() {
+            lists.write(&ints(&table))?;
+        }
+        let mut wait = new(k * 4)?;
+        wait.write(&vec![0; k * 16])?;
+        // Room for the pairs of the groups, the last one's too.
+        let pairs = (paired * paired.saturating_sub(1) / 2).next_multiple_of(PAIRS);
         let draws = |words: usize| new(if plan.draw.is_some() { words } else { 1 });
         let mut errors = new(1)?;
         errors.write(&[0; 4])?;
@@ -924,7 +1281,16 @@ impl Forge {
             place,
             value,
             sizes: new(n.div_ceil(SPAN) * k * 5)?,
-            scale: new(8)?,
+            scale: new(9)?,
+            turns: table.len() / paired.max(1),
+            lists,
+            paired,
+            wait,
+            picked: draws(2 * SAMPLE)?,
+            picks: new(1)?,
+            grid: new(pairs * LOOKS * CELLS * CELLS * 2)?,
+            seen: new(LOOKS * 4)?,
+            leads: new(LOOKS * paired * (CELLS - 1) * 4)?,
             rows: draws(room)?,
             count: new(1)?,
             drawn: draws(words(room) * d)?,
@@ -995,6 +1361,7 @@ impl Forge {
                 self.sums.written(),
                 self.whole.written(),
                 self.slot.written(),
+                self.picks.written(),
                 self.sizes.device()?,
                 self.g.device()?,
                 self.h.device()?,
@@ -1014,8 +1381,20 @@ impl Forge {
         // Where the nodes of this tree's rows start.
         let (codes, node, at) = if draws {
             let (rows, count) = (self.rows.written(), self.count.written());
-            let bufs = [rows, count, self.stats.written(), g, h, scale];
-            let params = [out, n, stride, seed, int(room)];
+            let (picked, picks) = (self.picked.written(), self.picks.written());
+            let bufs = [
+                rows,
+                count,
+                self.stats.written(),
+                picked,
+                picks,
+                g,
+                h,
+                scale,
+            ];
+            // The share of the rows drawn that looks take.
+            let share = SAMPLE as f32 / p.draw.unwrap_or(1).max(SAMPLE) as f32;
+            let params = [out, n, stride, seed, int(room), bits(share)];
             launch(dev, k.draw, int(over).unsigned_abs(), &bufs, &params, err)?;
             let (codes, node) = (self.drawn.written(), self.node.written());
             let bufs = [codes, node, self.codes.device()?, rows, count];
@@ -1031,6 +1410,7 @@ impl Forge {
         };
         let (stats, count) = (self.stats.device()?, self.count.device()?);
         let hist = self.hist.written();
+        let (picked, picks) = (self.picked.device()?, self.picks.device()?);
         let (feats, best) = (self.feats.device()?, self.best.written());
         let (tree, sums, slot) = (
             self.tree.written(),
@@ -1048,6 +1428,8 @@ impl Forge {
         )?;
         let tiles = room.div_ceil(TILE);
         let tile = room.div_ceil(tiles).next_multiple_of(SPAN);
+        // Only two splits and more need a look, and rows enough for it.
+        let looked = self.paired > 1 && p.depth > 1 && p.rows >= 4096;
         for level in 0..p.depth {
             let slots = (1usize << level).div_ceil(2);
             let passes = slots.div_ceil(PASS);
@@ -1090,6 +1472,45 @@ impl Forge {
                 &params,
                 err,
             )?;
+            if looked && level < LOOKS && level + 1 < p.depth {
+                let (grid, seen, leads) = (
+                    self.grid.written(),
+                    self.seen.written(),
+                    self.leads.written(),
+                );
+                let wait = self.wait.written_from()?;
+                let lists = self.lists.device()?;
+                let (m, turns) = (self.paired, int(self.turns));
+                let bufs = [
+                    grid, seen, codes, stats, node, count, wait, lists, feats, scale, picked, picks,
+                ];
+                let params = [l, out, int(m), turns, int(room), int(at)];
+                let all = int((m * (m - 1) / 2).div_ceil(PAIRS)).unsigned_abs();
+                launch(dev, k.pair, all, &bufs, &params, err)?;
+                let bufs = [leads, grid, seen, wait, scale, sums];
+                let least = bits(p.min_child_weight);
+                let params = [l, out, int(m), crit[0], least];
+                let all = groups((m * (CELLS - 1)) << level);
+                launch(dev, k.lead, all, &bufs, &params, err)?;
+                let bufs = [
+                    tree, sums, wait, leads, seen, lists, codes, stats, node, count, feats, scale,
+                    hist, picked, picks,
+                ];
+                let params = [
+                    l,
+                    out,
+                    int(m),
+                    turns,
+                    int(room),
+                    int(at),
+                    int(d),
+                    crit[0],
+                    crit[1],
+                    crit[2],
+                    least,
+                ];
+                launch(dev, k.refine, 1 << level, &bufs, &params, err)?;
+            }
             // The rows drawn stay above the leaves; all rows end there.
             if !draws || level + 1 < p.depth {
                 let bufs = [node, slot, codes, tree, feats, count];
@@ -1099,6 +1520,9 @@ impl Forge {
             if level + 1 < p.depth {
                 launch(dev, k.assign, 1, &[slot, tree], &[l + 1], err)?;
             }
+        }
+        if looked {
+            launch(dev, k.turn, 1, &[self.wait.written_from()?], &[out], err)?;
         }
         let whole = self.whole.written();
         if draws {
@@ -1243,6 +1667,8 @@ mod tests {
                 min_child_weight: 1.0,
                 min_gain: 0.0,
                 learning_rate: 0.5,
+                // Without looks each split is the best alone.
+                order: Vec::new(),
             },
             codes,
             cuts,
@@ -1251,8 +1677,8 @@ mod tests {
 
     impl Table {
         fn forge(&self, dev: &Arc<dyn Driver>) -> Forge {
-            let base = vec![0.0; self.plan.outputs];
-            Forge::over(dev, &self.plan, &self.codes, &self.cuts, &self.y, &base).unwrap()
+            let start = vec![0.0; self.plan.outputs * self.plan.rows];
+            Forge::over(dev, &self.plan, &self.codes, &self.cuts, &self.y, &start).unwrap()
         }
 
         fn leaf(&self, t: &[Grown], i: usize) -> (usize, f32) {
@@ -1482,6 +1908,80 @@ mod tests {
         }
     }
 
+    /// Features 0 and 4 only flip each other's effect, which no split shows
+    /// alone.
+    #[test]
+    fn pairs_are_found_that_no_single_split_shows() {
+        for (name, dev) in devices() {
+            for draw in [None, Some(20_000)] {
+                let mut t = table(60_000, Grad::Squared, 1);
+                (t.plan.draw, t.plan.learning_rate) = (draw, 0.9);
+                t.plan.order = (0..5).collect();
+                let at = |f: usize, i: usize| t.codes[f * 60_000 + i];
+                t.y = (0..60_000)
+                    .map(|i| {
+                        let flip = (at(0, i) < 128) == (at(4, i) < 31);
+                        let sign = if flip { 1.0 } else { -1.0 };
+                        sign + f32::from(at(1, i)) * 0.005
+                    })
+                    .collect();
+                let grow = |t: &Table| {
+                    let mut trees = Vec::new();
+                    let mut forge = t.forge(dev);
+                    (0..4).for_each(|s| forge.round(s).unwrap());
+                    assert!(forge.take(|g| trees.push(g.to_vec())).unwrap());
+                    trees
+                };
+                let trees = grow(&t);
+                let Grown::Split { feature, bin, .. } = trees[0][1] else {
+                    panic!("no split");
+                };
+                let want = if feature == 0 { 127 } else { 30 };
+                assert!([0, 4].contains(&feature), "{name}: feature {feature}");
+                assert_eq!(bin, want, "{name}: feature {feature}");
+                // The next level takes the other, by itself.
+                for p in [2, 3] {
+                    let Grown::Split { feature: next, .. } = trees[0][p] else {
+                        panic!("no split");
+                    };
+                    assert_eq!(next, 4 - feature, "{name}");
+                }
+                let off = |trees: &[Vec<Grown>]| {
+                    let e = (0..60_000).map(|i| {
+                        let f: f32 = trees.iter().map(|g| t.leaf(g, i).1).sum();
+                        f64::from(f - t.y[i]).powi(2)
+                    });
+                    e.sum::<f64>() / 60_000.0
+                };
+                assert!(off(&trees) < 0.02, "{name}: {}", off(&trees));
+                // Without a look the trees see next to nothing.
+                let mut alone = table(60_000, Grad::Squared, 1);
+                (alone.y, alone.plan) = (t.y.clone(), t.plan.clone());
+                alone.plan.order.clear();
+                let (alone, with) = (off(&grow(&alone)), off(&trees));
+                assert!(alone > 5.0 * with, "{name}: {alone}, not {with}");
+            }
+        }
+    }
+
+    /// Of many features each look takes those that gained most, and the
+    /// others in turn.
+    #[test]
+    fn looks_take_other_features_in_turn() {
+        let mut p = table(5_000, Grad::Squared, 1).plan;
+        p.order = (0..70).rev().collect();
+        let (lists, m) = p.lists();
+        assert_eq!((m, lists.len()), (MOST, 4 * MOST));
+        let mut seen = [0; 70];
+        for l in lists.chunks_exact(m) {
+            assert_eq!(l[..2], [69, 68]);
+            l.iter().for_each(|&f| seen[f as usize] += 1);
+        }
+        assert!(seen.iter().all(|&s| s > 0) && seen[54..].iter().all(|&s| s == 4));
+        p.order.truncate(3);
+        assert_eq!(p.lists(), (vec![69, 68, 67], 3));
+    }
+
     #[test]
     fn plans_that_do_not_fit_are_errors() {
         let mut t = table(5_000, Grad::Squared, 1);
@@ -1493,8 +1993,8 @@ mod tests {
         (t.plan.depth, t.plan.features) = (6, 1 << 24);
         assert!(!t.plan.fits());
         for (_, dev) in devices() {
-            let base = [0.0];
-            assert!(Forge::over(dev, &t.plan, &t.codes, &t.cuts, &t.y, &base).is_err());
+            let start = vec![0.0; t.plan.rows];
+            assert!(Forge::over(dev, &t.plan, &t.codes, &t.cuts, &t.y, &start).is_err());
         }
     }
 }

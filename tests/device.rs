@@ -80,6 +80,15 @@ fn boosters(d: Device) {
         assert!((a - b).abs() < 0.03, "importance {a}, not {b}");
     }
 
+    // As it comes, the CPU gives the first trees lines and the device goes on.
+    let first = GradientBoostingRegressor::new(30).device(d);
+    let on = first.clone().fit(&x, &y, &mut rng()).unwrap();
+    assert_eq!(on, first.clone().fit(&x, &y, &mut rng()).unwrap());
+    assert!(rmse(&on) < rmse(&cpu), "{} {}", rmse(&on), rmse(&cpu));
+    assert_eq!(on.n_rounds(), 30);
+    let all = GradientBoostingRegressor::new(30).fit(&x, &y, &mut rng());
+    near(rmse(&on), rmse(&all.unwrap()), "after lines");
+
     let up: Vec<f64> = y.iter().map(|v| v.abs() + 0.1).collect();
     let up_t: Vec<f64> = yt.iter().map(|v| v.abs() + 0.1).collect();
     for loss in [Loss::Poisson, Loss::Gamma, Loss::Tweedie(1.4)] {
@@ -105,7 +114,17 @@ fn boosters(d: Device) {
             let m = m.fit(&x, &c, &mut rng()).unwrap();
             wrong(&m.predict(&xt).unwrap(), &ct)
         };
-        near(fit(m.clone().device(d)), fit(m), &format!("{k} classes"));
+        near(
+            fit(m.clone().device(d)),
+            fit(m.clone()),
+            &format!("{k} classes"),
+        );
+        let m = GradientBoostingClassifier::new(20).split_rows(16_384);
+        near(
+            fit(m.clone().device(d)),
+            fit(m),
+            &format!("{k} classes after lines"),
+        );
     }
 
     // A rare class, whose leaves the cap keeps short.

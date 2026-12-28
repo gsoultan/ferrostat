@@ -18,8 +18,11 @@ pub(super) struct Task<'a> {
     pub device: Device,
     pub bins: &'a Bins,
     pub y: &'a [f64],
-    /// Each output's first raw score.
-    pub base: &'a [f64],
+    /// How many outputs.
+    pub k: usize,
+    /// What squared errors' targets and scores are taken from, so that
+    /// `f32`s hold them as well as can be; 0 for other losses.
+    pub from: f64,
     pub obj: Obj,
     pub depth: usize,
     /// About how many rows choose a tree's splits, if not all.
@@ -33,12 +36,14 @@ pub(super) struct Task<'a> {
     pub learning_rate: f64,
 }
 
-/// Trees by round, and each feature's gain.
-type Grove = (Vec<Tree>, Vec<f64>);
-
 impl Task<'_> {
+    /// Whether a device can grow it.
+    pub fn fits(&self) -> bool {
+        self.plan(&[]).is_some()
+    }
+
     /// What the device is to grow, if it can.
-    fn plan(&self) -> Option<TreePlan> {
+    fn plan(&self, importance: &[f64]) -> Option<TreePlan> {
         let grad = match self.obj {
             Obj::Squared => Grad::Squared,
             Obj::Logistic(w) => Grad::Logistic(w as f32),
@@ -49,10 +54,14 @@ impl Task<'_> {
             Obj::Softmax(_) | Obj::Quantile(_) => return None,
         };
         let [lambda, alpha, max_delta, min_child_weight] = self.crit.map(|v| v as f32);
+        let varies = |&f: &usize| !self.bins.cuts[f].is_empty() || self.bins.kinds.missing[f];
+        let mut order: Vec<usize> = (0..self.bins.d).filter(varies).collect();
+        let gain = |f: usize| importance.get(f).copied().unwrap_or(0.0);
+        order.sort_by(|&a, &b| gain(b).total_cmp(&gain(a)));
         let plan = TreePlan {
             rows: self.bins.n,
             features: self.bins.d,
-            outputs: self.base.len(),
+            outputs: self.k,
             depth: self.depth,
             grad,
             draw: self.draw,
@@ -63,48 +72,38 @@ impl Task<'_> {
             min_child_weight,
             min_gain: self.min_gain as f32,
             learning_rate: self.learning_rate as f32,
+            order,
         };
         (self.depth <= MAX_DEPTH && plan.fits()).then_some(plan)
     }
 
-    /// Grows up to `rounds` rounds. `stops` sees each round's trees, right
-    /// after they are grown if it is `eager`, and may end them. `None` says
-    /// that the CPU has to grow them, for the settings (as when they are not
-    /// `simple`) or the statistics' sizes.
+    /// Grows up to `rounds` rounds on from the scores `start`, less `from`
+    /// and output by output, and adds the features' gains to `importance`.
+    /// `stops` sees each round's trees, right after they are grown if it is
+    /// `eager`, and may end them. `None` says that the CPU has to grow them,
+    /// for the settings or the statistics' sizes.
     pub fn grow(
         &self,
-        simple: bool,
+        start: &[f32],
         rounds: usize,
         eager: bool,
+        importance: &mut [f64],
         mut stops: impl FnMut(usize, &[Tree]) -> Result<bool>,
-    ) -> Result<Option<Grove>> {
-        let Some(plan) = self.plan().filter(|_| simple) else {
-            // Settings that the CPU takes should not hide a missing device.
-            self.device.check()?;
+    ) -> Result<Option<Vec<Tree>>> {
+        let Some(plan) = self.plan(importance) else {
             return Ok(None);
         };
-        let (n, d, k) = (self.bins.n, self.bins.d, self.base.len());
-        // Squared errors' targets are taken from the first score, so that
-        // `f32`s hold them as well as can be.
-        let squared = matches!(self.obj, Obj::Squared);
+        let (n, k) = (self.bins.n, self.k);
         let mut y = try_vec(n, 0.0f32)?;
-        let mut base = try_vec(k, 0.0f32)?;
-        let from = if squared { self.base[0] } else { 0.0 };
         for (o, v) in y.iter_mut().zip(self.y) {
-            *o = (v - from) as f32;
-        }
-        if !squared {
-            for (o, &v) in base.iter_mut().zip(self.base) {
-                *o = v as f32;
-            }
+            *o = (v - self.from) as f32;
         }
         let cuts: Vec<(usize, bool)> = (self.bins.cuts.iter())
             .zip(&self.bins.kinds.missing)
             .map(|(c, &m)| (c.len(), m))
             .collect();
-        let mut forge = Forge::new(self.device, &plan, &self.bins.cols, &cuts, &y, &base)?;
+        let mut forge = Forge::new(self.device, &plan, &self.bins.cols, &cuts, &y, start)?;
         let mut trees: Vec<Tree> = Vec::new();
-        let mut importance = try_vec(d, 0.0)?;
         // Rounds asked for at a time.
         let ahead = if eager { 1 } else { (BATCH / k).max(1) };
         let mut asked = 0;
@@ -118,16 +117,16 @@ impl Task<'_> {
             trees
                 .try_reserve((asked - first) * k)
                 .map_err(|_| TOO_LARGE)?;
-            if !forge.take(|nodes| trees.push(self.tree(nodes, &mut importance)))? {
+            if !forge.take(|nodes| trees.push(self.tree(nodes, importance)))? {
                 return Ok(None);
             }
             for r in first..asked {
                 if stops(r, &trees[r * k..(r + 1) * k])? {
-                    return Ok(Some((trees, importance)));
+                    return Ok(Some(trees));
                 }
             }
         }
-        Ok(Some((trees, importance)))
+        Ok(Some(trees))
     }
 
     /// The tree of nodes numbered as in a heap.
