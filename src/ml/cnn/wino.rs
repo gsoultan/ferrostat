@@ -17,11 +17,12 @@
 //! The weights at the points come in strips of output channels, as wide as the
 //! CPU's kernels, and once more in strips of input channels for the way back.
 
-use super::direct;
+use super::{direct, tiled};
 use crate::error::Result;
 use crate::ml::tree::simd::fused;
-use crate::ml::try_vec;
+use crate::tensor::aligned::Aligned;
 use crate::tensor::strips::{height, times, width, Lie};
+use crate::tensor::tiles;
 
 /// Outputs of a tile along a side, and inputs that it reads.
 const OUT: usize = 4;
@@ -46,6 +47,31 @@ const STEPS: usize = 84;
 /// The most groups that hold them.
 const MOST: usize = 64;
 
+/// How a convolution is computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Way {
+    /// As it is defined, see [`direct`].
+    Direct,
+    /// By this module's transforms.
+    Points,
+    /// On the processor's matrix units, see [`tiled`].
+    Tiles,
+    /// The same with every number as the sum of two halves, which is nearly as
+    /// exact as the others. There is no way back.
+    Fine,
+}
+
+impl Way {
+    /// The faster one that keeps to whole `f32`s.
+    pub fn whole(inp: usize) -> Self {
+        if inp <= FEW {
+            Self::Direct
+        } else {
+            Self::Points
+        }
+    }
+}
+
 /// The size of a convolution whose output is as large as its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Shape {
@@ -56,9 +82,27 @@ pub(super) struct Shape {
     pub out: usize,
     /// Whether the output is the largest of each 2×2 square.
     pub pool: bool,
+    pub way: Way,
 }
 
 impl Shape {
+    /// With the fastest way that this processor has.
+    pub fn new([h, w]: [usize; 2], [inp, out]: [usize; 2], pool: bool) -> Self {
+        let way = if tiles::have() {
+            Way::Tiles
+        } else {
+            Way::whole(inp)
+        };
+        Self {
+            h,
+            w,
+            inp,
+            out,
+            pool,
+            way,
+        }
+    }
+
     pub fn weights(&self) -> usize {
         TAPS * self.inp * self.out
     }
@@ -91,19 +135,23 @@ impl Shape {
         [self.inp, self.out].map(|n| n.next_multiple_of(width()))
     }
 
-    /// Whether the windows are better multiplied as they are.
-    fn few(&self) -> bool {
-        self.inp <= FEW
-    }
-
     /// Numbers that [`transform`] writes: the weights at the points, and those
     /// turned around.
     pub fn points(&self) -> [usize; 2] {
-        if self.few() {
-            return direct::points(self);
-        }
         let [a, b] = self.strips();
-        [POINTS * self.inp * b, POINTS * self.out * a]
+        match self.way {
+            Way::Direct => direct::points(self),
+            Way::Points => [POINTS * self.inp * b, POINTS * self.out * a],
+            Way::Tiles | Way::Fine => tiled::points(self),
+        }
+    }
+
+    /// Numbers of the gradient that [`backward`] writes for [`gather`].
+    pub fn slopes(&self) -> usize {
+        match self.way {
+            Way::Tiles => tiled::slopes(self),
+            _ => self.points()[0],
+        }
     }
 
     /// Tiles of a group, and groups that go through at once.
@@ -123,18 +171,20 @@ impl Shape {
 /// Memory for passes of some shapes.
 #[derive(Default)]
 pub(super) struct Room {
-    pub xw: Vec<f32>,
-    pub yw: Vec<f32>,
+    pub xw: Aligned,
+    pub yw: Aligned,
     /// A group's outputs before they are pooled.
-    pub full: Vec<f32>,
+    pub full: Aligned,
 }
 
 impl Room {
     /// For passes of up to `n` pictures.
     pub fn new(shapes: &[Shape], n: usize) -> Result<Self> {
         let of = |s: &Shape| {
-            if s.few() {
-                return direct::room(s);
+            match s.way {
+                Way::Direct => return direct::room(s),
+                Way::Tiles | Way::Fine => return tiled::room(s, n),
+                Way::Points => {}
             }
             let ([tiles, groups], [a, b]) = (s.groups(n), s.strips());
             let all = POINTS * tiles * groups;
@@ -142,9 +192,9 @@ impl Room {
         };
         let most = |i: usize| shapes.iter().map(|s| of(s)[i]).max().unwrap_or(0);
         Ok(Self {
-            xw: try_vec(most(0), 0.0)?,
-            yw: try_vec(most(1), 0.0)?,
-            full: try_vec(most(2), 0.0)?,
+            xw: Aligned::zeros(most(0))?,
+            yw: Aligned::zeros(most(1))?,
+            full: Aligned::zeros(most(2))?,
         })
     }
 }
@@ -281,8 +331,10 @@ fn unweigh(x: [V; 6]) -> [V; 3] {
 /// Writes the weights, `[tap, in, out]`, at the points: `[point, strip, in,
 /// out]`, then `[point, strip, out, in]`, the last of each the ones of a strip.
 pub(super) fn transform(s: &Shape, w: &[f32], ww: &mut [f32]) {
-    if s.few() {
-        return direct::transform(s, w, ww);
+    match s.way {
+        Way::Direct => return direct::transform(s, w, ww),
+        Way::Tiles | Way::Fine => return tiled::transform(s, w, ww),
+        Way::Points => {}
     }
     let Shape { inp, out, .. } = *s;
     let (n, wide, [a, b]) = (inp * out, width(), s.strips());
@@ -322,8 +374,10 @@ pub(super) fn transform(s: &Shape, w: &[f32], ww: &mut [f32]) {
 /// Adds the gradient by the weights at the points, laid out as [`transform`]
 /// does, to that by the weights.
 pub(super) fn gather(s: &Shape, gw: &[f32], g: &mut [f32]) {
-    if s.few() {
-        return direct::gather(s, gw, g);
+    match s.way {
+        Way::Direct => return direct::gather(s, gw, g),
+        Way::Tiles | Way::Fine => return tiled::gather(s, gw, g),
+        Way::Points => {}
     }
     let Shape { inp, out, .. } = *s;
     let (wide, b) = (width(), s.strips()[1]);
@@ -630,8 +684,10 @@ pub(super) fn forward(
     at: &mut [u8],
     room: &mut Room,
 ) {
-    if s.few() {
-        return direct::forward(s, ww, x, y, at, room);
+    match s.way {
+        Way::Direct => return direct::forward(s, ww, x, y, at, room),
+        Way::Tiles | Way::Fine => return tiled::forward(s, n, ww, x, y, at, room),
+        Way::Points => {}
     }
     let (wide, inp, [a, b]) = (width(), s.inp, s.strips());
     passes(s, n, |few, tiles| {
@@ -676,8 +732,10 @@ pub(super) fn backward(
     mut dx: Option<&mut [f32]>,
     room: &mut Room,
 ) {
-    if s.few() {
-        return direct::backward(s, ww, x, dy, at, gw, dx, room);
+    match s.way {
+        Way::Direct => return direct::backward(s, ww, x, dy, at, gw, dx, room),
+        Way::Tiles | Way::Fine => return tiled::backward(s, n, ww, x, dy, at, gw, dx, room),
+        Way::Points => {}
     }
     let (wide, inp, out, [a, b]) = (width(), s.inp, s.out, s.strips());
     let back = &ww[POINTS * inp * b..];
@@ -730,8 +788,11 @@ mod tests {
     use super::*;
     use crate::random::Rng;
 
+    /// Numbers that 16 bits hold as they are.
     fn some(n: usize, rng: &mut Rng) -> Vec<f32> {
-        (0..n).map(|_| rng.standard_normal() as f32).collect()
+        (0..n)
+            .map(|_| (rng.standard_normal() as f32 * 16.0).round() / 16.0)
+            .collect()
     }
 
     /// The convolution as it is defined, not pooled.
@@ -758,16 +819,31 @@ mod tests {
 
     #[test]
     fn is_the_convolution_and_its_gradients_are_adjoint() {
+        is_right(Way::Direct);
+        is_right(Way::Points);
+        if tiles::have() {
+            is_right(Way::Tiles);
+            is_right(Way::Fine);
+        }
+    }
+
+    fn is_right(way: Way) {
         let mut rng = Rng::seed_from_u64(1);
-        for (h, w, inp, out, pool) in [
-            (8, 8, 16, 32, false),
-            (7, 9, 24, 17, false),
-            (1, 3, 3, 5, false),
-            (15, 15, 20, 64, true),
-            (31, 30, 8, 16, true),
-            (2, 5, 1, 1, true),
-            (15, 16, 8, 64, true),
-            (16, 7, 12, 40, false),
+        for (n, h, w, inp, out, pool) in [
+            (3, 8, 8, 16, 32, false),
+            (3, 7, 9, 24, 17, false),
+            (3, 1, 3, 3, 5, false),
+            (3, 15, 15, 20, 64, true),
+            (3, 31, 30, 8, 16, true),
+            (3, 31, 31, 24, 64, true),
+            (3, 3, 3, 70, 33, false),
+            (3, 2, 5, 1, 1, true),
+            (3, 15, 16, 8, 64, true),
+            (3, 16, 7, 12, 40, false),
+            // More than one group on the matrix units.
+            (40, 13, 13, 24, 33, true),
+            (20, 27, 27, 9, 64, true),
+            (64, 6, 6, 40, 128, false),
         ] {
             let s = Shape {
                 h,
@@ -775,22 +851,28 @@ mod tests {
                 inp,
                 out,
                 pool,
+                way,
             };
-            let n = 3;
             let what = format!("{s:?}");
             let (a, b) = s.sizes();
-            let (x, wt) = (some(n * a, &mut rng), some(s.weights(), &mut rng));
-            let mut ww = vec![0.0; s.points().iter().sum()];
+            let (mut x, mut wt) = (some(n * a, &mut rng), some(s.weights(), &mut rng));
+            if way == Way::Fine {
+                let all = x.iter_mut().chain(&mut wt);
+                all.for_each(|v| *v = rng.standard_normal() as f32);
+            }
+            let mut ww = Aligned::zeros(s.points().iter().sum()).unwrap();
             transform(&s, &wt, &mut ww);
             let mut room = Room::new(&[s], n).unwrap();
             // As another layer may leave it.
             room.xw.fill(9.0);
             room.yw.fill(9.0);
+            room.full.fill(9.0);
             let (mut y, mut at) = (vec![0.0; n * b], vec![0; n * b]);
             forward(&s, n, &ww, &x, &mut y, &mut at, &mut room);
             let full = plain(&s, n, &wt, &x);
             let (oh, ow) = s.after();
             let scale = (9.0 * inp as f64).sqrt();
+            let near = if way == Way::Fine { 6e-5 } else { 2e-5 };
             for (q, y) in y.iter().enumerate() {
                 let (c, q) = (q % out, q / out);
                 let (p, r, k) = (q / (oh * ow), q / ow % oh, q % ow);
@@ -803,15 +885,18 @@ mod tests {
                     of(r, k)
                 };
                 assert!(
-                    (f64::from(*y) - want).abs() < 2e-5 * scale,
+                    (f64::from(*y) - want).abs() < near * scale,
                     "{what}: {y} {want}"
                 );
+            }
+            if way == Way::Fine {
+                continue;
             }
             // By the weights and by the inputs the output is linear, so its
             // product with `dy` is that of either with its gradient.
             let dy = some(n * b, &mut rng);
             let (mut g, mut dx) = (vec![0.0; s.weights()], vec![0.0; n * a]);
-            let mut gw = vec![0.0; s.points()[0]];
+            let mut gw = Aligned::zeros(s.slopes()).unwrap();
             backward(&s, n, &ww, &x, &dy, &at, &mut gw, Some(&mut dx), &mut room);
             gather(&s, &gw, &mut g);
             let dot = |a: &[f32], b: &[f32]| -> f64 {

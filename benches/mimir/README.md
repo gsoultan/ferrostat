@@ -84,6 +84,63 @@ less.
 ferrostat's columns, here and below, were measured later than most of the
 others', on a machine of the same kind and the same tables.
 
+### Real tables
+
+`real.py` downloads the 59 tables of OpenML's tabular benchmark (Grinsztajn et
+al., 2022), trains every library on them and compares the errors; its head says
+how. Each library learns up to 2,000 trees of depth 6 at a rate of 0.1 and stops
+when 50 more don't help; all else is as it comes. Below are the errors against
+CatBoost's (the geometric mean of the ratios, of root mean squared errors for
+amounts and of the log loss for classes), the tables on which each library is
+the best, and the seconds for all fits and their answers on a 4-core Xeon with
+nothing else running.
+
+| | ferrostat | CatBoost | XGBoost | LightGBM |
+| :--- | ---: | ---: | ---: | ---: |
+| amounts, 36 tables | **0.976** | 1 | 1.023 | 1.018 |
+| classes, 23 tables | **0.978** | 1 | 1.003 | 0.988 |
+| best on | **27** | 18 | 3 | 11 |
+| seconds | 81 | 634 | 41 | **37** |
+| processor seconds | 265 | 1284 | 160 | **143** |
+
+XGBoost's log loss is not a number on one table of classes, which its mean leaves
+out. ferrostat errs less than CatBoost on 35 tables, than XGBoost on 54 and than
+LightGBM on 41, so it's the best guess but not the best everywhere. It takes
+longer than XGBoost and LightGBM here, for the small models with which it chooses
+its kind of trees, and its lines. The numbers that this choice goes by were set
+on these tables: expect a little less on others.
+
+### Pictures
+
+`pictures.py` trains one network, that of airbench94 (Jordan, 2024), with PyTorch
+or TensorFlow, and `examples/pictures.rs` with ferrostat (`ConvClassifier`): the
+same layers, steps, passes, batches, rates and changes to the pictures, 8 passes
+in batches of 1,024. The small network has blocks of 32, 64 and 128 channels, the
+large one, which is the default, of 64, 256 and 256. All three multiply numbers
+of 16 bits on the processor's matrix units (AMX), which is the fastest for each.
+`torch.compile` was no faster here.
+
+Below are the share of the 10,000 pictures held back that a network gets right,
+the seconds and processor seconds to train it, the seconds to answer for those
+pictures, and the peak memory of the process with the pictures, on a 4-core Xeon
+with nothing else running. ferrostat's numbers are the mean of three seeds, as
+are PyTorch's for the small network; the others are of one.
+
+| pictures, network | ferrostat | PyTorch | TensorFlow |
+| :--- | ---: | ---: | ---: |
+| CIFAR-10, large | **94.33%**, 163 s, 636, 14.9 s, 713 MB | 93.91%, 315 s, 1177, 12.0 s, 1704 MB | 93.93%, 330 s, 1233, 20.0 s, 2125 MB |
+| CIFAR-10, small | **91.15%**, 45 s, 173, 4.0 s, 452 MB | 90.89%, 95 s, 360, 5.0 s, 1380 MB | 90.75%, 128 s, 453, 9.3 s, 1631 MB |
+| Fashion-MNIST, small | 94.18%, 32 s, 126, 2.2 s, 185 MB | 94.10%, 140 s, 552, 8.3 s, 818 MB | 94.07%, 94 s, 328, 4.9 s, 1069 MB |
+| MNIST, small | 99.71%, 33 s, 127, 1.1 s, 185 MB | 99.73%, 144 s, 565, 4.4 s, 818 MB | 99.78%, 92 s, 325, 2.6 s, 1069 MB |
+
+From one seed to the next the small networks differ by 0.1 to 0.4 points, so
+those for Fashion-MNIST and MNIST are as good as each other. ferrostat's edge on
+CIFAR-10 may come from normalizing 64 pictures at a time, where the others
+normalize a whole batch. It answers slower than PyTorch with the large network,
+since its answers keep the precision of whole numbers: the same model file gives
+them on any processor. Without matrix units ferrostat takes 462 s for the large
+network on this machine and 103 s for the small one.
+
 ### Classic classifiers
 
 `cargo run --release --example classify -- DIR`, `python classify.py DIR` and

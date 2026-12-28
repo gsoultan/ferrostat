@@ -251,7 +251,7 @@ def x_scaled(x, mean, by):
 
 class Options:
     def __init__(self, data, given):
-        self.epochs, self.batch, self.widths, self.rate = 8.0, 2048, [64, 256, 256], 0.24
+        self.epochs, self.batch, self.widths, self.rate = 8.0, 1024, [64, 256, 256], 0.17
         self.flips, self.seed, self.type = data != "mnist", 1, "bfloat16"
         for option in given:
             key, value = option.split("=")

@@ -5,17 +5,23 @@
 - `ConvClassifier` learns what is on a picture: the network of airbench94
   (first filters that make neighbours' colours independent, blocks of two 3 × 3
   convolutions, the largest value of each channel), whose convolutions move by
-  Muon. Batches are normalized 64 pictures at a time, convolutions go through
-  Winograd's transform and matrix units where the processor has them, and
-  training allocates nothing by the step. Batch size and epochs follow the number
-  of pictures unless set.
+  Muon. Batches are normalized 64 pictures at a time, and training allocates
+  nothing by the step. Batch size and epochs follow the number of pictures
+  unless set.
+- Its convolutions go through Winograd's transform, or through the matrix units
+  of processors that have them (AMX of Intel's Xeons since 2023, on Linux),
+  which train the default network 2.8 times as fast. Training then rounds
+  numbers to 16 bits before it multiplies them, as PyTorch and TensorFlow do
+  there; answers don't.
 - A step moves a bias or a last weight only so far. Without that limit, the first
   steps threw the network off: small ones learned nothing on MNIST, and
   CIFAR-10 lost two points.
 - `Export` and `Restore` take these networks too. The file's graph takes the
   pictures as they are and answers as the model does.
 - `benches/mimir/pictures.py` trains the same network with PyTorch and
-  TensorFlow, and `examples/pictures.rs` with ferrostat.
+  TensorFlow, and `examples/pictures.rs` with ferrostat. On CIFAR-10 and a 4-core
+  Xeon ferrostat gets 94.3% right after 163 s of training, PyTorch 93.9% after
+  315 s and TensorFlow 93.9% after 330 s, with 0.7, 1.7 and 2.1 GB of memory.
 
 ## Unreleased: boosted trees that learn less of the noise
 

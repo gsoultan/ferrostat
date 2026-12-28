@@ -11,13 +11,14 @@
 //! network and back, so that threads meet once a step, where the shards'
 //! gradients are added in order: no result depends on the number of threads.
 
-use super::wino::{backward, forward, gather, transform, Room, Shape};
+use super::wino::{backward, forward, gather, transform, Room, Shape, Way};
 use crate::error::{Result, StatError};
 use crate::linalg::{Matrix, SymmetricEigen};
 use crate::ml::dense::{exp, mul};
 use crate::ml::tree::simd::fused;
 use crate::ml::try_vec;
 use crate::random::Rng;
+use crate::tensor::aligned::Aligned;
 use crate::tensor::gemm::{gemm, Mat};
 use looma::prelude::*;
 use std::sync::Mutex;
@@ -66,13 +67,7 @@ impl Plan {
         let mut inp = 2 * SIDE * SIDE * channels;
         for &out in widths {
             for pool in [true, false] {
-                let s = Shape {
-                    h: a,
-                    w: b,
-                    inp,
-                    out,
-                    pool,
-                };
+                let s = Shape::new([a, b], [inp, out], pool);
                 (a, b) = s.after();
                 inp = out;
                 layers.push(s);
@@ -109,9 +104,9 @@ impl Plan {
 /// A convolution with its normalization.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Layer {
-    /// `[tap, in, out]`, and at the points of the transform.
+    /// `[tap, in, out]`, and as passes lay them out.
     pub w: Vec<f32>,
-    pub ww: Vec<f32>,
+    pub ww: Aligned,
     pub bias: Vec<f32>,
     pub mean: Vec<f32>,
     pub var: Vec<f32>,
@@ -276,7 +271,7 @@ pub(super) struct Work {
     /// Where each pooled output came from.
     places: Vec<Vec<u8>>,
     /// The gradients by the layers' weights as passes lay them out.
-    slopes: Vec<Vec<f32>>,
+    slopes: Vec<Aligned>,
     tops: Vec<f32>,
     at: Vec<u32>,
     pub out: Vec<f32>,
@@ -318,7 +313,7 @@ impl Work {
                 .map(|s| Ok([room(s.out)?, room(s.out)?]))
                 .collect::<Result<_>>()?,
             slopes: (p.layers.iter())
-                .map(|s| room(s.points()[0]))
+                .map(|s| Aligned::zeros(if back { s.slopes() } else { 0 }))
                 .collect::<Result<_>>()?,
             tops: floats(SHARD * p.width())?,
             at: try_vec(SHARD * p.width(), 0)?,
@@ -402,7 +397,7 @@ impl Net {
             }
             layers.push(Layer {
                 w,
-                ww: try_vec(s.points().iter().sum(), 0.0)?,
+                ww: Aligned::zeros(s.points().iter().sum())?,
                 bias: try_vec(s.out, 0.0)?,
                 mean: try_vec(s.out, 0.0)?,
                 var: try_vec(s.out, 1.0)?,
@@ -424,7 +419,19 @@ impl Net {
         Ok(net)
     }
 
-    /// Transforms the weights.
+    /// Lays the weights out for answers alone.
+    pub fn settle(&mut self) -> Result<()> {
+        for (l, s) in self.layers.iter_mut().zip(&mut self.plan.layers) {
+            if s.way == Way::Tiles {
+                s.way = Way::Fine;
+                l.ww = Aligned::zeros(s.points().iter().sum())?;
+            }
+        }
+        self.ready();
+        Ok(())
+    }
+
+    /// Lays the weights out as the passes need them.
     pub fn ready(&mut self) {
         (self.layers.par_iter_mut())
             .zip(&self.plan.layers)
@@ -940,7 +947,11 @@ mod tests {
     #[test]
     fn gradients_are_the_slopes_of_the_loss() {
         let mut rng = Rng::seed_from_u64(3);
-        let plan = Plan::new([9, 8, 2], &[12, 20], 3);
+        let mut plan = Plan::new([9, 8, 2], &[12, 20], 3);
+        // What such small steps change is less than numbers of 16 bits show.
+        for s in &mut plan.layers {
+            s.way = Way::whole(s.inp);
+        }
         let n = 80;
         let x: Vec<f32> = (0..n * 9 * 8 * 2)
             .map(|_| rng.standard_normal() as f32)

@@ -27,6 +27,7 @@
 //! products, convolutions and reductions run on all cores (looma), and
 //! every result is the same, bit for bit, on any number of threads.
 
+pub(crate) mod aligned;
 pub(crate) mod conv;
 pub(crate) mod dense;
 mod dual;
@@ -39,6 +40,7 @@ mod qkernel;
 pub mod quant;
 pub(crate) mod strips;
 pub(crate) mod tape;
+pub(crate) mod tiles;
 mod transform;
 
 pub use dual::Dual;

@@ -5,6 +5,7 @@ use super::{mirrored, FittedConvClassifier, View};
 use crate::error::Result;
 use crate::ml::saved::{int, Builder, Describe, Restore, Tables, DAMAGED, OTHER, ROWS, V};
 use crate::model::Model;
+use crate::tensor::aligned::Aligned;
 use mim::graph::{AttrBuf, AttrValueBuf};
 use mim::Opcode;
 use std::sync::Mutex;
@@ -212,7 +213,7 @@ impl Restore for FittedConvClassifier {
             }
             layers.push(Layer {
                 w: back(&filters, s.inp, s.out),
-                ww: vec![0.0; s.points().iter().sum()],
+                ww: Aligned::zeros(s.points().iter().sum())?,
                 bias: read(&t, &format!("Bias{i}"), s.out)?,
                 mean: read(&t, &format!("Mean{i}"), s.out)?,
                 var,
@@ -225,7 +226,7 @@ impl Restore for FittedConvClassifier {
             head: read(&t, "Head", last * k)?,
             plan,
         };
-        net.ready();
+        net.settle()?;
         let (shift, by) = (read(&t, "Shift", c)?, read(&t, "Scale", c)?);
         Ok(Self {
             net,

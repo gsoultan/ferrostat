@@ -140,8 +140,10 @@ fn regressor_within<M: Export + Restore + Predict<Output = f64>>(
     // One row, too.
     let one = Matrix::from_vec(1, x.cols(), x.row(3).to_vec()).unwrap();
     near(&run(&file, &one, "output"), &want[3..4], by, what);
+    // An amount near 0 may be what is left of far larger ones, and the file
+    // holds those in 32 bits.
     let again = M::restore(&file).unwrap();
-    near(&again.predict(x).unwrap(), &want, 2e-6, what);
+    near(&again.predict(x).unwrap(), &want, 1e-5, what);
     assert_eq!(table(&file, x, by, what).answers(), Answers::Value);
 }
 

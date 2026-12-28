@@ -3,6 +3,7 @@
 mod direct;
 mod net;
 mod saved;
+mod tiled;
 mod wino;
 
 use std::sync::Mutex;
@@ -237,7 +238,7 @@ impl ConvClassifier {
             flips: false,
             shift: None,
             moves: true,
-            rate: 0.24,
+            rate: 0.17,
             smooth: 0.2,
         }
     }
@@ -298,7 +299,7 @@ impl ConvClassifier {
         self
     }
 
-    /// How far the convolutions' weights move at first (default 0.24). It falls
+    /// How far the convolutions' weights move at first (default 0.17). It falls
     /// to 0 in a straight line.
     pub fn learning_rate(mut self, rate: f64) -> Self {
         self.rate = rate;
@@ -424,11 +425,13 @@ impl ConvClassifier {
                 x.draw(r, view, &scale, to);
             })?;
         }
+        let mut net = t.net;
+        net.settle()?;
         let works = (0..looma::current_num_threads())
-            .map(|_| Work::new(&t.net.plan, false))
+            .map(|_| Work::new(&net.plan, false))
             .collect::<Result<_>>()?;
         Ok(FittedConvClassifier {
-            net: t.net,
+            net,
             scale,
             flips: self.flips,
             moves: self.moves && shift > 0,
