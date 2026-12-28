@@ -22,7 +22,8 @@
   of 32, in place of 8 of three of 64. With many columns their first layers
   start with offsets far beyond the inputs. All networks hold back the same rows,
   and those that got stuck in training, and make the answers for these rows
-  worse, are left out. On smooth targets of ten columns or fewer with a few
+  worse, are left out. Fewer than 50,000 rows of three columns or fewer get 8
+  networks of four layers of 64. On smooth targets of ten columns or fewer with a few
   hundred to a few thousand rows, some errors are higher than before.
 - Classes, Poisson, Gamma and Tweedie losses with lines choose splits on 98,304
   rows unless `split_rows` says otherwise, and the squared error on 262,144.

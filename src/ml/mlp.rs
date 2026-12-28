@@ -23,11 +23,16 @@ const CHUNK: usize = 256;
 /// Chunks that are predicted at the same time, at most.
 const LANES: usize = 32;
 
+/// Tables of at most this many columns and fewer than so many rows get
+/// fewer and wider networks.
+const NARROW: usize = 3;
+const MANY: usize = 50_000;
+
 /// Settings shared by the classifier and the regressor.
 #[derive(Debug, Clone, PartialEq)]
 struct Config {
-    hidden: Vec<usize>,
-    networks: usize,
+    hidden: Option<Vec<usize>>,
+    networks: Option<usize>,
     learning_rate: f64,
     weight_decay: Option<f64>,
     batch_size: Option<usize>,
@@ -38,8 +43,8 @@ struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hidden: vec![32; 4],
-            networks: 15,
+            hidden: None,
+            networks: None,
             learning_rate: 0.015,
             weight_decay: None,
             batch_size: None,
@@ -51,7 +56,7 @@ impl Default for Config {
 
 impl Config {
     fn check(&self) -> Result<()> {
-        if self.hidden.contains(&0) {
+        if self.hidden.as_ref().is_some_and(|h| h.contains(&0)) {
             return Err(StatError::InvalidParameter(
                 "hidden layers need at least one unit",
             ));
@@ -62,7 +67,7 @@ impl Config {
         if (self.weight_decay).is_some_and(|v| !(v >= 0.0 && v.is_finite())) {
             return Err(StatError::InvalidParameter("weight_decay must be >= 0"));
         }
-        if self.networks == 0 || self.batch_size == Some(0) || self.epochs == Some(0) {
+        if self.networks == Some(0) || self.batch_size == Some(0) || self.epochs == Some(0) {
             return Err(StatError::InvalidParameter(
                 "networks, batch_size and max_epochs must be >= 1",
             ));
@@ -73,6 +78,22 @@ impl Config {
             ));
         }
         Ok(())
+    }
+
+    /// The hidden layers' widths and the number of networks for `n` rows of
+    /// `d` columns.
+    fn shape(&self, n: usize, d: usize) -> (Vec<usize>, usize) {
+        // Of so few columns even few rows show every fold of a target, for
+        // which small networks have too few units.
+        let (width, networks) = if d <= NARROW && n < MANY {
+            (64, 8)
+        } else {
+            (32, 15)
+        };
+        (
+            self.hidden.clone().unwrap_or_else(|| vec![width; 4]),
+            self.networks.unwrap_or(networks),
+        )
     }
 
     /// Rows that each network holds back, of `n`.
@@ -103,19 +124,21 @@ macro_rules! setters {
     ($t:ty) => {
         impl $t {
             /// The widths of the hidden layers of each network, each followed
-            /// by a SiLU (default four of 32). Empty is a linear model.
+            /// by a SiLU (default four of 32, or of 64 for fewer than 50,000
+            /// rows of 3 columns or fewer). Empty is a linear model.
             pub fn hidden_layers(mut self, widths: &[usize]) -> Self {
-                self.config.hidden = widths.to_vec();
+                self.config.hidden = Some(widths.to_vec());
                 self
             }
 
             /// How many networks to train, whose answers are averaged (default
-            /// 15). Several small ones err less than a large one that takes as
+            /// 15, or 8 for fewer than 50,000 rows of 3 columns or fewer).
+            /// Several small ones err less than a large one that takes as
             /// long. Those that make the answers for the rows held back worse
             /// by more than chance, having got stuck in training, are left
             /// out.
             pub fn networks(mut self, n: usize) -> Self {
-                self.config.networks = n;
+                self.config.networks = Some(n);
                 self
             }
 
@@ -212,7 +235,8 @@ setters!(MlpClassifier);
 setters!(MlpRegressor);
 
 impl MlpClassifier {
-    /// The defaults: 15 networks of four hidden layers of 32.
+    /// The defaults: 15 networks of four hidden layers of 32, or 8 of four of
+    /// 64 for fewer than 50,000 rows of 3 columns or fewer.
     pub fn new() -> Self {
         Self::default()
     }
@@ -764,15 +788,16 @@ fn train(
         }
     });
 
+    let (hidden, networks) = c.shape(total, d);
     let mut widths = vec![d];
-    widths.extend_from_slice(&c.hidden);
+    widths.extend_from_slice(&hidden);
     widths.push(out);
     let held = c.held(total);
     let held = if held < total { held } else { 0 };
     let (batch, epochs) = c.plan(total - held);
     // The networks' streams, so that they can train side by side, and that
     // of the rows held back; member 0's for all.
-    let mut seeds: Vec<u64> = (0..=c.networks).map(|_| rng.next_u64()).collect();
+    let mut seeds: Vec<u64> = (0..=networks).map(|_| rng.next_u64()).collect();
     if shared.on() {
         let mut halves: Vec<i32> = (seeds.iter())
             .flat_map(|s| [(s >> 32) as i32, *s as i32])
@@ -837,7 +862,7 @@ fn train(
         epochs,
         lanes: Mutex::new(lanes),
     };
-    if held > 0 && c.networks > 1 {
+    if held > 0 && networks > 1 {
         nets.leave_out(&task, shared)?;
     }
     Ok(nets)
@@ -1204,6 +1229,20 @@ mod tests {
             assert!((r.iter().sum::<f64>() - 1.0).abs() < 1e-9);
             assert_eq!(usize::from(r[1] > r[0]), p[i]);
         }
+    }
+
+    #[test]
+    fn few_columns_get_wider_networks() {
+        let c = Config::default();
+        assert_eq!(c.shape(2_000, 3), (vec![64; 4], 8));
+        assert_eq!(c.shape(2_000, 4), (vec![32; 4], 15));
+        assert_eq!(c.shape(50_000, 2), (vec![32; 4], 15));
+        let own = Config {
+            hidden: Some(vec![5]),
+            networks: Some(2),
+            ..c
+        };
+        assert_eq!(own.shape(2_000, 3), (vec![5], 2));
     }
 
     #[test]
