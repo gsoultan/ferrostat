@@ -753,10 +753,10 @@ impl DecisionTreeClassifier {
 /// A fitted [`DecisionTreeClassifier`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedDecisionTreeClassifier {
-    tree: [Tree; 1],
-    n_classes: usize,
-    n_features: usize,
-    importances: Vec<f64>,
+    pub(super) tree: [Tree; 1],
+    pub(super) n_classes: usize,
+    pub(super) n_features: usize,
+    pub(super) importances: Vec<f64>,
 }
 
 impl FittedDecisionTreeClassifier {
@@ -859,9 +859,9 @@ impl DecisionTreeRegressor {
 /// A fitted [`DecisionTreeRegressor`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedDecisionTreeRegressor {
-    tree: [Tree; 1],
-    n_features: usize,
-    importances: Vec<f64>,
+    pub(super) tree: [Tree; 1],
+    pub(super) n_features: usize,
+    pub(super) importances: Vec<f64>,
 }
 
 impl FittedDecisionTreeRegressor {
@@ -995,10 +995,10 @@ impl RandomForestClassifier {
 /// A fitted [`RandomForestClassifier`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedRandomForestClassifier {
-    trees: Vec<Tree>,
-    n_classes: usize,
-    n_features: usize,
-    importances: Vec<f64>,
+    pub(super) trees: Vec<Tree>,
+    pub(super) n_classes: usize,
+    pub(super) n_features: usize,
+    pub(super) importances: Vec<f64>,
 }
 
 impl FittedRandomForestClassifier {
@@ -1094,9 +1094,9 @@ impl RandomForestRegressor {
 /// A fitted [`RandomForestRegressor`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FittedRandomForestRegressor {
-    trees: Vec<Tree>,
-    n_features: usize,
-    importances: Vec<f64>,
+    pub(super) trees: Vec<Tree>,
+    pub(super) n_features: usize,
+    pub(super) importances: Vec<f64>,
 }
 
 impl FittedRandomForestRegressor {

@@ -33,7 +33,7 @@ fn bad(what: &'static str) -> StatError {
 
 /// A JSON value. Arrays of numbers are kept as `Nums`.
 #[derive(Debug, Clone, PartialEq)]
-enum Value {
+pub(crate) enum Value {
     Null,
     Bool(bool),
     Num(f64),
@@ -44,7 +44,7 @@ enum Value {
 }
 
 impl Value {
-    fn get(&self, key: &str) -> Option<&Value> {
+    pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Self::Obj(o) => o.iter().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
@@ -52,7 +52,7 @@ impl Value {
     }
 
     /// A number, or a string of one.
-    fn num(&self) -> Option<f64> {
+    pub fn num(&self) -> Option<f64> {
         match self {
             Self::Num(v) => Some(*v),
             Self::Bool(b) => Some(f64::from(u8::from(*b))),
@@ -63,14 +63,14 @@ impl Value {
     }
 
     /// A whole number in `0..=2^53`.
-    fn whole(&self) -> Option<usize> {
+    pub fn whole(&self) -> Option<usize> {
         self.num()
             .filter(|v| *v >= 0.0 && *v <= 9_007_199_254_740_992.0 && v.trunc() == *v)
             .map(|v| v as usize)
     }
 
     /// Numbers: a list, one number, or a string such as `"[5E-1,2E0]"`.
-    fn floats(&self) -> Result<Vec<f64>> {
+    pub fn floats(&self) -> Result<Vec<f64>> {
         match self {
             Self::Nums(v) => Ok(v.clone()),
             Self::Num(v) => Ok(vec![*v]),
@@ -109,7 +109,7 @@ impl Value {
             .collect()
     }
 
-    fn text(&self) -> Option<&str> {
+    pub fn text(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s),
             _ => None,
@@ -127,7 +127,7 @@ fn parse_num(s: &str) -> Option<f64> {
 }
 
 /// Reads JSON (with Python's `NaN` and `Infinity`) or UBJSON.
-fn parse(bytes: &[u8]) -> Result<Value> {
+pub(crate) fn parse(bytes: &[u8]) -> Result<Value> {
     let first = bytes
         .iter()
         .position(|b| !b.is_ascii_whitespace())

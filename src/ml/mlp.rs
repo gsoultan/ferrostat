@@ -12,10 +12,13 @@ use super::{
 };
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
+use crate::ml::saved::{self, Builder, Describe, Restore, Tables, DAMAGED, OTHER, V};
+use crate::model::Model;
 use crate::nn::optim::schedule;
 use crate::random::Rng;
 use crate::tensor::gemm::{gemm, Mat};
 use looma::prelude::*;
+use mim::Opcode;
 
 /// Rows pushed through a network at once when predicting.
 const CHUNK: usize = 256;
@@ -421,6 +424,67 @@ macro_rules! fitted {
 fitted!(FittedMlpClassifier);
 fitted!(FittedMlpRegressor);
 
+impl Describe for FittedMlpClassifier {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let y = self.nets.describe(b, self.k, "softmax")?;
+        let axis = mim::graph::AttrBuf {
+            key: "axis".to_owned(),
+            value: mim::graph::AttrValueBuf::Int(2),
+        };
+        let p = b.call("softmax", &[y], &self.nets.answers()?, vec![axis])?;
+        let p = self.nets.mean(b, p)?;
+        b.shares(p)
+    }
+}
+
+impl Restore for FittedMlpClassifier {
+    fn restore(model: &Model) -> Result<Self> {
+        let (nets, t) = Nets::restore(model)?;
+        let k = t.size("Classes")?;
+        if k < 2 || t.text("Link") != "softmax" || nets.widths.last() != Some(&k) {
+            return Err(OTHER);
+        }
+        Ok(Self { nets, k })
+    }
+}
+
+impl Describe for FittedMlpRegressor {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let link = if self.counts { "exp" } else { "identity" };
+        let mut y = self.nets.describe(b, 0, link)?;
+        if self.counts {
+            y = b.call("exp", &[y], &self.nets.answers()?, Vec::new())?;
+        }
+        let y = self.nets.mean(b, y)?;
+        let scale = b.floats("OutputScale", &[1, 1], [self.scale])?;
+        let shift = b.floats("OutputShift", &[1, 1], [self.shift])?;
+        let y = b.two(Opcode::MUL, y, scale)?;
+        let y = b.two(Opcode::ADD, y, shift)?;
+        b.output("output", y)
+    }
+}
+
+impl Restore for FittedMlpRegressor {
+    fn restore(model: &Model) -> Result<Self> {
+        let (nets, t) = Nets::restore(model)?;
+        let counts = match t.text("Link") {
+            "exp" => true,
+            "identity" => false,
+            _ => return Err(OTHER),
+        };
+        if nets.widths.last() != Some(&1) {
+            return Err(OTHER);
+        }
+        let one = |name| t.floats(name, 1)?.first().copied().ok_or(DAMAGED);
+        Ok(Self {
+            nets,
+            counts,
+            shift: one("OutputShift")?,
+            scale: one("OutputScale")?,
+        })
+    }
+}
+
 impl PredictProba for FittedMlpClassifier {
     fn n_classes(&self) -> usize {
         self.k
@@ -500,6 +564,123 @@ struct Lane {
     /// One row's outputs.
     row: Vec<f64>,
     done: Result<()>,
+}
+
+fn lanes(widths: &[usize]) -> Result<Vec<Lane>> {
+    let widest = widths.iter().copied().max().unwrap_or(1);
+    let out = widths.last().copied().unwrap_or(1);
+    (0..LANES)
+        .map(|_| {
+            let room = || try_vec(CHUNK * widest, 0.0f32);
+            Ok(Lane {
+                values: [room()?, room()?, room()?],
+                sums: try_vec(CHUNK * out, 0.0)?,
+                row: try_vec(out, 0.0)?,
+                done: Ok(()),
+            })
+        })
+        .collect()
+}
+
+/// Files: the weights of all networks are side by side, `[networks, in,
+/// out]` for each layer, and so are their answers in the graph.
+impl Nets {
+    /// The shape of the networks' answers: by network, then by row.
+    fn answers(&self) -> Result<[i64; 3]> {
+        let k = self.widths.last().copied().unwrap_or(1);
+        Ok([saved::int(self.each.len())?, saved::ROWS, saved::int(k)?])
+    }
+
+    /// What each network's last layer says.
+    fn describe(&self, b: &mut Builder, classes: usize, link: &str) -> Result<V> {
+        b.own();
+        let list = |v: &[usize]| {
+            let v: Vec<String> = v.iter().map(ToString::to_string).collect();
+            v.join(",")
+        };
+        let kept: Vec<usize> = self.each.iter().map(|n| n.kept).collect();
+        b.shape(format!(
+            r#"{{"Widths":[{}],"Networks":{},"Classes":{classes},"Link":"{link}","Epochs":{},"Kept":[{}]}}"#,
+            list(&self.widths),
+            self.each.len(),
+            self.epochs,
+            list(&kept),
+        ));
+        let (d, n) = (self.inputs(), self.each.len());
+        let x = b.input(d)?;
+        let shift = b.floats("InputShift", &[1, d], self.shift.iter().copied())?;
+        let scale = b.floats("InputScale", &[1, d], self.scale.iter().copied())?;
+        let x = b.less(x, shift)?;
+        let x = b.two(Opcode::MUL, x, scale)?;
+        let mut x = b.reshape(x, &[1, saved::ROWS, saved::int(d)?])?;
+        let mut at = 0;
+        for (l, w) in self.widths.windows(2).enumerate() {
+            let &[inp, out] = w else { continue };
+            let part = |from: usize, len: usize| {
+                let all = self.each.iter();
+                all.flat_map(move |n| n.params.iter().skip(from).take(len))
+                    .map(|&v| f64::from(v))
+            };
+            let weights = part(at, inp * out);
+            let weights = b.floats(&format!("Layers.{l}.Weight"), &[n, inp, out], weights)?;
+            let bias = part(at + inp * out, out);
+            let bias = b.floats(&format!("Layers.{l}.Bias"), &[n, 1, out], bias)?;
+            at += (inp + 1) * out;
+            let shape = [saved::int(n)?, saved::ROWS, saved::int(out)?];
+            x = b.call("matmul", &[x, weights], &shape, Vec::new())?;
+            x = b.two(Opcode::ADD, x, bias)?;
+            if l + 2 < self.widths.len() {
+                x = b.call("silu", &[x], &shape, Vec::new())?;
+            }
+        }
+        Ok(x)
+    }
+
+    /// The mean over the networks of `[networks, rows, outputs]`.
+    fn mean(&self, b: &mut Builder, y: V) -> Result<V> {
+        let sum = b.reduce(y, false, 0)?;
+        let [_, rows, k] = self.answers()?;
+        let sum = b.reshape(sum, &[rows, k])?;
+        let share = b.number(1.0 / self.each.len() as f64, 2)?;
+        b.two(Opcode::MUL, sum, share)
+    }
+
+    fn restore(model: &Model) -> Result<(Self, Tables<'_>)> {
+        let t = Tables::of(model, "Layers.0.Weight")?;
+        let n = t.size("Networks")?;
+        let widths = t.sizes("Widths")?;
+        let kept = t.sizes("Kept")?;
+        if n == 0 || kept.len() != n || widths.len() < 2 || widths.contains(&0) {
+            return Err(DAMAGED);
+        }
+        let d = widths.first().copied().unwrap_or(0);
+        let (shift, scale) = (t.floats("InputShift", d)?, t.floats("InputScale", d)?);
+        let mut each = Vec::with_capacity(n);
+        each.extend(kept.iter().map(|&kept| Net {
+            params: Vec::new(),
+            kept,
+        }));
+        for (l, w) in widths.windows(2).enumerate() {
+            let &[inp, out] = w else { continue };
+            let one = inp.checked_mul(out).ok_or(DAMAGED)?;
+            for (name, one) in [("Weight", one), ("Bias", out)] {
+                let len = one.checked_mul(n).ok_or(DAMAGED)?;
+                let v = t.floats(&format!("Layers.{l}.{name}"), len)?;
+                for (net, v) in each.iter_mut().zip(v.chunks_exact(one)) {
+                    net.params.extend(v.iter().map(|&v| v as f32));
+                }
+            }
+        }
+        let nets = Self {
+            shift,
+            scale,
+            lanes: Mutex::new(lanes(&widths)?),
+            widths,
+            each,
+            epochs: t.size("Epochs")?,
+        };
+        Ok((nets, t))
+    }
 }
 
 impl Nets {
@@ -842,18 +1023,7 @@ fn train(
             .into_iter()
             .collect::<Result<Vec<_>>>()?
     };
-    let widest = widths.iter().copied().max().unwrap_or(1);
-    let lanes = (0..LANES)
-        .map(|_| {
-            let room = || try_vec(CHUNK * widest, 0.0f32);
-            Ok(Lane {
-                values: [room()?, room()?, room()?],
-                sums: try_vec(CHUNK * out, 0.0)?,
-                row: try_vec(out, 0.0)?,
-                done: Ok(()),
-            })
-        })
-        .collect::<Result<_>>()?;
+    let lanes = lanes(&widths)?;
     let mut nets = Nets {
         shift,
         scale,

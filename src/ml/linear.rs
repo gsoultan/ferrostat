@@ -3,6 +3,8 @@
 use super::{check_finite, check_len, check_predict, check_train, par, try_vec, Predict};
 use crate::error::{Result, StatError};
 use crate::linalg::{dot, Cholesky, Matrix, Qr};
+use crate::ml::saved::{self, Builder, Describe, Restore, OTHER};
+use crate::model::Model;
 
 /// Linear regression: ordinary least squares, Ridge, Lasso or Elastic Net,
 /// depending on the penalties.
@@ -421,6 +423,28 @@ impl FittedLinearRegression {
         check_len(self.coefficients.len(), row.len())?;
         check_finite(row)?;
         Ok(dot(&self.coefficients, row) + self.intercept)
+    }
+}
+
+impl Describe for FittedLinearRegression {
+    fn describe(&self, b: &mut Builder) -> Result<()> {
+        let w = Matrix::from_vec(1, self.coefficients.len(), self.coefficients.clone())?;
+        let y = saved::linear(b, &w, &[self.intercept], "identity")?;
+        b.output("output", y)
+    }
+}
+
+impl Restore for FittedLinearRegression {
+    fn restore(model: &Model) -> Result<Self> {
+        let (w, bias, classes) = saved::read_linear(model)?;
+        match bias.as_slice() {
+            &[intercept] if classes == 0 => Ok(Self {
+                coefficients: w.as_slice().to_vec(),
+                intercept,
+                iterations: 0,
+            }),
+            _ => Err(OTHER),
+        }
     }
 }
 

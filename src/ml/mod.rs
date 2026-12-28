@@ -48,6 +48,9 @@
 //! Boosted trees and the networks for tables can train across processes and
 //! machines, linked by a [`TcpGroup`] or any other [`Group`].
 //!
+//! Linear models, trees and networks are saved as `.mim` files by [`Export`]
+//! and read again by [`Restore`].
+//!
 //! Trees grow on histograms of binned features; see the tree types' docs for
 //! the details.
 
@@ -67,6 +70,7 @@ mod moments;
 mod naive_bayes;
 pub(crate) mod par;
 mod pca;
+mod saved;
 mod svm;
 mod tcp;
 mod tree;
@@ -87,6 +91,7 @@ pub use naive_bayes::{
     MultinomialNb,
 };
 pub use pca::{FittedPca, Pca};
+pub use saved::{Export, Restore};
 pub use svm::{
     FittedLinearSvc, FittedSvc, FittedSvr, Gamma, Kernel, LinearSvc, LinearSvcSolver, Svc, SvcLoss,
     Svr,
