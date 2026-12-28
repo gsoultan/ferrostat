@@ -227,6 +227,9 @@ pub(crate) struct Forge {
     /// many trees are left of it, whether this tree's looks found something,
     /// and how many trees were looked at.
     wait: Mem,
+    /// The places of the rows drawn that looks take, and their number.
+    picked: Mem,
+    picks: Mem,
     /// Of each node looked at the sums of its pairs, those of its rows, and
     /// for each cut of each feature the best that may follow.
     grid: Mem,
@@ -333,7 +336,8 @@ const GRAD: &str = "
 ";
 
 /// Sets the units and the rate of a tree, and clears what it adds to.
-/// Buffers: scale, count, tree, sums, whole, slot; sizes, g, h.
+/// Buffers: scale, count, tree, sums, whole, slot, number of rows looks
+/// take; sizes, g, h.
 const RATE: &str = "
 	SHARED float part[GROUP * 5];
 	float own[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -417,6 +421,7 @@ const RATE: &str = "
 		// Statistics too uneven for integers, or not finite.
 		o0[7] = ug * sg <= 0.01f * sq && sq < 1e37f && sh < 1e37f ? 0.0f : 1.0f;
 		o1[0] = DRAWS ? 0 : @n;
+		o6[0] = 0;
 	}
 	o2[tid * 3] = -2;
 	o3[tid * 2] = 0; o3[tid * 2 + 1] = 0;
@@ -427,8 +432,8 @@ const RATE: &str = "
 	if (tid < 2) o5[2 * HEAP + tid] = tid == 0 ? 1 : 0;
 ";
 
-/// Draws rows, and rounds their statistics. Buffers: rows, count, stats;
-/// g, h, scale.
+/// Draws rows, and rounds their statistics. Buffers: rows, count, stats, the
+/// places of those that looks take and their number; g, h, scale.
 const DRAW: &str = "
 	SHARED int part[GROUP];
 	SHARED int base[1];
@@ -460,6 +465,12 @@ const DRAW: &str = "
 		o0[to + q] = int(r);
 		ROUND
 		o2[to + q] = (qg << 16) | (qh & 0xffff);
+		// Which rows a look takes depends on the row alone, for the places
+		// of the drawn differ from run to run.
+		if (unif(r, uint(@seed) + 0x3C6EF372u) < fbits(@share)) {
+			int at_ = ADDG(o4, 1);
+			if (at_ < 2 * SAMPLE) o3[at_] = to + q;
+		}
 	}
 ";
 
@@ -613,12 +624,20 @@ const PICK: &str = "
 	o1[4 * node + 2] = o1[2 * node] - h; o1[4 * node + 3] = o1[2 * node + 1] - g;
 ";
 
-/// Helpers of the looks at pairs: a code's group of `n` codes, the sampled
-/// row that is `i`th of `many` runs from `all`, a statistic within bounds, a
+/// Helpers of the looks at pairs: a code's group, from what `by_` gives
+/// for the number of codes; the place of the `i`th row of a sample of `all`; a statistic within bounds, a
 /// leaf's score, and the best score of the groups' sums `v`, split or not.
 const LOOK: &str = "#define NEVER -1e30f
-DECL int cell_(int c, int n) { int v = c * CELLS / n; return v < CELLS ? v : CELLS - 1; }
-DECL uint run_(uint i, uint many, uint all) { return i * (all / many) + i * (all % many) / many; }
+DECL int by_(int n) { return (CELLS * (1 << 20) + n - 1) / n; }
+DECL int cell_(int c, int by) { int v = (c * by) >> 20; return v < CELLS ? v : CELLS - 1; }
+DECL uint spread_(uint i, uint all) {
+	uint runs = all / RUN, many = runs < SAMPLE / RUN ? runs : SAMPLE / RUN, k = i / RUN;
+	return (k * (runs / many) + k * (runs % many) / many) * RUN + i % RUN;
+}
+DECL uint sample_(uint all) {
+	uint n = all / RUN * RUN;
+	return n < SAMPLE ? n : SAMPLE;
+}
 DECL int within_(int g, int most) { return g > most ? most : g < -most ? -most : g; }
 DECL float part_(float h, float g, float lambda, float least) {
 	return h < least || !(h > 0.0f) ? NEVER : g * g / (h + lambda);
@@ -640,10 +659,11 @@ DECL float best_(const THREAD int* v, float uh, float ug, float lambda, float le
 /// Adds up a sample of the rows of a level's nodes by the groups of two
 /// features, for some pairs of features. Buffers: sums, and by node the
 /// rows, their squared gradients, Hessians and gradients; codes, statistics,
-/// nodes, number of rows, waits, lists, features, scale.
+/// nodes, number of rows, waits, lists, features, scale, the places of the
+/// sample if rows were drawn and their number.
 const PAIR: &str = "
 	SHARED int h[PAIRS * LOOKS * CELLS * CELLS * 2];
-	SHARED float part[GROUP * 8];
+	SHARED int part[GROUP * 8];
 	if (i4[@c * 4 + 1] != 0) return;
 	const GLOBAL int* list = &i5[(i4[@c * 4 + 3] % @turns) * @m];
 	int nodes = 1 << @level, fs[PAIRS * 2], ns[PAIRS * 2], used = 0;
@@ -653,30 +673,37 @@ const PAIR: &str = "
 		fs[2 * used] = list[a]; fs[2 * used + 1] = list[a + 1 + rest];
 		used++;
 	}
-	for (int q = 0; q < 2 * used; q++) ns[q] = i6[2 * fs[q]] + 1 + i6[2 * fs[q] + 1];
+	for (int q = 0; q < 2 * used; q++) ns[q] = by_(i6[2 * fs[q]] + 1 + i6[2 * fs[q] + 1]);
 	for (uint i = tid; i < PAIRS * LOOKS * CELLS * CELLS * 2; i += GROUP) h[i] = 0;
 	SYNC;
 	// A few huge gradients would drown the rest.
 	float mean = i7[8] / float(i3[0]) / i7[1];
 	int most = 5.0f * mean < 32767.0f ? int(5.0f * mean) + 1 : 32767;
-	uint all = uint(i3[0]) / RUN, many = all < SAMPLE / RUN ? all : SAMPLE / RUN;
-	float own[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-	for (uint k = tid; k < many; k += GROUP) {
-		uint first = run_(k, many, all) * RUN;
-		for (uint r = first; r < first + RUN; r++) {
-			int nd = int(i2[uint(@at) + r]) - nodes;
-			if (nd < 0 || nd >= nodes) continue;
-			int sh = (i1[r] << 16) >> 16, sg = within_(i1[r] >> 16, most);
-			for (int u = 0; u < used; u++) {
-				int a = cell_(int(i0[uint(fs[2 * u]) * uint(@room) + r]), ns[2 * u]);
-				int b = cell_(int(i0[uint(fs[2 * u + 1]) * uint(@room) + r]), ns[2 * u + 1]);
-				int to = (((u * LOOKS + nd) * CELLS + a) * CELLS + b) * 2;
-				adds(&h[to], sh);
-				adds(&h[to + 1], sg);
-			}
-			float xh = float(sh) * i7[0], xg = float(sg) * i7[1];
-			own[nd * 4] += 1.0f; own[nd * 4 + 1] += xg * xg; own[nd * 4 + 2] += xh; own[nd * 4 + 3] += xg;
+	// Whole numbers, whose sums are the same in any order.
+	int own[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#if DRAWS
+	uint many = i9[0] < 2 * SAMPLE ? uint(i9[0]) : uint(2 * SAMPLE);
+#else
+	uint many = sample_(uint(i3[0]));
+#endif
+	for (uint i = tid; i < many; i += GROUP) {
+#if DRAWS
+		uint r = uint(i8[i]);
+#else
+		uint r = spread_(i, uint(i3[0]));
+#endif
+		int nd = int(i2[uint(@at) + r]) - nodes;
+		if (nd < 0 || nd >= nodes) continue;
+		int sh = (i1[r] << 16) >> 16, sg = within_(i1[r] >> 16, most);
+		for (int u = 0; u < used; u++) {
+			int a = cell_(int(i0[uint(fs[2 * u]) * uint(@room) + r]), ns[2 * u]);
+			int b = cell_(int(i0[uint(fs[2 * u + 1]) * uint(@room) + r]), ns[2 * u + 1]);
+			int to = (((u * LOOKS + nd) * CELLS + a) * CELLS + b) * 2;
+			adds(&h[to], sh);
+			adds(&h[to + 1], sg);
 		}
+		own[nd * 4]++; own[nd * 4 + 1] += (sg * sg + SQUARE / 2) / SQUARE;
+		own[nd * 4 + 2] += sh; own[nd * 4 + 3] += sg;
 	}
 	for (int q = 0; q < 8; q++) part[q * GROUP + tid] = own[q];
 	SYNC;
@@ -684,7 +711,11 @@ const PAIR: &str = "
 		if (tid < s) for (int q = 0; q < 8; q++) part[q * GROUP + tid] += part[q * GROUP + tid + s];
 		SYNC;
 	}
-	if (bid == 0 && tid < 8) o1[tid] = part[tid * GROUP];
+	if (bid == 0 && tid < 8) {
+		float uh = i7[0], ug = i7[1], v = float(part[tid * GROUP]);
+		uint q = tid & 3u;
+		o1[tid] = q == 0 ? v : q == 1 ? v * float(SQUARE) * ug * ug : q == 2 ? v * uh : v * ug;
+	}
 	for (uint i = tid; i < uint(used) * LOOKS * CELLS * CELLS * 2; i += GROUP)
 		o0[bid * PAIRS * LOOKS * CELLS * CELLS * 2 + i] = h[i];
 ";
@@ -727,7 +758,8 @@ const LEAD: &str = "
 /// Gives a node the split that does best with those after it, if that is
 /// clearly better than the one that does best alone. Buffers: tree, sums,
 /// waits; the cuts' scores, the nodes' rows, lists, codes, statistics,
-/// nodes, number of rows, features, scale, histograms.
+/// nodes, number of rows, features, scale, histograms, the places of the
+/// sample if rows were drawn and their number.
 const REFINE: &str = "
 	SHARED int h[2 * NEAR * CELLS * 2];
 	SHARED float part[GROUP];
@@ -772,22 +804,28 @@ const REFINE: &str = "
 	// before and after together.
 	int n = i7[2 * f] + 1 + i7[2 * f + 1], low = (cut * n + CELLS - 1) / CELLS;
 	int then[2] = {pick[2], pick[3]};
-	int ns[2] = {i7[2 * then[0]] + 1 + i7[2 * then[0] + 1], i7[2 * then[1]] + 1 + i7[2 * then[1] + 1]};
+	int ns[2] = {by_(i7[2 * then[0]] + 1 + i7[2 * then[0] + 1]), by_(i7[2 * then[1]] + 1 + i7[2 * then[1] + 1])};
 	float mean = i8[8] / float(i6[0]) / ug;
 	int most = 5.0f * mean < 32767.0f ? int(5.0f * mean) + 1 : 32767;
-	uint all = uint(i6[0]) / RUN, many = all < SAMPLE / RUN ? all : SAMPLE / RUN;
-	for (uint k = tid; k < many; k += GROUP) {
-		uint first = run_(k, many, all) * RUN;
-		for (uint r = first; r < first + RUN; r++) {
-			if (int(i5[uint(@at) + r]) != node) continue;
-			int sh = (i4[r] << 16) >> 16, sg = within_(i4[r] >> 16, most);
-			int a = int(i3[uint(f) * uint(@room) + r]) - low + 1;
-			a = a < 0 ? 0 : a < NEAR ? a : NEAR - 1;
-			for (int e = 0; e < 2; e++) {
-				int b = cell_(int(i3[uint(then[e]) * uint(@room) + r]), ns[e]);
-				adds(&h[((e * NEAR + a) * CELLS + b) * 2], sh);
-				adds(&h[((e * NEAR + a) * CELLS + b) * 2 + 1], sg);
-			}
+#if DRAWS
+	uint many = i11[0] < 2 * SAMPLE ? uint(i11[0]) : uint(2 * SAMPLE);
+#else
+	uint many = sample_(uint(i6[0]));
+#endif
+	for (uint i = tid; i < many; i += GROUP) {
+#if DRAWS
+		uint r = uint(i10[i]);
+#else
+		uint r = spread_(i, uint(i6[0]));
+#endif
+		if (int(i5[uint(@at) + r]) != node) continue;
+		int sh = (i4[r] << 16) >> 16, sg = within_(i4[r] >> 16, most);
+		int a = int(i3[uint(f) * uint(@room) + r]) - low + 1;
+		a = a < 0 ? 0 : a < NEAR ? a : NEAR - 1;
+		for (int e = 0; e < 2; e++) {
+			int b = cell_(int(i3[uint(then[e]) * uint(@room) + r]), ns[e]);
+			adds(&h[((e * NEAR + a) * CELLS + b) * 2], sh);
+			adds(&h[((e * NEAR + a) * CELLS + b) * 2 + 1], sg);
 		}
 	}
 	SYNC;
@@ -1010,7 +1048,7 @@ fn source(d: Dialect, plan: &Plan, t: &Text<'_>) -> String {
     let consts = format!(
         "#define GROUP {GROUP}\n#define HEAP {HEAP}\n#define SLOTS {SLOTS}\n#define PASS {PASS}\n\
          #define RUN {RUN}\n#define SPAN {SPAN}\n#define CELLS {CELLS}\n#define SAMPLE {SAMPLE}\n\
-         #define LOOKS {LOOKS}\n#define PAIRS {PAIRS}\n#define NEAR (2 * SLOTS / CELLS + 3)\n\
+         #define SQUARE 32768\n#define LOOKS {LOOKS}\n#define PAIRS {PAIRS}\n#define NEAR (2 * SLOTS / CELLS + 3)\n\
          #define OUTPUTS {}\n#define DRAWS {}\n",
         plan.outputs,
         u8::from(plan.draw.is_some()),
@@ -1071,14 +1109,14 @@ impl Kernels {
         Ok(Self {
             grad: make(&[F, F, F, F], &[F, B, F], &["n", "stride"], GRAD)?,
             rate: make(
-                &[F, I, I, I, I, I],
+                &[F, I, I, I, I, I, I],
                 &[F, F, F],
                 &["groups", "outputs", "c", "n", "want", "stride", "room"],
                 RATE,
             )?,
             draw: if draws {
-                let p = ["c", "n", "stride", "seed", "room"];
-                make(&[I, I, I], &[F, F, F], &p, DRAW)?
+                let p = ["c", "n", "stride", "seed", "room", "share"];
+                make(&[I, I, I, I, I], &[F, F, F], &p, DRAW)?
             } else {
                 make(&[I, B], &[F, F, F], &["c", "n", "stride", "seed"], TAKE)?
             },
@@ -1112,7 +1150,7 @@ impl Kernels {
             )?,
             pair: make(
                 &[I, F],
-                &[B, I, B, I, I, I, I, F],
+                &[B, I, B, I, I, I, I, F, I, I],
                 &["level", "c", "m", "turns", "room", "at"],
                 PAIR,
             )?,
@@ -1124,7 +1162,7 @@ impl Kernels {
             )?,
             refine: make(
                 &[I, I, I],
-                &[I, F, I, B, I, B, I, I, F, I],
+                &[I, F, I, B, I, B, I, I, F, I, I, I],
                 &[
                     "level", "c", "m", "turns", "room", "at", "d", "lambda", "alpha", "delta",
                     "least",
@@ -1246,6 +1284,8 @@ impl Forge {
             lists,
             paired,
             wait,
+            picked: draws(2 * SAMPLE)?,
+            picks: new(1)?,
             grid: new(pairs * LOOKS * CELLS * CELLS * 2)?,
             seen: new(LOOKS * 4)?,
             leads: new(LOOKS * paired * (CELLS - 1) * 4)?,
@@ -1319,6 +1359,7 @@ impl Forge {
                 self.sums.written(),
                 self.whole.written(),
                 self.slot.written(),
+                self.picks.written(),
                 self.sizes.device()?,
                 self.g.device()?,
                 self.h.device()?,
@@ -1338,8 +1379,20 @@ impl Forge {
         // Where the nodes of this tree's rows start.
         let (codes, node, at) = if draws {
             let (rows, count) = (self.rows.written(), self.count.written());
-            let bufs = [rows, count, self.stats.written(), g, h, scale];
-            let params = [out, n, stride, seed, int(room)];
+            let (picked, picks) = (self.picked.written(), self.picks.written());
+            let bufs = [
+                rows,
+                count,
+                self.stats.written(),
+                picked,
+                picks,
+                g,
+                h,
+                scale,
+            ];
+            // The share of the rows drawn that looks take.
+            let share = SAMPLE as f32 / p.draw.unwrap_or(1).max(SAMPLE) as f32;
+            let params = [out, n, stride, seed, int(room), bits(share)];
             launch(dev, k.draw, int(over).unsigned_abs(), &bufs, &params, err)?;
             let (codes, node) = (self.drawn.written(), self.node.written());
             let bufs = [codes, node, self.codes.device()?, rows, count];
@@ -1355,6 +1408,7 @@ impl Forge {
         };
         let (stats, count) = (self.stats.device()?, self.count.device()?);
         let hist = self.hist.written();
+        let (picked, picks) = (self.picked.device()?, self.picks.device()?);
         let (feats, best) = (self.feats.device()?, self.best.written());
         let (tree, sums, slot) = (
             self.tree.written(),
@@ -1426,7 +1480,7 @@ impl Forge {
                 let lists = self.lists.device()?;
                 let (m, turns) = (self.paired, int(self.turns));
                 let bufs = [
-                    grid, seen, codes, stats, node, count, wait, lists, feats, scale,
+                    grid, seen, codes, stats, node, count, wait, lists, feats, scale, picked, picks,
                 ];
                 let params = [l, out, int(m), turns, int(room), int(at)];
                 let all = int((m * (m - 1) / 2).div_ceil(PAIRS)).unsigned_abs();
@@ -1438,7 +1492,7 @@ impl Forge {
                 launch(dev, k.lead, all, &bufs, &params, err)?;
                 let bufs = [
                     tree, sums, wait, leads, seen, lists, codes, stats, node, count, feats, scale,
-                    hist,
+                    hist, picked, picks,
                 ];
                 let params = [
                     l,

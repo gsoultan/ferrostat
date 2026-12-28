@@ -714,7 +714,7 @@ macro_rules! boost_setters {
         /// By default squared error draws 262,144 and the other losses
         /// 98,304. Without lines in the leaves (see
         /// [`linear_leaves`](Self::linear_leaves)) squared error takes every
-        /// row, and the others draw 131,072.
+        /// row, and the others draw 131,072, as they do on a GPU.
         ///
         /// `usize::MAX` always takes every row, as do `subsample` below 1,
         /// quantile loss, `colsample_bylevel` or `colsample_bynode` below 1,
@@ -1510,8 +1510,11 @@ fn boost(
         },
         obj,
         depth: params.max_depth,
-        // Its trees have no lines.
-        draw: Some(want(0)).filter(|&w| w < n / 2),
+        draw: Some(match obj {
+            Obj::Squared => want(lines),
+            _ => want(0),
+        })
+        .filter(|&w| w < n / 2),
         crit: [
             params.lambda,
             params.alpha,
