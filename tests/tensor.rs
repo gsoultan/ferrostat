@@ -511,3 +511,18 @@ fn results_do_not_depend_on_thread_count() {
     let one = looma::with_max_threads(1, run);
     assert_eq!(many, one);
 }
+
+/// Gradients so small that products with them may not be normal numbers count
+/// as 0, and those a little larger don't.
+#[test]
+fn faint_gradients_are_dropped_before_they_slow_products() {
+    let mut t = Tape::<f32>::new();
+    let w = t.param(Tensor::full(&[3, 2], 0.5).unwrap()).unwrap();
+    let x = t
+        .input(&Tensor::from_vec(&[1, 3], vec![1.0, 0.01, 2.0]).unwrap())
+        .unwrap();
+    let y = t.matmul(x, w).unwrap();
+    t.backward_with(y, &[1e-31, 1e-30]).unwrap();
+    let g = t.grad(w).unwrap().to_vec();
+    assert_eq!(g, [0.0, 1e-30, 0.0, 0.01 * 1e-30, 0.0, 2e-30]);
+}
