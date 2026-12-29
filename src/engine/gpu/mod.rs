@@ -19,12 +19,19 @@ mod lines;
 mod mem;
 #[cfg(target_os = "macos")]
 mod metal;
+mod pictures;
 #[cfg(test)]
 mod tests;
 mod tiled;
 mod trees;
 
 pub(super) use mem::Mem;
+#[cfg(test)]
+pub(crate) use pictures::pupils;
+pub(crate) use pictures::{
+    Layer as PictureLayer, Pixels, Plan as PicturePlan, Pupil, Rates as PictureRates, Take,
+    Weights as PictureWeights, SHARD as PICTURE_SHARD,
+};
 pub(crate) use trees::{Forge, Grad, Grown, Plan as TreePlan, BATCH, MAX_DEPTH};
 
 use super::backend::{Arg, Back, Backend, Buf, Cpu, Kernel, KernelOp};

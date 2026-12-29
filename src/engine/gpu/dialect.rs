@@ -27,6 +27,8 @@ pub(super) enum Ty {
     Bf,
     Half,
     Byte,
+    /// Numbers of the kernels' own type `real`, which takes no conversion.
+    Real,
 }
 
 impl Ty {
@@ -37,6 +39,7 @@ impl Ty {
             Ty::I => "int",
             Ty::Bf | Ty::Half => "ushort",
             Ty::Byte => "uchar",
+            Ty::Real => "real",
         }
     }
 

@@ -35,4 +35,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --release --lib engine::gpu -- --nocapture
+      - run: cargo test --release --lib -- engine::gpu cnn::forged --nocapture

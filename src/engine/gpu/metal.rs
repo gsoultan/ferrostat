@@ -190,7 +190,7 @@ struct Queue {
 }
 
 /// The size of a result, of the matrices between, and how they are read.
-type Shape = (bool, bool, usize, usize, usize);
+type Shape = (bool, bool, usize, usize, usize, bool);
 
 pub(super) struct Metal {
     objc: Objc,
@@ -199,7 +199,7 @@ pub(super) struct Metal {
     shaders: bool,
     tensors: bool,
     work: Mutex<Queue>,
-    /// The compiled kernels by source.
+    /// The compiled kernels by source; 0 is one that the compiler refused.
     kernels: Mutex<HashMap<String, usize>>,
     /// The products of Metal Performance Shaders.
     products: Mutex<HashMap<Shape, usize>>,
@@ -262,7 +262,8 @@ impl Metal {
             products: Mutex::default(),
         };
         // The system must know the operations too, as macOS 26 does.
-        metal.tensors = new && metal.pipeline(&tensors(false, false), SIMDS * SIMD).is_ok();
+        let plain = tensors([false; 2], [false; 3], false);
+        metal.tensors = new && metal.pipeline(&plain, SIMDS * SIMD).is_ok();
         Ok(metal)
     }
 
@@ -386,8 +387,10 @@ impl Metal {
     fn pipeline(&self, src: &str, threads: usize) -> Result<Id> {
         const V4: usize = 4 << 16;
         let mut all = lock(&self.kernels);
-        if let Some(&k) = all.get(src) {
-            return Ok(k as Id);
+        match all.get(src) {
+            Some(0) => return Err(REFUSED),
+            Some(&k) => return Ok(k as Id),
+            None => {}
         }
         let o = &self.objc;
         let _pool = o.pool();
@@ -412,6 +415,7 @@ impl Metal {
             if lib.1.is_null() {
                 #[cfg(test)]
                 self.explain(why, src);
+                all.insert(src.into(), 0);
                 return Err(REFUSED);
             }
             let f = Own(
@@ -426,6 +430,7 @@ impl Metal {
             if p.is_null() {
                 #[cfg(test)]
                 self.explain(why, src);
+                all.insert(src.into(), 0);
                 return Err(REFUSED);
             }
             if send!(o, p, c"maxTotalThreadsPerThreadgroup" => usize) < threads {
@@ -435,6 +440,17 @@ impl Metal {
             all.insert(src.into(), word(p));
             Ok(p)
         }
+    }
+
+    /// The kernel of a tensor product with its parameters and groups, where the
+    /// system takes its kinds of numbers.
+    fn tensor(&self, g: &Gemm) -> Option<(Id, [i32; 10], usize)> {
+        if !self.tensors {
+            return None;
+        }
+        let (p, groups) = sizes(g)?;
+        let k = self.pipeline(&tiled(g), SIMDS * SIMD).ok()?;
+        Some((k, p, groups))
     }
 
     /// Prints what the compiler says.
@@ -507,7 +523,7 @@ impl Metal {
     ///
     /// The buffers must hold what `g` reaches.
     unsafe fn shade(&self, g: &Gemm, bufs: [u64; 3]) -> Result<()> {
-        const F32: u32 = 0x1000_0000 | 32;
+        const FLOATS: u32 = 0x1000_0000;
         let o = &self.objc;
         let _pool = o.pool();
         let q = &mut *lock(&self.work);
@@ -524,14 +540,15 @@ impl Metal {
         // released, and the command buffer retains what it uses. The
         // matrices lie within the buffers, as the caller promises.
         unsafe {
-            let shape = (g.a.trans, g.b.trans, g.m, g.n, g.k);
+            let shape = (g.a.trans, g.b.trans, g.m, g.n, g.k, g.add);
             let kernel = match all.get(&shape) {
                 Some(&k) => k as Id,
                 None => {
                     let k = send!(o, o.alloc(c"MPSMatrixMultiplication"),
                         c"initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"
                         (self.device, Id) (g.a.trans.into(), u8) (g.b.trans.into(), u8)
-                        (g.m, usize) (g.n, usize) (g.k, usize) (1.0, f64) (0.0, f64) => Id);
+                        (g.m, usize) (g.n, usize) (g.k, usize) (1.0, f64)
+                        (f64::from(u8::from(g.add)), f64) => Id);
                     if k.is_null() {
                         return Err(FAILED);
                     }
@@ -539,22 +556,23 @@ impl Metal {
                     k
                 }
             };
-            let matrix = |b: u64, m: &Matrix| {
+            let matrix = |b: u64, m: &Matrix, half: bool| {
+                let (size, bits) = if half { (2, 16) } else { (4, 32) };
                 let class = (o.class)(c"MPSMatrixDescriptor".as_ptr());
                 let d = send!(o, class,
                     c"matrixDescriptorWithRows:columns:matrices:rowBytes:matrixBytes:dataType:"
                     (m.rows, usize) (m.cols, usize) (g.batch, usize)
-                    (4 * m.ld, usize) (4 * m.stride, usize) (F32, u32) => Id);
+                    (size * m.ld, usize) (size * m.stride, usize) (FLOATS | bits, u32) => Id);
                 Own(
                     o,
                     send!(o, o.alloc(c"MPSMatrix"), c"initWithBuffer:offset:descriptor:"
-                        (b as Id, Id) (4 * m.offset, usize) (d, Id) => Id),
+                        (b as Id, Id) (size * m.offset, usize) (d, Id) => Id),
                 )
             };
             let (c, a, b) = (
-                matrix(bufs[0], &result),
-                matrix(bufs[1], &g.a),
-                matrix(bufs[2], &g.b),
+                matrix(bufs[0], &result, g.half[0]),
+                matrix(bufs[1], &g.a, g.half[1]),
+                matrix(bufs[2], &g.b, g.half[2]),
             );
             if [&c, &a, &b].iter().any(|m| m.1.is_null()) {
                 return Err(FAILED);
@@ -576,6 +594,7 @@ impl Drop for Metal {
         let _ = self.wait();
         let all = (lock(&self.kernels).drain().map(|k| k.1))
             .chain(lock(&self.products).drain().map(|k| k.1))
+            .filter(|&k| k != 0)
             .collect::<Vec<_>>();
         for x in all
             .into_iter()
@@ -586,6 +605,11 @@ impl Drop for Metal {
             unsafe { release(&self.objc, x) };
         }
     }
+}
+
+/// What compiles a tensor product.
+fn tiled(g: &Gemm) -> String {
+    tensors([g.a.trans, g.b.trans], g.half, g.add)
 }
 
 /// The parameters of a tensor product, or `None` if one is too large.
@@ -617,16 +641,20 @@ fn sizes(g: &Gemm) -> Option<([i32; 10], usize)> {
 ///
 /// The first extent of a tensor is the innermost. An operand stored as the
 /// transpose of what it stands for has its extents swapped.
-fn tensors(left: bool, right: bool) -> String {
+fn tensors([left, right]: [bool; 2], half: [bool; 3], add: bool) -> String {
+    let [tc, ta, tb] = half.map(|h| if h { "half" } else { "float" });
+    let mode = if add {
+        "multiply_accumulate"
+    } else {
+        "multiply"
+    };
     let mut s = String::from(
         "#include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
-typedef tensor<device float, dextents<int32_t, 2>, tensor_inline> fmatrix;
-kernel void k(device float* o0 [[buffer(0)]], device float* i0 [[buffer(1)]], device float* i1 [[buffer(2)]], constant int* p [[buffer(3)]], uint bid [[threadgroup_position_in_grid]]) {
-	int m = p[0], n = p[1], kk = p[2];
+typedef dextents<int32_t, 2> sides;
 ",
     );
     let (ea, sa) = if left {
@@ -642,16 +670,18 @@ kernel void k(device float* o0 [[buffer(0)]], device float* i0 [[buffer(1)]], de
     let up = TILE - 1;
     let _ = write!(
         s,
-        "\tint across = (n + {up}) / {TILE}, tiles = across * ((m + {up}) / {TILE});
+        "kernel void k(device {tc}* o0 [[buffer(0)]], device {ta}* i0 [[buffer(1)]], device {tb}* i1 [[buffer(2)]], constant int* p [[buffer(3)]], uint bid [[threadgroup_position_in_grid]]) {{
+	int m = p[0], n = p[1], kk = p[2];
+	int across = (n + {up}) / {TILE}, tiles = across * ((m + {up}) / {TILE});
 	int batch = int(bid) / tiles, tile = int(bid) % tiles;
 	int row = tile / across * {TILE}, col = tile % across * {TILE};
-	fmatrix a(i0 + p[3] + batch * p[5], dextents<int32_t, 2>({ea}), array<int32_t, 2>({{1, p[4]}}));
-	fmatrix b(i1 + p[6] + batch * p[8], dextents<int32_t, 2>({eb}), array<int32_t, 2>({{1, p[7]}}));
-	fmatrix c(o0 + batch * p[9], dextents<int32_t, 2>(n, m), array<int32_t, 2>({{1, n}}));
+	tensor<device {ta}, sides, tensor_inline> a(i0 + p[3] + batch * p[5], sides({ea}), array<int32_t, 2>({{1, p[4]}}));
+	tensor<device {tb}, sides, tensor_inline> b(i1 + p[6] + batch * p[8], sides({eb}), array<int32_t, 2>({{1, p[7]}}));
+	tensor<device {tc}, sides, tensor_inline> c(o0 + batch * p[9], sides(n, m), array<int32_t, 2>({{1, n}}));
 	auto ta = a.slice({sa});
 	auto tb = b.slice({sb});
 	auto tc = c.slice(col, row);
-	constexpr auto desc = matmul2d_descriptor({TILE}, {TILE}, static_cast<int>(dynamic_extent), {left}, {right}, false);
+	constexpr auto desc = matmul2d_descriptor({TILE}, {TILE}, static_cast<int>(dynamic_extent), {left}, {right}, false, matmul2d_descriptor::mode::{mode});
 	matmul2d<desc, execution_simdgroups<{SIMDS}>> op;
 	op.run(ta, tb, tc);
 }}
@@ -733,18 +763,14 @@ impl Driver for Metal {
         // The shaders read the matrices of a batch one right after another,
         // whatever stride they are told.
         let packed = |m: &Matrix| g.batch == 1 || m.stride == m.rows * m.ld;
-        self.tensors && g.work() >= TENSORS && sizes(g).is_some()
+        self.tensors && g.work() >= TENSORS && self.tensor(g).is_some()
             || self.shaders && g.work() >= SHADERS && packed(&g.a) && packed(&g.b)
     }
 
     unsafe fn product(&self, g: &Gemm, bufs: [u64; 3]) -> Result<()> {
-        if self.tensors {
-            if let Some((p, groups)) = sizes(g) {
-                let threads = SIMDS * SIMD;
-                let k = self.pipeline(&tensors(g.a.trans, g.b.trans), threads)?;
-                // SAFETY: as the caller promises.
-                return unsafe { self.encode(k, [groups, threads], &bufs, &p, None) };
-            }
+        if let Some((k, p, groups)) = self.tensor(g) {
+            // SAFETY: as the caller promises.
+            return unsafe { self.encode(k, [groups, SIMDS * SIMD], &bufs, &p, None) };
         }
         // SAFETY: as the caller promises.
         unsafe { self.shade(g, bufs) }

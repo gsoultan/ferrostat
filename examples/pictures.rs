@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ferrostat::data::read_idx;
+use ferrostat::engine::Device;
 use ferrostat::ml::{ConvClassifier, Pictures};
 use ferrostat::random::Rng;
 use std::time::Instant;
@@ -66,6 +67,12 @@ fn main() {
             "rate" => m.learning_rate(v.parse().unwrap()),
             "smooth" => m.smoothing(v.parse().unwrap()),
             "flips" => m.flips(v == "1"),
+            "device" => m.device(match v {
+                "metal" => Device::Metal,
+                "cuda" => Device::Cuda(0),
+                "rocm" => Device::Rocm(0),
+                _ => Device::Cpu,
+            }),
             "widths" => {
                 let w: Vec<usize> = v.split(',').map(|v| v.parse().unwrap()).collect();
                 m.widths(&w)

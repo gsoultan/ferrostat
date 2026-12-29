@@ -7,7 +7,8 @@ use ferrostat::engine::{default_device, set_default_device, Device, Engine};
 use ferrostat::linalg::Matrix;
 use ferrostat::llm::Pretrained;
 use ferrostat::ml::{
-    GradientBoostingClassifier, GradientBoostingRegressor, Loss, Predict, PredictProba,
+    ConvClassifier, GradientBoostingClassifier, GradientBoostingRegressor, Loss, Pictures, Predict,
+    PredictProba,
 };
 use ferrostat::random::Rng;
 use ferrostat::StatError;
@@ -169,6 +170,42 @@ fn boosters(d: Device) {
     );
 }
 
+/// Bright bars, upright or lying, on dark pictures of 12 × 12.
+fn bars(n: usize, seed: u64) -> (Vec<u8>, Vec<usize>) {
+    let mut r = Rng::seed_from_u64(seed);
+    let (mut x, mut y) = (vec![0u8; n * 144], Vec::new());
+    for picture in x.as_chunks_mut::<144>().0 {
+        picture.fill_with(|| (r.next_f64() * 100.0) as u8);
+        let (at, kind) = ((r.next_f64() * 12.0) as usize, r.next_f64() < 0.5);
+        for i in 0..12 {
+            picture[if kind { i * 12 + at } else { at * 12 + i }] = 200;
+        }
+        y.push(usize::from(kind));
+    }
+    (x, y)
+}
+
+/// The device's networks for pictures tell them apart, too.
+fn pictures(d: Device) {
+    let ((x, y), (xt, yt)) = (bars(320, 1), bars(200, 2));
+    let x = Pictures::new(&x, [12, 12, 1]).unwrap();
+    let xt = Pictures::new(&xt, [12, 12, 1]).unwrap();
+    let m = ConvClassifier::new()
+        .widths(&[8, 12])
+        .epochs(10.0)
+        .device(d);
+    let fit = || m.clone().fit(&x, &y, &mut Rng::seed_from_u64(3)).unwrap();
+    let on = fit();
+    assert_eq!(on, fit());
+    let share = wrong(&on.predict(&xt).unwrap(), &yt);
+    assert!(share < 0.03, "{d:?}: {share}");
+    // Too large for a device.
+    let wide = vec![0u8; 100 * 80 * 4];
+    let wide = Pictures::new(&wide, [100, 80, 1]).unwrap();
+    let r = m.fit(&wide, &[0, 1, 0, 1], &mut Rng::seed_from_u64(0));
+    assert!(matches!(r, Err(StatError::Unsupported(_))));
+}
+
 /// One test: the default device is the whole program's.
 #[test]
 fn a_device_is_chosen() {
@@ -181,6 +218,10 @@ fn a_device_is_chosen() {
     let (x, y) = table(100, 1);
     let m = GradientBoostingRegressor::new(1).device(Device::Metal);
     assert!(m.fit(&x, &y, &mut Rng::seed_from_u64(0)).is_err());
+    let (x, y) = bars(8, 1);
+    let x = Pictures::new(&x, [12, 12, 1]).unwrap();
+    let m = ConvClassifier::new().widths(&[8]).device(Device::Metal);
+    assert!(m.fit(&x, &y, &mut Rng::seed_from_u64(0)).is_err());
     let want = logits();
 
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fake_gpu");
@@ -190,6 +231,7 @@ fn a_device_is_chosen() {
     };
     for d in [Device::Cuda(0), Device::Rocm(1)] {
         boosters(d);
+        pictures(d);
         assert!(matches!(
             Engine::on(Device::Rocm(9)),
             Err(StatError::Unsupported(_))

@@ -550,8 +550,8 @@ impl Driver for Cu {
         })
     }
 
-    fn library(&self, _: &Gemm) -> bool {
-        self.blas.is_some()
+    fn library(&self, g: &Gemm) -> bool {
+        self.blas.is_some() && g.half == [false; 3]
     }
 
     unsafe fn product(&self, g: &Gemm, bufs: [u64; 3]) -> Result<()> {
@@ -568,7 +568,7 @@ impl Driver for Cu {
         };
         let place = |b: u64, m: &Matrix| b + 4 * m.offset as u64;
         let stride = |v: usize| i64::try_from(v).map_err(|_| FAILED);
-        let (one, zero) = (1.0f32, 0.0f32);
+        let (one, keep) = (1.0f32, f32::from(u8::from(g.add)));
         let _one = self.products.lock().unwrap_or_else(PoisonError::into_inner);
         // The library's matrices are column by column, which are ours
         // transposed: cᵀ = bᵀ·aᵀ.
@@ -588,7 +588,7 @@ impl Driver for Cu {
                 place(bufs[1], &g.a),
                 int(g.a.ld)?,
                 stride(g.a.stride)?,
-                &raw const zero,
+                &raw const keep,
                 bufs[0],
                 int(g.n)?,
                 stride(g.m * g.n)?,

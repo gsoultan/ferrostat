@@ -28,6 +28,10 @@ pub(super) struct Gemm {
     pub(super) n: usize,
     pub(super) k: usize,
     pub(super) batch: usize,
+    /// Which of the result and the operands are of 16 bits, not 32.
+    pub(super) half: [bool; 3],
+    /// Whether the products are added to what the result holds.
+    pub(super) add: bool,
 }
 
 impl Gemm {
@@ -102,6 +106,8 @@ impl Gemm {
                 n,
                 k: kk,
                 batch,
+                half: [false; 3],
+                add: false,
             })
     }
 }
