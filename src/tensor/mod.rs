@@ -87,6 +87,8 @@ pub trait Float:
     const NEG_INFINITY: Self;
     /// The type's machine epsilon.
     const EPSILON: Self;
+    /// The smallest positive normal number of the type.
+    const MIN_POSITIVE: Self;
     /// Whether values carry a tangent ([`Dual`]): operations that compute
     /// through `f64` refuse them rather than drop it.
     const DUAL: bool = false;
@@ -206,6 +208,7 @@ macro_rules! float_impl {
             const ONE: Self = 1.0;
             const NEG_INFINITY: Self = <$t>::NEG_INFINITY;
             const EPSILON: Self = <$t>::EPSILON;
+            const MIN_POSITIVE: Self = <$t>::MIN_POSITIVE;
             #[inline(always)]
             fn from_f64(v: f64) -> Self {
                 v as $t
