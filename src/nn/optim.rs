@@ -7,6 +7,7 @@
 
 use looma::prelude::*;
 
+use crate::engine::{simd, Job};
 use crate::error::{Result, StatError};
 use crate::tensor::{Float, Tape, Var};
 
@@ -349,7 +350,16 @@ impl<T: Float> Optimizer<T> {
                 slot.1.resize(w.len(), T::ZERO);
             }
             let (m, v) = (&mut slot.0[..], &mut slot.1[..]);
-            let f = |w: &mut [T], g: &[T], m: &mut [T], v: &mut [T]| k.apply(w, g, m, v, first);
+            let f = |w: &mut [T], g: &[T], m: &mut [T], v: &mut [T]| {
+                simd(Apply {
+                    step: &k,
+                    w,
+                    g,
+                    m,
+                    v,
+                    first,
+                });
+            };
             dispatch(w, g, m, v, need, f);
         }
         Ok(())
@@ -363,10 +373,14 @@ impl<T: Float> Optimizer<T> {
         let bc2 = 1.0 - b2.powf(t);
         let tf = T::from_f64;
         let (mut a, mut b, mut flag) = (0.0, 0.0, false);
+        let mut eps = self.eps;
         match self.kind {
             Kind::Adam | Kind::AdamW => {
-                a = lr / bc1;
+                // `lr / bc1 · m / (√(v / bc2) + eps)`, with one division for
+                // each weight rather than two.
                 b = bc2.sqrt();
+                a = lr / bc1 * b;
+                eps *= b;
             }
             Kind::Adagrad => a = lr / (1.0 + (t - 1.0) * self.lr_decay),
             Kind::Adamax => a = lr / bc1,
@@ -402,9 +416,10 @@ impl<T: Float> Optimizer<T> {
             b2: tf(b2),
             one_b1: tf(1.0 - b1),
             one_b2: tf(1.0 - b2),
-            eps: tf(self.eps),
+            eps: tf(eps),
             wd: tf(self.weight_decay),
             coef: tf(coef),
+            faint: tf(T::MIN_POSITIVE.to_f64().sqrt() * (1.0 + 1e-6) / (1.0 - b2).sqrt().max(1e-3)),
             momentum: tf(self.momentum),
             damp: tf(1.0 - self.dampening),
             nesterov: self.nesterov,
@@ -438,43 +453,93 @@ struct Step<T> {
     b2: T,
     one_b1: T,
     one_b2: T,
+    /// What keeps the division finite; for Adam, times √bc2.
     eps: T,
     wd: T,
     coef: T,
+    /// The least size of a gradient whose square is a normal number.
+    faint: T,
     momentum: T,
     damp: T,
     nesterov: bool,
     decay: T,
     inv_bc1: T,
     bc2: T,
-    /// Kind-specific: Adam's lr/bc1, Adagrad's and Adamax's lr, NAdam's
+    /// Kind-specific: Adam's lr·√bc2/bc1, Adagrad's and Adamax's lr, NAdam's
     /// gradient coefficient, RAdam's rectified lr.
     a: T,
-    /// Kind-specific: √bc2 (Adam, RAdam), NAdam's momentum coefficient.
+    /// Kind-specific: √bc2 (RAdam), NAdam's momentum coefficient.
     b: T,
     /// RAdam: whether the variance is rectified.
     flag: bool,
 }
 
+/// A [`Step`] over one run of elements, for [`simd`] to compile for the
+/// vector units of each kind of CPU.
+struct Apply<'a, T> {
+    step: &'a Step<T>,
+    w: &'a mut [T],
+    g: &'a [T],
+    m: &'a mut [T],
+    v: &'a mut [T],
+    first: bool,
+}
+
+impl<T: Float> Job for Apply<'_, T> {
+    type Out = ();
+    #[inline(always)]
+    fn run(self) {
+        self.step.apply(self.w, self.g, self.m, self.v, self.first);
+    }
+}
+
 impl<T: Float> Step<T> {
+    /// `x`, or 0 where it is too small to be a normal number. An average of
+    /// gradients that have become 0, as those of a unit that no longer
+    /// answers have, shrinks to such a number and stays there, and x86
+    /// processors take a hundred times as long to compute with one. A dual
+    /// number stays as it is, for its derivative may be large where its value
+    /// is 0.
+    #[inline(always)]
+    fn normal(&self, x: T) -> T {
+        if !T::DUAL && x.abs() < T::MIN_POSITIVE {
+            T::ZERO
+        } else {
+            x
+        }
+    }
+
+    /// A gradient times the clipping coefficient, or 0 where its square is
+    /// too small to be a normal number.
+    #[inline(always)]
+    fn gradient(&self, g: T) -> T {
+        let d = g * self.coef;
+        if !T::DUAL && d.abs() < self.faint {
+            T::ZERO
+        } else {
+            d
+        }
+    }
+
     /// Updates `w` from `g` and the state `m`, `v` (empty when the method
     /// keeps less state).
+    #[inline(always)]
     fn apply(&self, w: &mut [T], g: &[T], m: &mut [T], v: &mut [T], first: bool) {
         let c = *self;
         match c.kind {
             Kind::Sgd => {
                 if m.is_empty() {
                     for (w, &g) in w.iter_mut().zip(g) {
-                        *w -= c.lr * (g * c.coef + c.wd * *w);
+                        *w -= c.lr * (c.normal(g * c.coef) + c.wd * *w);
                     }
                     return;
                 }
                 for ((w, &g), b) in w.iter_mut().zip(g).zip(m.iter_mut()) {
-                    let d = g * c.coef + c.wd * *w;
+                    let d = c.normal(g * c.coef) + c.wd * *w;
                     *b = if first {
                         d
                     } else {
-                        c.momentum * *b + c.damp * d
+                        c.normal(c.momentum * *b + c.damp * d)
                     };
                     let u = if c.nesterov { d + c.momentum * *b } else { *b };
                     *w -= c.lr * u;
@@ -483,26 +548,26 @@ impl<T: Float> Step<T> {
             Kind::Adam | Kind::AdamW => {
                 let adamw = c.kind == Kind::AdamW;
                 for ((w, &g), (m, v)) in w.iter_mut().zip(g).zip(m.iter_mut().zip(v.iter_mut())) {
-                    let mut d = g * c.coef;
+                    let mut d = c.gradient(g);
                     if adamw {
                         *w *= c.decay;
                     } else {
                         d += c.wd * *w;
                     }
-                    *m = c.b1 * *m + c.one_b1 * d;
-                    *v = c.b2 * *v + c.one_b2 * d * d;
-                    *w -= c.a * *m / (v.sqrt() / c.b + c.eps);
+                    *m = c.normal(c.b1 * *m + c.one_b1 * d);
+                    *v = c.normal(c.b2 * *v + c.one_b2 * d * d);
+                    *w -= c.a * *m / (v.sqrt() + c.eps);
                 }
             }
             Kind::RmsProp => {
                 for (j, (w, &g)) in w.iter_mut().zip(g).enumerate() {
-                    let d = g * c.coef + c.wd * *w;
+                    let d = c.gradient(g) + c.wd * *w;
                     let Some(sq) = m.get_mut(j) else { break };
-                    *sq = c.b2 * *sq + c.one_b2 * d * d;
+                    *sq = c.normal(c.b2 * *sq + c.one_b2 * d * d);
                     let u = d / (sq.sqrt() + c.eps);
                     match v.get_mut(j) {
                         Some(b) => {
-                            *b = c.momentum * *b + u;
+                            *b = c.normal(c.momentum * *b + u);
                             *w -= c.lr * *b;
                         }
                         None => *w -= c.lr * u,
@@ -511,7 +576,7 @@ impl<T: Float> Step<T> {
             }
             Kind::Adagrad => {
                 for ((w, &g), s) in w.iter_mut().zip(g).zip(m.iter_mut()) {
-                    let d = g * c.coef + c.wd * *w;
+                    let d = c.gradient(g) + c.wd * *w;
                     *s += d * d;
                     *w -= c.a * d / (s.sqrt() + c.eps);
                 }
@@ -519,26 +584,26 @@ impl<T: Float> Step<T> {
             Kind::Adadelta => {
                 for ((w, &g), (sq, acc)) in w.iter_mut().zip(g).zip(m.iter_mut().zip(v.iter_mut()))
                 {
-                    let d = g * c.coef + c.wd * *w;
-                    *sq = c.b2 * *sq + c.one_b2 * d * d;
+                    let d = c.gradient(g) + c.wd * *w;
+                    *sq = c.normal(c.b2 * *sq + c.one_b2 * d * d);
                     let delta = (*acc + c.eps).sqrt() / (*sq + c.eps).sqrt() * d;
-                    *acc = c.b2 * *acc + c.one_b2 * delta * delta;
+                    *acc = c.normal(c.b2 * *acc + c.one_b2 * delta * delta);
                     *w -= c.lr * delta;
                 }
             }
             Kind::Adamax => {
                 for ((w, &g), (m, u)) in w.iter_mut().zip(g).zip(m.iter_mut().zip(v.iter_mut())) {
-                    let d = g * c.coef + c.wd * *w;
-                    *m = c.b1 * *m + c.one_b1 * d;
+                    let d = c.gradient(g) + c.wd * *w;
+                    *m = c.normal(c.b1 * *m + c.one_b1 * d);
                     *u = (c.b2 * *u).max(d.abs() + c.eps);
                     *w -= c.a * *m / *u;
                 }
             }
             Kind::NAdam => {
                 for ((w, &g), (m, v)) in w.iter_mut().zip(g).zip(m.iter_mut().zip(v.iter_mut())) {
-                    let d = g * c.coef + c.wd * *w;
-                    *m = c.b1 * *m + c.one_b1 * d;
-                    *v = c.b2 * *v + c.one_b2 * d * d;
+                    let d = c.gradient(g) + c.wd * *w;
+                    *m = c.normal(c.b1 * *m + c.one_b1 * d);
+                    *v = c.normal(c.b2 * *v + c.one_b2 * d * d);
                     let den = (*v / c.bc2).sqrt() + c.eps;
                     *w -= c.a * d / den;
                     *w -= c.b * *m / den;
@@ -546,9 +611,9 @@ impl<T: Float> Step<T> {
             }
             Kind::RAdam => {
                 for ((w, &g), (m, v)) in w.iter_mut().zip(g).zip(m.iter_mut().zip(v.iter_mut())) {
-                    let d = g * c.coef + c.wd * *w;
-                    *m = c.b1 * *m + c.one_b1 * d;
-                    *v = c.b2 * *v + c.one_b2 * d * d;
+                    let d = c.gradient(g) + c.wd * *w;
+                    *m = c.normal(c.b1 * *m + c.one_b1 * d);
+                    *v = c.normal(c.b2 * *v + c.one_b2 * d * d);
                     let mhat = *m * c.inv_bc1;
                     if c.flag {
                         *w -= c.a * mhat * (c.b / (v.sqrt() + c.eps));
@@ -559,11 +624,11 @@ impl<T: Float> Step<T> {
             }
             Kind::Lion => {
                 for ((w, &g), m) in w.iter_mut().zip(g).zip(m.iter_mut()) {
-                    let d = g * c.coef;
+                    let d = c.normal(g * c.coef);
                     let u = c.b1 * *m + c.one_b1 * d;
                     *w *= c.decay;
                     *w -= c.lr * sign(u);
-                    *m = c.b2 * *m + c.one_b2 * d;
+                    *m = c.normal(c.b2 * *m + c.one_b2 * d);
                 }
             }
         }
@@ -604,6 +669,7 @@ where
     }
 }
 
+#[inline(always)]
 fn sign<T: Float>(v: T) -> T {
     if v > T::ZERO {
         T::ONE
@@ -666,6 +732,107 @@ pub mod schedule {
             cos(start, peak, e / up)
         } else {
             cos(peak, end, (e - up) / ((total - 1) as f64 - up))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::Tensor;
+
+    /// Some numbers that differ, of every size a gradient has.
+    fn numbers(n: usize, seed: u32) -> Vec<f32> {
+        let mut x = seed;
+        let mut next = || {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            x
+        };
+        (0..n)
+            .map(|_| {
+                let v = next() as f32 / u32::MAX as f32 - 0.5;
+                v * 10f32.powi(i32::from((next() >> 24) as u8) % 9 - 6)
+            })
+            .collect()
+    }
+
+    /// Every method.
+    fn all() -> [Optimizer<f32>; 13] {
+        let sgd = Optimizer::<f32>::sgd(0.1).weight_decay(0.01);
+        [
+            sgd.clone(),
+            sgd.clone().momentum(0.9),
+            sgd.momentum(0.9).nesterov(true),
+            Optimizer::adam(0.01).weight_decay(0.01),
+            Optimizer::adamw(0.01),
+            Optimizer::rmsprop(0.01),
+            Optimizer::rmsprop(0.01).momentum(0.9),
+            Optimizer::adagrad(0.01),
+            Optimizer::adadelta(1.0),
+            Optimizer::adamax(0.01),
+            Optimizer::nadam(0.01),
+            Optimizer::radam(0.01),
+            Optimizer::lion(0.001),
+        ]
+    }
+
+    /// The vector units change how fast a step is, not one bit of it.
+    #[test]
+    fn a_step_is_the_same_on_every_cpu() {
+        for mut opt in all() {
+            for n in [0, 1, 7, 16, 63, 1000] {
+                let start = numbers(n, 1);
+                let empty = |two: bool| match (opt.kind, two) {
+                    (Kind::Sgd, false) | (Kind::RmsProp, true) if opt.momentum == 0.0 => Vec::new(),
+                    _ => vec![0f32; n],
+                };
+                let one = (start.clone(), empty(false), empty(true));
+                let (mut plain, mut fast) = (one.clone(), one);
+                for t in 1..=8 {
+                    opt.t = t;
+                    let k = opt.constants(0.7);
+                    let g = numbers(n, 100 + t as u32);
+                    let first = t == 1;
+                    k.apply(&mut plain.0, &g, &mut plain.1, &mut plain.2, first);
+                    simd(Apply {
+                        step: &k,
+                        w: &mut fast.0,
+                        g: &g,
+                        m: &mut fast.1,
+                        v: &mut fast.2,
+                        first,
+                    });
+                }
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&plain.0), bits(&fast.0), "{:?} of {n}", opt.kind);
+                assert_eq!(bits(&plain.1), bits(&fast.1), "{:?} of {n}", opt.kind);
+                assert_eq!(bits(&plain.2), bits(&fast.2), "{:?} of {n}", opt.kind);
+                assert!(n == 0 || plain.0 != start, "{:?} learned nothing", opt.kind);
+            }
+        }
+    }
+
+    /// Once its gradient stays 0, or next to it, no weight leaves a number
+    /// behind that is too small to be a normal one, which a processor may
+    /// take a hundred times as long for.
+    #[test]
+    fn averages_of_nothing_become_nothing() {
+        for mut opt in all() {
+            let mut tape = Tape::<f32>::new();
+            let p = tape.param(Tensor::full(&[40], 0.5).unwrap()).unwrap();
+            for t in 0..3000_usize {
+                tape.reset();
+                tape.zero_grad();
+                let l = tape.sum_all(p).unwrap();
+                let size = [1.0, 1e-20, 0.0][t.div_ceil(1500)];
+                let l = tape.scale(l, size).unwrap();
+                tape.backward(l).unwrap();
+                opt.step(&mut tape).unwrap();
+            }
+            let left = opt.state.iter().flat_map(|(m, v)| m.iter().chain(v));
+            for x in left {
+                assert!(!x.is_subnormal(), "{:?} keeps {x:e}", opt.kind);
+            }
         }
     }
 }

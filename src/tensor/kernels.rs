@@ -63,6 +63,20 @@ pub(crate) fn update_all<T: Float>(d: &mut [T], f: impl Fn(T) -> T + Sync) {
     });
 }
 
+/// Makes the gradients 0 that are so small that their products with weights
+/// and inputs may not be normal numbers, below 2⁻¹⁰⁰ for `f32`. Examples a
+/// network is sure of have such gradients. They teach it nothing, but x86
+/// processors take a hundred times as long to compute with numbers that small.
+/// A dual number stays as it is, for its derivative may be large where its
+/// value is 0.
+pub(crate) fn drop_faint<T: Float>(d: &mut [T]) {
+    if T::DUAL {
+        return;
+    }
+    let least = T::MIN_POSITIVE * T::from_f64(f64::from(1u32 << 26));
+    update_all(d, |v| if v.abs() < least { T::ZERO } else { v });
+}
+
 /// `d[i] = f(x[i], d[i])` over equal-length slices.
 pub(crate) fn update<T: Float>(d: &mut [T], x: &[T], f: impl Fn(T, T) -> T + Sync) {
     par::rows(d, 1, 4, |first, block| {

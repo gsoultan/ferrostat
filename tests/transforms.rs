@@ -124,6 +124,28 @@ fn constant_functions_have_zero_derivatives_and_duals_refuse_f64_detours() {
     assert!(r.is_err());
 }
 
+/// Σ (x·W)²: its gradient is 0 at x = 0, its second derivatives 2·W·Wᵀ
+/// everywhere.
+fn f3<T: Float>(tape: &mut Tape<T>, x: Var) -> Result<Var> {
+    let w = konst(tape, &[2, 4], reference::W)?;
+    let xw = tape.matmul(x, w)?;
+    let squares = tape.mul(xw, xw)?;
+    tape.sum_all(squares)
+}
+
+#[test]
+fn second_derivatives_are_there_where_the_gradient_is_zero() {
+    let (w, x) = (reference::W, t(&[1, 2], &[0.0, 0.0]));
+    let at = |i: usize, j: usize| (0..4).map(|k| 2.0 * w[4 * i + k] * w[4 * j + k]).sum();
+    let want: [f64; 4] = [at(0, 0), at(0, 1), at(1, 0), at(1, 1)];
+    let hess = tensor::hessian(f3, &x).unwrap();
+    assert_close(hess.data(), &want, "hessian");
+    let v = t(&[1, 2], &[1.0, -2.0]);
+    let hv = tensor::hvp(f3, &x, &v).unwrap();
+    let want = [want[0] - 2.0 * want[1], want[2] - 2.0 * want[3]];
+    assert_close(hv.data(), &want, "hvp");
+}
+
 fn block(tape: &mut Tape<f64>, v: &[Var]) -> Result<Var> {
     let h = tape.matmul(v[0], v[1])?;
     let h = tape.tanh(h)?;

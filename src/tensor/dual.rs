@@ -142,6 +142,10 @@ impl<F: Float> Float for Dual<F> {
         re: F::EPSILON,
         du: F::ZERO,
     };
+    const MIN_POSITIVE: Self = Dual {
+        re: F::MIN_POSITIVE,
+        du: F::ZERO,
+    };
     const DUAL: bool = true;
 
     fn from_f64(v: f64) -> Self {

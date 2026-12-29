@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased: training keeps its speed
+
+- Training a network no longer gets slower with every epoch. The gradients of rows
+  it is sure of, and the averages Adam keeps of units that no longer answer, shrank
+  until they were too small to be normal numbers, which processors are about a
+  hundred times slower with. They become 0 now. On a 4-core Xeon, 25 epochs of two
+  layers of 256 over 16,000 rows take 3.1 s in place of 9.9 s, and one thread
+  takes 3.4 s in place of 26 s.
+- A step of an optimizer uses AVX2 and AVX-512 where there are any, with the same
+  bits on every CPU. Adam divides once for each weight, not twice, so a run can end
+  on other last digits than before.
+- `Float` has a new constant, `MIN_POSITIVE`.
+
 ## Unreleased: networks for tables learn on a GPU
 
 - `MlpClassifier::device` and `MlpRegressor::device` train on the GPU of a Mac, or

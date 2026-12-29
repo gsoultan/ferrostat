@@ -2116,6 +2116,12 @@ impl<T: Float> Tape<T> {
             let Some(mut dy) = self.nodes[i].grad.take() else {
                 continue;
             };
+            if matches!(
+                self.nodes[i].op,
+                Op::MatMul(..) | Op::Conv2d(..) | Op::ConvT(..) | Op::Conv3d(..)
+            ) {
+                k::drop_faint(&mut dy);
+            }
             let r = self.back(i, &mut dy);
             self.give(dy);
             r?;
