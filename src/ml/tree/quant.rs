@@ -746,6 +746,8 @@ impl<C: Criterion> QuantGrower<'_, C> {
         let root = self.plant(r, shape, idx, take(pool, hist_len)?, states)?;
         let mut nodes = vec![Node::leaf(0)];
         let mut sets: Vec<CatSet> = Vec::new();
+        // The feature that the last of them is of.
+        let mut of = usize::MAX;
         // Nodes that ended, with their statistics, and the last level's
         // pairs of leaves that kept their parent's range.
         let mut done: Vec<Cand> = Vec::new();
@@ -866,9 +868,12 @@ impl<C: Criterion> QuantGrower<'_, C> {
                                     "more than 65 534 category splits in one tree",
                                 ));
                             }
-                            // A level's nodes share theirs.
-                            if sets.last().is_none_or(|s| s.bits != bits) {
+                            // A level's nodes share theirs, but not with
+                            // another feature: how many columns a category
+                            // takes is kept with the set.
+                            if of != f || sets.last().is_none_or(|s| s.bits != bits) {
                                 sets.push(CatSet { bits, width: 0 });
+                                of = f;
                             }
                             (sets.len() - 1) as u16
                         }

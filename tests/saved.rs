@@ -267,6 +267,37 @@ fn one_hot_columns_are_read_as_categories() {
 }
 
 #[test]
+fn categories_of_two_columns_with_the_same_codes_stay_apart() {
+    // Of both runs the first column goes to the left, the only difference
+    // being how many columns there are; so do codes 0 of a third.
+    let mut v = Vec::new();
+    let mut y = Vec::new();
+    for i in 0..600 {
+        let (a, b, c) = (i % 4, i / 4 % 3, i / 12 % 5);
+        let mut row = [0.0; 8];
+        row[a] = 1.0;
+        row[4 + b] = 1.0;
+        row[7] = c as f64;
+        let first = |i: usize| f64::from(u8::from(i == 0));
+        y.push(4.0 * first(a) + 2.0 * first(b) + first(c));
+        v.extend(row);
+    }
+    let x = Matrix::from_vec(600, 8, v).unwrap();
+    let cats = [
+        Category::one_hot(0, 4),
+        Category::one_hot(4, 3),
+        Category::codes(7),
+    ];
+    let model = GradientBoostingRegressor::new(60).learning_rate(0.3);
+    for even in [false, true] {
+        let m = model.clone().categorical(&cats).symmetric(even);
+        let m = m.fit(&x, &y, &mut Rng::seed_from_u64(1)).unwrap();
+        near(&m.predict(&x).unwrap(), &y, 0.01, "what it learned");
+        regressor(&m, &x, "two one-hot runs");
+    }
+}
+
+#[test]
 fn networks() {
     let x = rows(600, 10, false);
     let mut rng = Rng::seed_from_u64(11);

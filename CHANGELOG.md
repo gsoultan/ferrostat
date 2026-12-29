@@ -18,6 +18,13 @@
   quarters and months could end up at 1e10 for that. Features that say what those
   before them do stay out of the line over all rows, too.
 
+## Unreleased: boosted trees with several one-hot runs
+
+- Boosted trees told two runs of one-hot columns (`Category::one_hot`), or one
+  and a column of codes, for one another where neighbouring nodes sent the same
+  codes left: the model answered wrongly and its file was refused. Other models
+  aren't affected.
+
 ## Unreleased: what a server needs of the models
 
 - `n_classes(k)` tells a classifier how many classes there are where the training
