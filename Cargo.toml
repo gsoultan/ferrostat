@@ -85,3 +85,7 @@ harness = false
 [[bench]]
 name = "mesh"
 harness = false
+
+# Tests check overflow as in a debug build, but train too much for one.
+[profile.test]
+opt-level = 2

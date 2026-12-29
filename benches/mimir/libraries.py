@@ -5,8 +5,9 @@
 
 The boosted trees have the settings of the other programs: 100 rounds, depth
 6, learning rate 0.1, an L2 penalty of 1, 256 bins. YDF is the library behind
-TensorFlow's decision forests. PyTorch and TensorFlow train a neural network. Every line is the library, the table, the model, the fastest
-fit's seconds, the error, and that fit's seconds of processor time over all
+TensorFlow's decision forests. PyTorch and TensorFlow train a neural network,
+PyTorch on a GPU if DEVICE is `mps` or `cuda`. Every line is the library, the
+table, the model, the fastest fit's seconds, the error, and that fit's seconds of processor time over all
 cores. The error is the mean squared distance from the truth, on rows no
 library has seen.
 """
@@ -86,14 +87,15 @@ def pytorch(kind, x, y, muon=False):
     from torch import nn
 
     torch.manual_seed(1)
-    x, t = torch.from_numpy(x.copy()), torch.from_numpy(y.copy())
+    device = os.environ.get("DEVICE", "cpu")
+    x, t = torch.from_numpy(x.copy()).to(device), torch.from_numpy(y.copy()).to(device)
     mean, std = (t.mean(), t.std()) if kind == 0 else (0.0, 1.0)
     t = (t - mean) / std if kind < 2 else t.float() if kind == 2 else t.long()
     layers, width = [], x.shape[1]
     for _ in range(3):
         layers += [nn.Linear(width, 256), nn.SiLU()]
         width = 256
-    net = nn.Sequential(*layers, nn.Linear(width, kind if kind > 2 else 1))
+    net = nn.Sequential(*layers, nn.Linear(width, kind if kind > 2 else 1)).to(device)
     loss = {0: nn.MSELoss(), 1: nn.PoissonNLLLoss(), 2: nn.BCEWithLogitsLoss()}.get(kind, nn.CrossEntropyLoss())
     batch, passes = 2048, 5 if muon else 10
     steps = passes * -(-len(x) // batch)
@@ -105,20 +107,22 @@ def pytorch(kind, x, y, muon=False):
         opts.append(torch.optim.Muon(hidden, lr=0.01, weight_decay=1e-4))
         rates.append(torch.optim.lr_scheduler.OneCycleLR(opts[1], 0.01, total_steps=steps, cycle_momentum=False))
     for _ in range(passes):
-        for i in torch.randperm(len(x)).split(batch):
+        for i in torch.randperm(len(x), device=device).split(batch):
             out = net(x[i])
             net.zero_grad()
             loss(out if kind > 2 else out[:, 0], t[i]).backward()
             for o in opts + rates:
                 o.step()
+    # What a GPU has yet to do.
+    next(net.parameters()).sum().item()
 
     def predict(rows):
         with torch.no_grad():
-            out = net(torch.from_numpy(rows.copy()))
+            out = net(torch.from_numpy(rows.copy()).to(device))
             if kind > 2:
-                return out.softmax(1).numpy()
+                return out.softmax(1).cpu().numpy()
             out = out[:, 0]
-            return (out * std + mean if kind == 0 else out.exp() if kind == 1 else out.sigmoid()).numpy()
+            return (out * std + mean if kind == 0 else out.exp() if kind == 1 else out.sigmoid()).cpu().numpy()
 
     return predict
 

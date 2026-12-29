@@ -67,6 +67,7 @@ mod kdtree;
 mod kernel;
 mod kmeans;
 mod knn;
+mod knots;
 mod linear;
 mod lof;
 mod logistic;

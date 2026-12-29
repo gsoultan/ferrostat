@@ -308,6 +308,32 @@ fn networks() {
     classifier(&m.unwrap(), &x, "network of classes");
 }
 
+/// Files of networks from before their columns had knots, and what they said.
+#[test]
+fn networks_without_knots_are_read_too() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mim");
+    let x = [
+        0.5, 101.25, 2.0, -1.5, 93.0, 0.0, 0.0, 100.0, 3.0, 2.0, 112.5, 1.0,
+    ];
+    let x = Matrix::from_vec(4, 3, x.to_vec()).unwrap();
+    let file = Model::open(dir.join("mlp-amounts.mim")).unwrap();
+    let m = FittedMlpRegressor::restore(&file).unwrap();
+    let want = [6.585099, 9.932069, 10.247953, 22.530586];
+    near(&m.predict(&x).unwrap(), &want, 1e-6, "amounts");
+    regressor(&m, &x, "amounts without knots");
+    let file = Model::open(dir.join("mlp-classes.mim")).unwrap();
+    let m = FittedMlpClassifier::restore(&file).unwrap();
+    let want = [
+        [0.001838, 0.522766, 0.475396],
+        [0.008092, 0.330927, 0.660981],
+        [0.000129, 0.310854, 0.689016],
+        [0.000004, 0.035323, 0.964673],
+    ];
+    let p = m.predict_proba(&x).unwrap();
+    near(p.as_slice(), want.as_flattened(), 1e-6, "classes");
+    classifier(&m, &x, "classes without knots");
+}
+
 /// Noisy pictures of 9 × 11 pixels in two colours, some brighter at the left.
 fn pictures(n: usize, seed: u64) -> (Vec<u8>, Vec<usize>) {
     let mut rng = Rng::seed_from_u64(seed);

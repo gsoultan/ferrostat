@@ -15,12 +15,13 @@
 //! infinity: with those, rounding costs half as much. What a layer puts out is
 //! kept as it is, and normalized, bent and transformed by whoever reads it.
 
-use super::dialect::{Dialect, Lang, Ty, GROUP};
-use super::gemm::{Gemm, Matrix};
-use super::mem::{launch, product, Mem};
+use super::dialect::{Dialect, Ty, GROUP};
+use super::gemm::Matrix;
+use super::mem::{launch, Mem};
+use super::text::{self, bits, bytes, int, matrix, Text, Times};
 use super::{opened, Device, Driver};
 use crate::error::{Result, StatError};
-use crate::map::{bytes_of, words_of_i32};
+use crate::map::bytes_of;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Pictures that are normalized together.
@@ -156,7 +157,6 @@ const KINDS: [[Ty; 3]; 3] = [[Ty::F; 3], [Ty::Real; 3], [Ty::F, Ty::Real, Ty::Re
 /// the activation.
 const HELP: &str = "#define RA 0.70710678f
 #define RB 1.41421356f
-#define EACH(i, n) for (int i = 0; i < n; i++)
 DECL void into_(THREAD float* v, int s) {
 	float a = v[0], b = v[s], c = v[2 * s], d = v[3 * s], e = v[4 * s], f = v[5 * s];
 	float p = 2.0f * c - e, q = RA * (2.0f * b - d), r = e - 0.5f * c, t = RB * (d - 0.5f * b);
@@ -191,7 +191,6 @@ DECL void unweigh_(THREAD float* v, int s) {
 }
 DECL float gate_(float x) { return 1.0f / (1.0f + exp(-STEEP * x)); }
 DECL float slope_(float x) { float p = gate_(x); return p + STEEP * x * p * (1.0f - p); }
-DECL int least_(int a, int b) { return a < b ? a : b; }
 DECL int mirror_(int i, int n) {
 	i = i < 0 ? -i : i;
 	i = i > n - 1 ? 2 * (n - 1) - i : i;
@@ -623,58 +622,14 @@ const SUM: &str = "
 	}
 ";
 
-/// A product where no library has it. Buffers: result; operands. Every thread
-/// works out one number.
-const TIMES: &str = "
-	const int side = 16;
-	int across = (@n + side - 1) / side, tiles = across * ((@m + side - 1) / side);
-	int t = int(bid) / tiles, q = int(bid) % tiles;
-	int i = q / across * side + int(tid) / side, j = q % across * side + int(tid) % side;
-	if (i >= @m || j >= @n) return;
-	uint a = uint(t) * uint(@as) + uint(i) * uint(@ar), b = uint(t) * uint(@bs) + uint(j) * uint(@bc);
-	float s = 0.0f;
-	EACH(l, @k) s += float(i0[a + uint(l) * uint(@ac)]) * float(i1[b + uint(l) * uint(@br)]);
-	uint at = (uint(t) * uint(@m) + uint(i)) * uint(@n) + uint(j);
-	o0[at] = OUTPUT(@add != 0 ? s + float(o0[at]) : s);
-";
-
-/// What a kernel is made of.
-struct Text<'a> {
-    outs: &'a [Ty],
-    ins: &'a [Ty],
-    /// The parameters' names, which `@` marks in the body.
-    params: &'a [&'a str],
-    body: &'a str,
-}
-
+/// The source of a kernel, with the constants above.
 fn source(d: Dialect, consts: &str, t: &Text<'_>) -> String {
-    let metal = d.lang == Lang::Metal;
-    let mut body = (t.body.replace("SHARED", d.shared())).replace("SYNC", d.sync());
-    // Longer names first, for one may begin another.
-    let mut names: Vec<_> = t.params.iter().enumerate().collect();
-    names.sort_by_key(|(_, n)| std::cmp::Reverse(n.len()));
-    for (i, n) in names {
-        body = body.replace(&format!("@{n}"), &d.param(i));
-    }
-    let numbers = if d.half {
-        "typedef half real;\n"
-    } else {
-        "typedef float real;\n"
-    };
-    let help = HELP.replace("THREAD ", if metal { "thread " } else { "" });
     let consts = format!(
-        "#define GROUP {GROUP}\n#define SHARD {SHARD}\n#define CHANNELS {CHANNELS}\n\
-         #define PART {PART}\n\
+        "#define SHARD {SHARD}\n#define CHANNELS {CHANNELS}\n#define PART {PART}\n\
          #define UP {UP:?}f\n#define EPS {EPS:?}f\n#define STEEP {STEEP:?}f\n\
          #define FRESH {FRESH:?}f\n#define QUICK {QUICK:?}f\n#define SLOW {SLOW:?}f\n{consts}"
     );
-    d.source(
-        &[&consts, numbers, &help],
-        t.outs,
-        t.ins,
-        t.params.len(),
-        &body,
-    )
+    text::source(d, &[&consts, HELP], t)
 }
 
 /// The kernels.
@@ -700,7 +655,7 @@ struct Kernels {
     sum: u64,
     hold: u64,
     /// Products of [`KINDS`].
-    times: [u64; 3],
+    times: Times,
 }
 
 /// Kernels, for how many colours and whether of bytes, and their device.
@@ -740,16 +695,6 @@ impl Kernels {
         let sums = ["lot", "size", "out", "ghost"];
         let parts =
             |[first, one]: [&str; 2]| (PARTS.replace("FIRST", first)).replace("EACH_ONE", one);
-        let times = |[out, a, b]: [Ty; 3]| {
-            let output = if out == R { "real" } else { "float" };
-            make(
-                &format!("#define OUTPUT {output}\n"),
-                &[out],
-                &[a, b],
-                &["m", "n", "k", "as", "ar", "ac", "bs", "br", "bc", "add"],
-                TIMES,
-            )
-        };
         Ok(Self {
             look: make(
                 &format!("#define COLOURS {colours}\n#define PATCH {}\n", 4 * colours),
@@ -800,33 +745,8 @@ impl Kernels {
             turn: make("", &[F, R, F], &[F, F], &["n", "out", "rate"], TURN)?,
             sum: make("", &[F], &[F], &["n"], SUM)?,
             hold: make("", &[F], &[F], &["n", "from", "by", "add"], HOLD)?,
-            times: [times(KINDS[0])?, times(KINDS[1])?, times(KINDS[2])?],
+            times: Times::new(dev, &KINDS)?,
         })
-    }
-}
-
-/// A size's number, which [`Pupil::new`] keeps small.
-fn int(v: usize) -> i32 {
-    i32::try_from(v).unwrap_or(i32::MAX)
-}
-
-fn bits(v: f32) -> i32 {
-    v.to_bits().cast_signed()
-}
-
-fn bytes(v: &[i32]) -> &[u8] {
-    bytes_of(words_of_i32(v))
-}
-
-/// A matrix whose rows lie one after another, or the transpose of one.
-fn matrix(rows: usize, cols: usize, trans: bool) -> Matrix {
-    Matrix {
-        offset: 0,
-        rows,
-        cols,
-        ld: cols,
-        stride: rows * cols,
-        trans,
     }
 }
 
@@ -1124,55 +1044,12 @@ impl Pupil {
     fn times(
         &self,
         kind: usize,
-        (a, b): (Matrix, Matrix),
+        of: (Matrix, Matrix),
         batch: usize,
         add: bool,
         bufs: [u64; 3],
     ) -> Result<()> {
-        let sides = |m: &Matrix| {
-            if m.trans {
-                (m.cols, m.rows)
-            } else {
-                (m.rows, m.cols)
-            }
-        };
-        let ((m, k), (_, n)) = (sides(&a), sides(&b));
-        let short = self.dev.dialect().half;
-        let half = KINDS[kind.min(2)].map(|t| short && t == Ty::Real);
-        let g = Gemm {
-            a,
-            b,
-            m,
-            n,
-            k,
-            batch,
-            half,
-            add,
-        };
-        if self.dev.library(&g) {
-            return product(&*self.dev, &g, bufs);
-        }
-        let steps = |m: &Matrix| if m.trans { [1, m.ld] } else { [m.ld, 1] };
-        let ([ar, ac], [br, bc]) = (steps(&g.a), steps(&g.b));
-        let params = [
-            m,
-            n,
-            k,
-            g.a.stride,
-            ar,
-            ac,
-            g.b.stride,
-            br,
-            bc,
-            usize::from(add),
-        ];
-        let groups = batch * m.div_ceil(16) * n.div_ceil(16);
-        self.go(
-            self.k.times[kind.min(2)],
-            groups * GROUP,
-            &bufs,
-            &params.map(int),
-        )
+        (self.k.times).run(&*self.dev, kind, of, 0, batch, add, bufs, &self.errors)
     }
 
     /// Learns from the next batch told.

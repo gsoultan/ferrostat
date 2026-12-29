@@ -26,7 +26,6 @@ with SiLU between them, trained by AdamW for 30 passes at a rate that rises to
 0.002 and falls again; of a tenth of the rows, held back, it keeps the best pass.
 Its inputs are scaled to mean 0 and variance 1 or, for `pytorch_ranks`, turned
 into normal ones by their ranks, and categories are columns of ones and zeros.
-Small batches are fastest on one thread: set `OMP_NUM_THREADS=1`.
 """
 
 import csv

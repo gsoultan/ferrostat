@@ -24,6 +24,8 @@ pub(super) struct Matrix {
 pub(super) struct Gemm {
     pub(super) a: Matrix,
     pub(super) b: Matrix,
+    /// The element of the result that the first product starts at.
+    pub(super) to: usize,
     pub(super) m: usize,
     pub(super) n: usize,
     pub(super) k: usize,
@@ -102,6 +104,7 @@ impl Gemm {
             .then_some(Self {
                 a,
                 b,
+                to: 0,
                 m,
                 n,
                 k: kk,
