@@ -9,7 +9,9 @@ use crate::map::{bytes_of, words_of_i32};
 
 /// Fours of numbers: what Metal and other languages have for them, and what is
 /// written with that. Buffers may start them anywhere. `some4` and `keep4` take
-/// the first `n` where there are fewer.
+/// the first `n` where there are fewer. `ALL` writes a loop out: Metal's compiler
+/// else leaves the small arrays that it counts through in memory, which takes
+/// three times as long.
 const FOUR: [&str; 2] = [
     "typedef float4 V4;
 #define LOAD4(b, at) V4(*(const GLOB packed_float4*)((b) + (at)))
@@ -26,10 +28,10 @@ const FOUR: [&str; 2] = [
 #define ALL(i, n) EACH(i, n)
 ",
 ];
-const FOURS: &str = "DECL V4 all4(float v) { V4 a; EACH(i, 4) a[i] = v; return a; }
-DECL V4 mul4(V4 a, V4 b) { EACH(i, 4) a[i] *= b[i]; return a; }
-DECL V4 mad4(V4 a, float x, V4 b) { EACH(i, 4) a[i] = fma(x, b[i], a[i]); return a; }
-DECL float dot4(float s, V4 a, V4 b) { EACH(i, 4) s = fma(a[i], b[i], s); return s; }
+const FOURS: &str = "DECL V4 all4(float v) { V4 a; ALL(i, 4) a[i] = v; return a; }
+DECL V4 mul4(V4 a, V4 b) { ALL(i, 4) a[i] *= b[i]; return a; }
+DECL V4 mad4(V4 a, float x, V4 b) { ALL(i, 4) a[i] = fma(x, b[i], a[i]); return a; }
+DECL float dot4(float s, V4 a, V4 b) { ALL(i, 4) s = fma(a[i], b[i], s); return s; }
 DECL V4 some4(const GLOB float* b, int at, int n) {
 	if (n >= 4) return LOAD4(b, at);
 	V4 a = all4(0.0f);

@@ -34,8 +34,8 @@ const NEAR: usize = 2048;
 pub(super) const HELP: &str = "
 #define LOW -40.0f
 DECL float gate_(float x) { return x > LOW ? 1.0f / (1.0f + exp(-x)) : 0.0f; }
-DECL V4 gate4(V4 z) { EACH(i, 4) z[i] = gate_(z[i]); return z; }
-DECL V4 slope4(V4 g, V4 y) { EACH(i, 4) g[i] = g[i] + y[i] * (1.0f - g[i]); return g; }
+DECL V4 gate4(V4 z) { ALL(i, 4) z[i] = gate_(z[i]); return z; }
+DECL V4 slope4(V4 g, V4 y) { ALL(i, 4) g[i] = g[i] + y[i] * (1.0f - g[i]); return g; }
 ";
 
 /// How the rows of a step enter the networks: places in columns that bend, the
@@ -95,7 +95,7 @@ const BEND: &str = "
 			int k = int(x), of = (net * @cells + i3[c] + k) * n + v;
 			V4 a = some4(i2, of, n - v), b = some4(i2, of + n, n - v);
 			x -= float(k);
-			EACH(j, 4) z[j] += a[j] + x * (b[j] - a[j]);
+			ALL(j, 4) z[j] += a[j] + x * (b[j] - a[j]);
 		}
 	}
 	V4 g = gate4(z), y = mul4(z, g);
@@ -204,7 +204,7 @@ const GATHER: &str = "
 	EACH(k, knots - 1) {
 		float mean = i1[piece + 2 * k], by = i1[piece + 2 * k + 1];
 		V4 s;
-		EACH(j, 4) {
+		ALL(j, 4) {
 			after[j] -= cell[k][j];
 			s[j] = by * (after[j] - mean * all[j]);
 		}
@@ -255,22 +255,22 @@ const TURN: &str = "
 		for (int i = own; i < us * us; i += GROUP) {
 			int r = 4 * (i / us), c = 4 * (i % us);
 			V4 s[4];
-			EACH(b, 4) s[b] = all4(0.0f);
+			ALL(b, 4) s[b] = all4(0.0f);
 			EACH(v, vs) {
 				V4 x[4], y[4];
-				EACH(b, 4) {
+				ALL(b, 4) {
 					x[b] = GET(t, r + b, v);
 					y[b] = GET(t, c + b, v);
 				}
-				EACH(b, 4) EACH(j, 4) s[b][j] = dot4(s[b][j], x[b], y[j]);
+				ALL(b, 4) ALL(j, 4) s[b][j] = dot4(s[b][j], x[b], y[j]);
 			}
-			EACH(b, 4) gram[(r + b) * us + c / 4] = s[b];
+			ALL(b, 4) gram[(r + b) * us + c / 4] = s[b];
 		}
 		SYNC;
 		float root = 1.0f;
 		if (t == 0) {
 			float s = 0.0f, top = 0.0f;
-			if (own < k) EACH(v, us) EACH(j, 4) {
+			if (own < k) EACH(v, us) ALL(j, 4) {
 				float x = gram[own * us + v][j];
 				s += x < 0.0f ? -x : x;
 			}
@@ -287,46 +287,46 @@ const TURN: &str = "
 		for (int i = own; i < us * us; i += GROUP) {
 			int r = 4 * (i / us), c = i % us;
 			V4 s[4];
-			EACH(b, 4) s[b] = all4(0.0f);
+			ALL(b, 4) s[b] = all4(0.0f);
 			EACH(l, us) {
 				V4 x[4], y[4];
-				EACH(b, 4) {
+				ALL(b, 4) {
 					x[b] = gram[(r + b) * us + l];
 					y[b] = gram[(4 * l + b) * us + c];
 				}
-				EACH(b, 4) EACH(j, 4) s[b] = mad4(s[b], x[b][j], y[j]);
+				ALL(b, 4) ALL(j, 4) s[b] = mad4(s[b], x[b][j], y[j]);
 			}
-			EACH(b, 4) twice[(r + b) * us + c] = s[b];
+			ALL(b, 4) twice[(r + b) * us + c] = s[b];
 		}
 		SYNC;
 		float a = t == 0 ? A0 : t == 1 ? A1 : A2, b = t == 0 ? B0 : t == 1 ? B1 : B2, c = t == 0 ? C0 : t == 1 ? C1 : C2;
 		for (int i = own; i < 4 * us * us; i += GROUP) {
 			int row = i / us;
 			V4 x = gram[i], y = twice[i];
-			EACH(j, 4) x[j] = root * (c * y[j] + b * x[j] + (4 * (i % us) + j == row ? a : 0.0f));
+			ALL(j, 4) x[j] = root * (c * y[j] + b * x[j] + (4 * (i % us) + j == row ? a : 0.0f));
 			gram[i] = x;
 		}
 		SYNC;
 		for (int i = own; i < us * vs; i += GROUP) {
 			int r = 4 * (i / vs), v = i % vs;
 			V4 s[4];
-			EACH(b, 4) s[b] = all4(0.0f);
+			ALL(b, 4) s[b] = all4(0.0f);
 			EACH(l, us) {
 				V4 x[4], y[4];
-				EACH(b, 4) {
+				ALL(b, 4) {
 					x[b] = gram[(r + b) * us + l];
 					y[b] = GET(t, 4 * l + b, v);
 				}
-				EACH(b, 4) EACH(j, 4) s[b] = mad4(s[b], x[b][j], y[j]);
+				ALL(b, 4) ALL(j, 4) s[b] = mad4(s[b], x[b][j], y[j]);
 			}
-			EACH(b, 4) { PUT(t + 1, r + b, v, s[b]); }
+			ALL(b, 4) { PUT(t + 1, r + b, v, s[b]); }
 		}
 		SYNC_ALL;
 	}
 	for (int i = own; i < k * vs; i += GROUP) {
 		int v = 4 * (i % vs), to = at + i / vs * n + v;
 		V4 w = some4(o0, to, n - v), x = GET(3, i / vs, i % vs);
-		EACH(j, 4) w[j] = w[j] * keep - (on ? rate * x[j] : 0.0f);
+		ALL(j, 4) w[j] = w[j] * keep - (on ? rate * x[j] : 0.0f);
 		keep4(o0, to, n - v, w);
 	}
 ";

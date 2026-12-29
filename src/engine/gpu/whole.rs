@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 /// The widest layer that is taken whole. Libraries are faster for wider ones.
 const WIDEST: usize = 64;
-/// The fewest rows a group takes at a time, and about how many it takes in all.
+/// The fewest rows a group takes at a time, and about how many it takes in all,
+/// no fewer than `nets::CUT`.
 const FEWEST: usize = 8;
 const ROWS: usize = 256;
 /// The most fours of numbers that a thread sums up for itself.
@@ -53,9 +54,7 @@ pub(super) struct Whole {
 ///
 /// Whatever has a number for each row has it in fours of rows, so that a thread
 /// works out four numbers of each of four rows from what it reads once: a GPU
-/// multiplies faster than it reads. It asks for much at once (`ALL`), for a
-/// GPU waits for each read as long as it takes to work out what a few dozen
-/// bring. Rows there are not have no slopes.
+/// multiplies faster than it reads. Rows there are not have no slopes.
 const START: &str = "
 	int own = int(tid), net = int(bid) / @parts, group = int(bid) % @parts;
 	int start = group * $ROWS, end = least_(@rows, start + $ROWS);
@@ -90,7 +89,7 @@ const FIRST: &str = "
 		for (int i = own; i < $V * $Q; i += GROUP) {
 			int v = 4 * (i / $Q), r = i % $Q, w = net * $SIZE + v, c = 0;
 			V4 z[4], by = LOAD4(i3, w + $D * $H);
-			EACH(j, 4) z[j] = all4(by[j]);
+			ALL(j, 4) z[j] = all4(by[j]);
 			if (net < $BENT) for (; c < $BEND; c++) {
 				V4 u = x[c * $Q + r], l[4], m[4];
 				int from = (net * $CELLS + i5[c]) * $H + v;
@@ -129,14 +128,14 @@ const AHEAD: &str = "
 		for (int i = own; i < $V * $Q; i += GROUP) {
 			int v = 4 * (i / $Q), r = i % $Q, w = $AT + net * $SIZE + v;
 			V4 z[4], by = LOAD4(i3, w + $P * $H);
-			EACH(j, 4) z[j] = all4(by[j]);
-			for (int c = 0; c < $P; c += $N) {
-				V4 u[$N], w4[$N];
-				ALL(k, $N) {
+			ALL(j, 4) z[j] = all4(by[j]);
+			for (int c = 0; c < $P; c += 4) {
+				V4 u[4], w4[4];
+				ALL(k, 4) {
 					u[k] = y$B[(c + k) * $Q + r];
 					w4[k] = LOAD4(i3, w + (c + k) * $H);
 				}
-				ALL(k, $N) ALL(j, 4) z[j] = mad4(z[j], w4[k][j], u[k]);
+				ALL(k, 4) ALL(j, 4) z[j] = mad4(z[j], w4[k][j], u[k]);
 			}
 			ALL(j, 4) {
 				V4 g = gate4(z[j]), y = mul4(z[j], g);
@@ -153,14 +152,14 @@ const LAST: &str = "
 		for (int i = own; i < $O * $Q; i += GROUP) {
 			int r = i % $Q, w = $AT + net * $SIZE + i / $Q;
 			V4 z = all4(i3[w + $P * $O]);
-			for (int c = 0; c < $P; c += $N) {
-				V4 u[$N];
-				float by[$N];
-				ALL(k, $N) {
+			for (int c = 0; c < $P; c += 4) {
+				V4 u[4];
+				float by[4];
+				ALL(k, 4) {
 					u[k] = y$B[(c + k) * $Q + r];
 					by[k] = i3[w + (c + k) * $O];
 				}
-				ALL(k, $N) z = mad4(z, by[k], u[k]);
+				ALL(k, 4) z = mad4(z, by[k], u[k]);
 			}
 			e[i] = z;
 		}
@@ -168,7 +167,7 @@ const LAST: &str = "
 		for (int r = own; r < $Q; r += GROUP) {
 			V4 v[$O];
 			EACH(j, $O) v[j] = e[j * $Q + r];
-			EACH(b, 4) {
+			ALL(b, 4) {
 				int row = 4 * r + b, y = i6[i1[of + (row < many ? row : 0)]];
 				float by = row < many ? 1.0f / float(@rows) : 0.0f;
 #if KIND == 0
@@ -199,7 +198,7 @@ const LAST: &str = "
 		for (int i = own; i < ($P / 4) * $Q; i += GROUP) {
 			int c = 4 * (i / $Q), r = i % $Q, w = $AT + net * $SIZE + c * $O;
 			V4 t[4];
-			EACH(b, 4) t[b] = all4(0.0f);
+			ALL(b, 4) t[b] = all4(0.0f);
 			EACH(j, $O) {
 				V4 u = e[j * $Q + r], by;
 				ALL(b, 4) by[b] = i3[w + b * $O + j];
@@ -238,14 +237,14 @@ const BACK: &str = "
 		for (int i = own; i < ($P / 4) * $Q; i += GROUP) {
 			int c = 4 * (i / $Q), r = i % $Q, w = $AT + net * $SIZE + c * $H;
 			V4 t[4];
-			EACH(b, 4) t[b] = all4(0.0f);
-			for (int v = 0; v < $V; v += $M) {
-				V4 u[4 * $M], by[4 * $M];
-				ALL(k, 4 * $M) {
+			ALL(b, 4) t[b] = all4(0.0f);
+			EACH(v, $V) {
+				V4 u[4], by[4];
+				ALL(k, 4) {
 					u[k] = s$L[(4 * v + k) * $Q + r];
-					by[k] = LOAD4(i3, w + k % 4 * $H + 4 * (v + k / 4));
+					by[k] = LOAD4(i3, w + k * $H + 4 * v);
 				}
-				ALL(k, 4 * $M) ALL(j, 4) t[k % 4] = mad4(t[k % 4], by[k][j], u[k / 4 * 4 + j]);
+				ALL(k, 4) ALL(j, 4) t[k] = mad4(t[k], by[k][j], u[j]);
 			}
 			ALL(b, 4) s$B[(c + b) * $Q + r] = mul4(t[b], s$B[(c + b) * $Q + r]);
 		}
@@ -374,9 +373,6 @@ fn text(s: &Shape<'_>, room: usize) -> Option<(usize, String)> {
             ("L", l),
             ("B", l.max(1) - 1),
             ("P", p),
-            // Of what comes in fours or eights, how many are read at once.
-            ("N", if p % 8 == 0 { 8 } else { 4 }),
-            ("M", if h % 8 == 0 { 2 } else { 1 }),
             ("V", h / 4),
             ("H", *h),
         ];
@@ -408,7 +404,7 @@ fn text(s: &Shape<'_>, room: usize) -> Option<(usize, String)> {
             } else {
                 writeln!(
                     end,
-                    "\tfor (int i = own, n = 0; i < {}; i += GROUP, n += 4) EACH(b, 4) \
+                    "\tfor (int i = own, n = 0; i < {}; i += GROUP, n += 4) ALL(b, 4) \
                      STORE4(o0, {to} + (4 * (i / {v}) + b) * {h} + 4 * (i % {v}), g{l}[n + b]);",
                     p / 4 * v
                 )
