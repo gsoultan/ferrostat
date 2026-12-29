@@ -56,6 +56,30 @@ ferrostat's networks get stuck there too, and those that did are left out.
 | rare_class | 6.7 s, **0.014** | 28 s, 0.0243 | 20 s, 0.027 | 37 s, 0.017 | 65.5 s, 0.0385 |
 | three_classes | 6.9 s, **0.0793** | 28 s, 0.227 | 20 s, 0.134 | 36 s, 7.88 | 57.3 s, 0.171 |
 
+On the GPU of a MacBook Pro with an M5 Pro (`examples/networks.rs` with
+`device=metal`, `DEVICE=mps` for PyTorch 2.16), one draw of the same tables: the
+fastest training of three for ferrostat on the GPU, of two on the processor and one
+for PyTorch, and the error times 1000.
+
+| table | ferrostat | ferrostat, processor | PyTorch | PyTorch, Muon |
+| :--- | ---: | ---: | ---: | ---: |
+| friedman | **1.9 s**, **1.06** | 3.7 s, 1.1 | 2.8 s, 3.17 | 2.8 s, 1.42 |
+| additive | **1.9 s**, **0.472** | 3.7 s, 0.542 | 2.8 s, 1.36 | 2.8 s, 0.842 |
+| interaction | **1.9 s**, 4.81 | 3.7 s, **4.71** | 2.8 s, 8.71 | 2.8 s, 7.93 |
+| steps | **1.9 s**, **49.9** | 3.7 s, **49.9** | 2.8 s, 127 | 2.8 s, 123 |
+| heavy_noise | **1.9 s**, 3.38 | 3.7 s, 3.58 | 2.8 s, 5.08 | 2.8 s, **2.9** |
+| counts | **1.9 s**, **0.634** | 3.7 s, **0.634** | 2.8 s, 1.2 | 2.8 s, 0.865 |
+| two_classes | **1.9 s**, 0.069 | 3.9 s, **0.067** | 2.8 s, 0.149 | 2.8 s, 0.09 |
+| rare_class | **1.9 s**, **0.01** | 3.9 s, **0.01** | 2.8 s, 0.028 | 2.8 s, 0.03 |
+| three_classes | **2 s**, 0.082 | 4 s, **0.08** | 2.9 s, 0.241 | 2.9 s, 0.138 |
+
+So training is 1.5 times as fast as PyTorch's, and takes 0.7 GB where PyTorch takes
+1.7. On the processor PyTorch takes 11.4 to 12.4 s. The first fit of a program takes
+longer, for the GPU's kernels are compiled then: up to 0.4 s for ferrostat, and 0.8 to
+1.5 s for PyTorch, which the table leaves out. Wider networks gain more from a GPU: on friedman, networks of three layers of 256 (`hidden=256,256,256
+batch=2048 epochs=5`) take 2.8 s in place of 8.6 for one and 7 s in place of 49 for
+four, and one of three layers of 1,024 takes 17.5 s in place of 105.
+
 ### Boosted trees
 
 100 trees of depth 6 at a rate of 0.1 and 256 bins for every library, on the

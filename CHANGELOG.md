@@ -5,7 +5,9 @@
 - `MlpClassifier::device` and `MlpRegressor::device` train on the GPU of a Mac, or
   one of NVIDIA or AMD. All networks of a model take each step at once, and a whole
   step runs there; the processor only says which rows come next. Models answer on
-  the processor.
+  the processor. A million rows of 20 columns take 1.9 s on an M5 Pro with the
+  networks there are by default, in place of 3.7 s on its processor; wider networks
+  gain up to 7 times.
 - Networks no longer lose their numbers to gradients smaller than 1e-7, as those of
   targets that are always the same can have.
 
