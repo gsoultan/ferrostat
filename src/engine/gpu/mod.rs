@@ -26,6 +26,7 @@ mod tests;
 mod text;
 mod tiled;
 mod trees;
+mod whole;
 
 pub(super) use mem::Mem;
 #[cfg(test)]
@@ -83,9 +84,10 @@ trait Driver: Send + Sync {
     fn dialect(&self) -> Dialect;
     fn alloc(&self, bytes: usize) -> Result<u64>;
     unsafe fn free(&self, ptr: u64);
-    /// Copies `from`; it may be gone once this returns.
+    /// Copies `from`, once no kernel queued so far uses `to`; `from` may be
+    /// gone once this returns.
     unsafe fn upload(&self, to: u64, from: &[u8]) -> Result<()>;
-    /// Waits for the work so far, and copies its result.
+    /// Waits for the kernels queued so far that use `from`, and copies it.
     unsafe fn download(&self, to: &mut [f32], from: u64) -> Result<()>;
     /// The kernel of a source, compiled the first time.
     fn compile(&self, src: &str) -> Result<u64>;

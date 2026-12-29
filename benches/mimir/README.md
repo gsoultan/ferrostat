@@ -125,6 +125,24 @@ does by default. Below, the errors are against scikit-learn's.
 On one table of amounts, 44056, ferrostat's forest errs a third more. What a
 forest chooses for itself was set on every other table.
 
+`real.py pytorch pytorch_ranks` trains one network of three layers of 256 with
+PyTorch for 30 passes, with a one-cycle rate, and keeps the pass that is best on rows
+held back, once with inputs scaled to a variance of 1 and once with their ranks made
+normal; `real_tables ... model=networks` trains ferrostat's as they come. Below, the
+errors are against ferrostat's.
+
+| networks | ferrostat | PyTorch | PyTorch, ranks |
+| :--- | ---: | ---: | ---: |
+| amounts, 36 tables | **1** | 1.126 | 1.158 |
+| classes, 23 tables | **1** | 1.107 | 1.166 |
+| best on | **56** | 2 | 1 |
+| seconds | **63** | 396 | 415 |
+| processor seconds | **236** | 1569 | 1578 |
+
+On one thread PyTorch takes longer still. The settings of ferrostat's networks were
+chosen on every other table; on the 29 left out PyTorch errs 8% more for amounts and
+11% for classes.
+
 ### Pictures
 
 `pictures.py` trains one network, that of airbench94 (Jordan, 2024), with PyTorch

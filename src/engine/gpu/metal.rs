@@ -183,8 +183,12 @@ struct Queue {
     encoder: usize,
     /// The kernels in it.
     len: usize,
-    /// The command buffers that may still run.
-    sent: Vec<usize>,
+    /// The number of the open command buffer, which counts those before it.
+    number: usize,
+    /// The command buffers that may still run, by number.
+    sent: Vec<(usize, usize)>,
+    /// The number of the last command buffer that uses each buffer.
+    used: HashMap<usize, usize>,
     /// Whether one of those before them failed.
     failed: bool,
 }
@@ -278,10 +282,11 @@ impl Metal {
         // encoder now.
         unsafe {
             send!(o, q.buffer as Id, c"commit" => ());
-            q.sent.push(q.buffer);
+            q.sent.push((q.number, q.buffer));
+            q.number += 1;
             (q.buffer, q.len) = (0, 0);
             let mut failed = false;
-            q.sent.retain(|&b| {
+            q.sent.retain(|&(_, b)| {
                 const DONE: usize = 4;
                 let s = send!(o, b as Id, c"status" => usize);
                 if s >= DONE {
@@ -294,20 +299,39 @@ impl Metal {
         }
     }
 
-    /// Waits for everything encoded so far.
-    fn wait(&self) -> Result<()> {
+    /// Waits for the command buffers up to that `number`.
+    fn settle(&self, q: &mut Queue, number: usize) {
         const ERROR: usize = 5;
-        let q = &mut *lock(&self.work);
         let o = &self.objc;
         let _pool = o.pool();
-        self.commit(q);
-        for b in q.sent.drain(..) {
+        if q.number <= number {
+            self.commit(q);
+        }
+        let mut failed = false;
+        q.sent.retain(|&(n, b)| {
+            if n > number {
+                return true;
+            }
             // SAFETY: the command buffer was committed, and is ours.
             unsafe {
                 send!(o, b as Id, c"waitUntilCompleted" => ());
-                q.failed |= send!(o, b as Id, c"status" => usize) == ERROR;
+                failed |= send!(o, b as Id, c"status" => usize) == ERROR;
                 release(o, b as Id);
             }
+            false
+        });
+        q.failed |= failed;
+    }
+
+    /// Waits for the kernels encoded so far that use `buf`, or all of them.
+    fn wait(&self, buf: Option<u64>) -> Result<()> {
+        let q = &mut *lock(&self.work);
+        let last = match buf {
+            Some(b) => q.used.get(&(b as usize)).copied(),
+            None => Some(q.number),
+        };
+        if let Some(n) = last {
+            self.settle(q, n);
         }
         if std::mem::take(&mut q.failed) {
             return Err(FAILED);
@@ -361,8 +385,11 @@ impl Metal {
         }
     }
 
-    /// Counts a kernel, and sends those so far if they are many.
-    fn count(&self, q: &mut Queue) {
+    /// Counts a kernel that uses `bufs`, and sends those so far if they are
+    /// many.
+    fn count<'a>(&self, q: &mut Queue, bufs: impl IntoIterator<Item = &'a u64>) {
+        q.used
+            .extend(bufs.into_iter().map(|&b| (b as usize, q.number)));
         q.len += 1;
         if q.len >= LONG {
             self.commit(q);
@@ -513,7 +540,7 @@ impl Metal {
             send!(o, e, c"dispatchThreadgroups:threadsPerThreadgroup:"
                 (line(groups), Size) (line(threads), Size) => ());
         }
-        self.count(q);
+        self.count(q, bufs.iter().chain(&errors));
         Ok(())
     }
 
@@ -584,14 +611,14 @@ impl Metal {
             send!(o, kernel, c"encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"
                 (buffer, Id) (a.1, Id) (b.1, Id) (c.1, Id) => ());
         }
-        self.count(q);
+        self.count(q, &bufs);
         Ok(())
     }
 }
 
 impl Drop for Metal {
     fn drop(&mut self) {
-        let _ = self.wait();
+        let _ = self.wait(None);
         let all = (lock(&self.kernels).drain().map(|k| k.1))
             .chain(lock(&self.products).drain().map(|k| k.1))
             .filter(|&k| k != 0)
@@ -717,13 +744,14 @@ impl Driver for Metal {
     }
 
     unsafe fn free(&self, ptr: u64) {
+        lock(&self.work).used.remove(&(ptr as usize));
         // SAFETY: the caller gives the buffer up. Work that uses it has
         // retained it.
         unsafe { release(&self.objc, ptr as Id) }
     }
 
     unsafe fn upload(&self, to: u64, from: &[u8]) -> Result<()> {
-        self.wait()?;
+        self.wait(Some(to))?;
         // SAFETY: the memory is shared with the CPU, has room for `from`,
         // and no kernel uses it now.
         unsafe {
@@ -734,7 +762,7 @@ impl Driver for Metal {
     }
 
     unsafe fn download(&self, to: &mut [f32], from: u64) -> Result<()> {
-        self.wait()?;
+        self.wait(Some(from))?;
         // SAFETY: the memory is shared with the CPU, holds as much as `to`,
         // and no kernel uses it now.
         unsafe {

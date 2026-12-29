@@ -8,7 +8,7 @@ use crate::nn::optim::schedule;
 use crate::random::Rng;
 use looma::prelude::*;
 
-/// Steps whose rows a GPU is told at a time. It runs dry while it is told.
+/// Steps whose rows a GPU is told at a time, while it takes those before.
 const STEPS: usize = 64;
 
 /// A network whose weights are on the GPU.
@@ -112,10 +112,13 @@ impl Task<'_> {
         let mut takes = Vec::with_capacity(plan.steps * self.batch * seeds.len());
         let mut now = try_vec(pupils.first().map_or(0, |p| p.then.len()), 0.0f64)?;
         let rows = |step: usize| step * self.batch..fit.len().min((step + 1) * self.batch);
-        for epoch in 1..=self.epochs {
+        let shuffle = |pupils: &mut Vec<Pupil>| {
             pupils
                 .par_iter_mut()
                 .for_each(|p| p.rng.shuffle(&mut p.order));
+        };
+        shuffle(&mut pupils);
+        for epoch in 1..=self.epochs {
             for from in (0..each).step_by(plan.steps) {
                 let some = from..each.min(from + plan.steps);
                 takes.clear();
@@ -126,13 +129,16 @@ impl Task<'_> {
                         takes.extend(order.map(|r| r.cast_signed()));
                     }
                 }
-                // This waits for the steps before.
                 nets.tell(&takes)?;
                 self.steps.check()?;
                 for step in some {
                     let at = (epoch - 1) * each + step;
                     nets.step(rows(step).len(), &self.rates(at, self.epochs * each))?;
                 }
+            }
+            if epoch < self.epochs {
+                // The GPU has steps left.
+                shuffle(&mut pupils);
             }
             let losses = nets.test()?.to_vec();
             for (j, p) in pupils.iter_mut().enumerate().filter(|(_, p)| p.going) {
@@ -193,6 +199,8 @@ mod tests {
         for (goal, bends, hidden) in [
             (0, true, &[16, 24, 8][..]),
             (1, true, &[80, 40]),
+            (1, true, &[32, 32]),
+            (2, true, &[64, 8]),
             (2, true, &[40, 33, 32]),
             (2, false, &[32]),
         ] {

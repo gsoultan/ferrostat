@@ -14,6 +14,7 @@ use super::dialect::{Ty, GROUP};
 use super::gemm::Matrix;
 use super::mem::{launch, Mem};
 use super::text::{bits, bytes, int, matrix, source, Text, Times};
+use super::whole::{Shape, Whole};
 use super::{opened, Device, Driver};
 use crate::error::{Result, StatError};
 use crate::map::bytes_of;
@@ -30,9 +31,11 @@ const BLOCK: usize = 32;
 const NEAR: usize = 2048;
 
 /// What bends columns, and SiLU.
-const HELP: &str = "
+pub(super) const HELP: &str = "
 #define LOW -40.0f
 DECL float gate_(float x) { return x > LOW ? 1.0f / (1.0f + exp(-x)) : 0.0f; }
+DECL V4 gate4(V4 z) { EACH(i, 4) z[i] = gate_(z[i]); return z; }
+DECL V4 slope4(V4 g, V4 y) { EACH(i, 4) g[i] = g[i] + y[i] * (1.0f - g[i]); return g; }
 ";
 
 /// How the rows of a step enter the networks: places in columns that bend, the
@@ -525,8 +528,9 @@ pub(crate) struct Nets {
     starts: Mem,
     goal: Mem,
     /// The rows that the steps told take, how many they are, and those of the
-    /// steps done.
-    takes: Mem,
+    /// steps done. The other memory is that of the steps told before, which may
+    /// still run.
+    takes: [Mem; 2],
     told: usize,
     done: usize,
     /// The rows held back, the losses of each part of them, and the parts.
@@ -557,6 +561,8 @@ pub(crate) struct Nets {
     blocks: [(usize, Mem); 2],
     /// By layer where its weights start, its outputs and rows of weights.
     sections: Mem,
+    /// What takes them through a step whole, if they are small.
+    whole: Option<Whole>,
     errors: Mem,
 }
 
@@ -680,8 +686,19 @@ impl Nets {
         let zeros = |n: usize| with(&crate::ml::try_vec(n, 0.0)?);
         let held: Vec<i32> = plan.held.iter().map(|&r| int(r as usize)).collect();
         let starts: Vec<i32> = plan.cells.iter().map(|&c| int(c)).collect();
+        let shape = Shape {
+            columns: d,
+            bent,
+            bend,
+            cells,
+            outs: plan.outs,
+            kind: plan.goal.kind(),
+            batch: plan.batch,
+            networks,
+        };
         let mut me = Self {
             k: Kernels::kept(dev, &plan.ways)?,
+            whole: Whole::new(dev, &shape)?,
             networks,
             bent,
             bend,
@@ -693,7 +710,10 @@ impl Nets {
             curves: with(&curves)?,
             starts: whole(&starts)?,
             goal: whole(&y)?,
-            takes: new(plan.steps.max(1) * points)?,
+            takes: [
+                new(plan.steps.max(1) * points)?,
+                new(plan.steps.max(1) * points)?,
+            ],
             told: 0,
             done: 0,
             held: whole(&held)?,
@@ -762,14 +782,16 @@ impl Nets {
     }
 
     /// Says which rows the next steps take: for each its rows of the first
-    /// network, then those of the next. It waits for the steps before.
+    /// network, then those of the next. It waits for the steps told before the
+    /// last.
     pub fn tell(&mut self, takes: &[i32]) -> Result<()> {
         // The kernels believe what they are told.
         let rows = int(self.goal.words());
         if takes.iter().any(|&r| !(0..rows).contains(&r)) {
             return Err(StatError::InvalidParameter("no row of that number"));
         }
-        self.takes.write(bytes(takes))?;
+        self.takes.swap(0, 1);
+        self.takes[0].write(bytes(takes))?;
         (self.told, self.done) = (takes.len(), 0);
         Ok(())
     }
@@ -800,20 +822,118 @@ impl Nets {
         }
         let first = self.done;
         self.done += rows * self.networks;
-        self.ahead(&self.takes, first, rows, rows)?;
+        if let Some(whole) = &self.whole {
+            self.through(whole, first, rows)?;
+            return self.push(rates);
+        }
+        self.ahead(&self.takes[0], first, rows, rows)?;
         let out = self.layers.last().map_or(1, |l| l.out);
         self.go(
             self.k.slopes[self.kind],
             self.networks * rows,
             &[
                 self.sums.device()?,
-                self.takes.device()?,
+                self.takes[0].device()?,
                 self.goal.device()?,
             ],
             &[self.networks, rows, out, first, rows].map(int),
         )?;
         self.behind(rows)?;
         self.push(rates)
+    }
+
+    /// Works out the gradient from `rows` rows told for each network, from
+    /// number `first` on.
+    fn through(&self, whole: &Whole, first: usize, rows: usize) -> Result<()> {
+        let many = rows.div_ceil(whole.rows);
+        self.spread()?;
+        self.go(
+            whole.step,
+            self.networks * many * GROUP,
+            &[
+                whole.parts.device()?,
+                self.parts.device()?,
+                self.xs.device()?,
+                self.takes[0].device()?,
+                self.curves.device()?,
+                self.w.device()?,
+                self.table.device()?,
+                self.starts.device()?,
+                self.goal.device()?,
+            ],
+            &[rows, first, rows, many].map(int),
+        )?;
+        self.go(
+            whole.sum,
+            self.networks * whole.size,
+            &[
+                self.g.device()?,
+                whole.parts.device()?,
+                self.sections.device()?,
+            ],
+            &[self.networks, many, whole.size, self.layers.len()].map(int),
+        )?;
+        self.gather(many)
+    }
+
+    /// Works out what the first layer computes with where columns bend.
+    fn spread(&self) -> Result<()> {
+        let Some(l) = self.layers.first().filter(|_| self.bent > 0) else {
+            return Ok(());
+        };
+        let [n, bent, bend, d] = [self.networks, self.bent, self.bend, self.columns];
+        self.go(
+            self.k.table,
+            (bent * bend + n * (d + 1)) * l.out,
+            &[
+                self.table.device()?,
+                self.direct.device()?,
+                self.w.device()?,
+                self.curves.device()?,
+                self.starts.device()?,
+            ],
+            &[
+                n,
+                bent,
+                bend,
+                d,
+                l.out,
+                self.cells - bend,
+                self.bends,
+                self.cells,
+            ]
+            .map(int),
+        )
+    }
+
+    /// Works out the gradient by the weights of columns that bend from that by
+    /// the values at their knots, in `many` parts for each network.
+    fn gather(&self, many: usize) -> Result<()> {
+        let Some(l) = self.layers.first().filter(|_| self.bent > 0) else {
+            return Ok(());
+        };
+        let [bent, bend, d] = [self.bent, self.bend, self.columns];
+        self.go(
+            self.k.gather,
+            bent * bend * l.out,
+            &[
+                self.g.device()?,
+                self.parts.device()?,
+                self.curves.device()?,
+                self.starts.device()?,
+            ],
+            &[
+                bent,
+                bend,
+                d,
+                l.out,
+                self.cells - bend,
+                self.bends,
+                self.cells,
+                many,
+            ]
+            .map(int),
+        )
     }
 
     /// The losses of the networks on each part of the rows held back, by
@@ -872,24 +992,8 @@ impl Nets {
             ],
             &[n, rows, bent, bend, d, first, each].map(int),
         )?;
-        let pieces = self.cells - bend;
-        let mut weights = self.w.device()?;
-        if bent > 0 {
-            let direct = self.direct.device()?;
-            self.go(
-                k.table,
-                (bent * bend + n * (d + 1)) * l.out,
-                &[
-                    self.table.device()?,
-                    direct,
-                    weights,
-                    self.curves.device()?,
-                    self.starts.device()?,
-                ],
-                &[n, bent, bend, d, l.out, pieces, self.bends, self.cells].map(int),
-            )?;
-            weights = direct;
-        }
+        self.spread()?;
+        let mut weights = if bent > 0 { &self.direct } else { &self.w }.device()?;
         for (i, l) in self.layers.iter().enumerate() {
             let own = Matrix {
                 offset: l.at,
@@ -963,13 +1067,7 @@ impl Nets {
             ],
             &[rows, l.out, bent, bend, d, self.cells, many].map(int),
         )?;
-        let pieces = self.cells - bend;
-        self.go(
-            k.gather,
-            bent * bend * l.out,
-            &[g, parts, self.curves.device()?, self.starts.device()?],
-            &[bent, bend, d, l.out, pieces, self.bends, self.cells, many].map(int),
-        )
+        self.gather(many)
     }
 
     /// Moves the weights by the gradient.

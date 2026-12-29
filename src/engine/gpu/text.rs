@@ -7,6 +7,28 @@ use super::Driver;
 use crate::error::Result;
 use crate::map::{bytes_of, words_of_i32};
 
+/// Fours of numbers: what Metal and other languages have for them, and what is
+/// written with that. Not all buffers start them where they must lie.
+const FOUR: [&str; 2] = [
+    "typedef float4 V4;
+#define LOAD4(b, at) V4(*(const GLOB packed_float4*)((b) + (at)))
+#define STORE4(b, at, v) (*(GLOB packed_float4*)((b) + (at)) = packed_float4(v))
+",
+    "struct V4 {
+	float v[4];
+	__device__ float& operator[](int i) { return v[i]; }
+	__device__ const float& operator[](int i) const { return v[i]; }
+};
+#define LOAD4(b, at) (*(const V4*)((b) + (at)))
+#define STORE4(b, at, v) (*(V4*)((b) + (at)) = (v))
+",
+];
+const FOURS: &str = "DECL V4 all4(float v) { V4 a; EACH(i, 4) a[i] = v; return a; }
+DECL V4 mul4(V4 a, V4 b) { EACH(i, 4) a[i] *= b[i]; return a; }
+DECL V4 mad4(V4 a, float x, V4 b) { EACH(i, 4) a[i] = fma(x, b[i], a[i]); return a; }
+DECL float dot4(float s, V4 a, V4 b) { EACH(i, 4) s = fma(a[i], b[i], s); return s; }
+";
+
 /// What a kernel is made of.
 pub(super) struct Text<'a> {
     pub outs: &'a [Ty],
@@ -38,7 +60,8 @@ pub(super) fn source(d: Dialect, helps: &[&str], t: &Text<'_>) -> String {
     );
     let own = if d.lang == Lang::Metal { "thread " } else { "" };
     let helps: Vec<String> = helps.iter().map(|h| h.replace("THREAD ", own)).collect();
-    let mut all = vec![head.as_str()];
+    let four = FOUR[usize::from(d.lang != Lang::Metal)];
+    let mut all = vec![head.as_str(), four, FOURS];
     all.extend(helps.iter().map(String::as_str));
     d.source(&all, t.outs, t.ins, t.params.len(), &body)
 }
