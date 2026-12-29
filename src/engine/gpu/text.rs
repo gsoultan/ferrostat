@@ -14,6 +14,7 @@ const FOUR: [&str; 2] = [
     "typedef float4 V4;
 #define LOAD4(b, at) V4(*(const GLOB packed_float4*)((b) + (at)))
 #define STORE4(b, at, v) (*(GLOB packed_float4*)((b) + (at)) = packed_float4(v))
+#define ALL(i, n) _Pragma(\"clang loop unroll(full)\") EACH(i, n)
 ",
     "struct V4 {
 	float v[4];
@@ -22,6 +23,7 @@ const FOUR: [&str; 2] = [
 };
 #define LOAD4(b, at) (*(const V4*)((b) + (at)))
 #define STORE4(b, at, v) (*(V4*)((b) + (at)) = (v))
+#define ALL(i, n) EACH(i, n)
 ",
 ];
 const FOURS: &str = "DECL V4 all4(float v) { V4 a; EACH(i, 4) a[i] = v; return a; }

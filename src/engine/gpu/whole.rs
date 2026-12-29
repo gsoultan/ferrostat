@@ -53,7 +53,9 @@ pub(super) struct Whole {
 ///
 /// Whatever has a number for each row has it in fours of rows, so that a thread
 /// works out four numbers of each of four rows from what it reads once: a GPU
-/// multiplies faster than it reads. Rows there are not have no slopes.
+/// multiplies faster than it reads. It asks for much at once (`ALL`), for a
+/// GPU waits for each read as long as it takes to work out what a few dozen
+/// bring. Rows there are not have no slopes.
 const START: &str = "
 	int own = int(tid), net = int(bid) / @parts, group = int(bid) % @parts;
 	int start = group * $ROWS, end = least_(@rows, start + $ROWS);
@@ -62,14 +64,21 @@ const START: &str = "
 		for (int i = own; i < $D * $Q; i += GROUP) {
 			int c = i / $Q;
 			V4 u;
-			EACH(b, 4) {
-				int row = 4 * (i % $Q) + b;
-				float v = i0[i1[of + (row < many ? row : 0)] * $D + c];
-				if (net >= $BENT || c >= $BEND) {
-					int k = least_(int(v), KNOTS - 2), line = ((net < $BENT ? 0 : $D) + c) * KNOTS + k;
-					v = i2[line] + (v - float(k)) * (i2[line + 1] - i2[line]);
+			int row[4];
+			ALL(b, 4) {
+				row[b] = 4 * (i % $Q) + b;
+				row[b] = i1[of + (row[b] < many ? row[b] : 0)];
+			}
+			ALL(b, 4) u[b] = i0[row[b] * $D + c];
+			if (net >= $BENT || c >= $BEND) {
+				V4 l, m;
+				ALL(b, 4) {
+					row[b] = least_(int(u[b]), KNOTS - 2);
+					int line = ((net < $BENT ? 0 : $D) + c) * KNOTS + row[b];
+					l[b] = i2[line];
+					m[b] = i2[line + 1];
 				}
-				u[b] = v;
+				ALL(b, 4) u[b] = l[b] + (u[b] - float(row[b])) * (m[b] - l[b]);
 			}
 			x[i] = u;
 		}
@@ -83,19 +92,30 @@ const FIRST: &str = "
 			V4 z[4], by = LOAD4(i3, w + $D * $H);
 			EACH(j, 4) z[j] = all4(by[j]);
 			if (net < $BENT) for (; c < $BEND; c++) {
-				V4 u = x[c * $Q + r];
-				EACH(b, 4) {
-					int k = int(u[b]), at = (net * $CELLS + i5[c] + k) * $H + v;
-					V4 l = LOAD4(i4, at), m = LOAD4(i4, at + $H);
-					EACH(j, 4) z[j][b] += l[j] + (u[b] - float(k)) * (m[j] - l[j]);
+				V4 u = x[c * $Q + r], l[4], m[4];
+				int from = (net * $CELLS + i5[c]) * $H + v;
+				ALL(b, 4) {
+					int k = int(u[b]);
+					u[b] -= float(k);
+					l[b] = LOAD4(i4, from + k * $H);
+					m[b] = LOAD4(i4, from + k * $H + $H);
 				}
+				ALL(b, 4) ALL(j, 4) z[j][b] += l[b][j] + u[b] * (m[b][j] - l[b][j]);
+			}
+			for (; c + 4 <= $D; c += 4) {
+				V4 u[4], w4[4];
+				ALL(k, 4) {
+					u[k] = x[(c + k) * $Q + r];
+					w4[k] = LOAD4(i3, w + (c + k) * $H);
+				}
+				ALL(k, 4) ALL(j, 4) z[j] = mad4(z[j], w4[k][j], u[k]);
 			}
 			for (; c < $D; c++) {
 				V4 u = x[c * $Q + r];
 				by = LOAD4(i3, w + c * $H);
-				EACH(j, 4) z[j] = mad4(z[j], by[j], u);
+				ALL(j, 4) z[j] = mad4(z[j], by[j], u);
 			}
-			EACH(j, 4) {
+			ALL(j, 4) {
 				V4 g = gate4(z[j]), y = mul4(z[j], g);
 				y0[(v + j) * $Q + r] = y;
 				s0[(v + j) * $Q + r] = slope4(g, y);
@@ -110,12 +130,15 @@ const AHEAD: &str = "
 			int v = 4 * (i / $Q), r = i % $Q, w = $AT + net * $SIZE + v;
 			V4 z[4], by = LOAD4(i3, w + $P * $H);
 			EACH(j, 4) z[j] = all4(by[j]);
-			EACH(c, $P) {
-				V4 u = y$B[c * $Q + r];
-				by = LOAD4(i3, w + c * $H);
-				EACH(j, 4) z[j] = mad4(z[j], by[j], u);
+			for (int c = 0; c < $P; c += $N) {
+				V4 u[$N], w4[$N];
+				ALL(k, $N) {
+					u[k] = y$B[(c + k) * $Q + r];
+					w4[k] = LOAD4(i3, w + (c + k) * $H);
+				}
+				ALL(k, $N) ALL(j, 4) z[j] = mad4(z[j], w4[k][j], u[k]);
 			}
-			EACH(j, 4) {
+			ALL(j, 4) {
 				V4 g = gate4(z[j]), y = mul4(z[j], g);
 				y$L[(v + j) * $Q + r] = y;
 				s$L[(v + j) * $Q + r] = slope4(g, y);
@@ -130,7 +153,15 @@ const LAST: &str = "
 		for (int i = own; i < $O * $Q; i += GROUP) {
 			int r = i % $Q, w = $AT + net * $SIZE + i / $Q;
 			V4 z = all4(i3[w + $P * $O]);
-			EACH(c, $P) z = mad4(z, i3[w + c * $O], y$B[c * $Q + r]);
+			for (int c = 0; c < $P; c += $N) {
+				V4 u[$N];
+				float by[$N];
+				ALL(k, $N) {
+					u[k] = y$B[(c + k) * $Q + r];
+					by[k] = i3[w + (c + k) * $O];
+				}
+				ALL(k, $N) z = mad4(z, by[k], u[k]);
+			}
 			e[i] = z;
 		}
 		SYNC;
@@ -156,17 +187,25 @@ const LAST: &str = "
 		SYNC;
 		for (int i = own, n = 0; i < ($P + 1) * $O; i += GROUP, n++) {
 			int c = i / $O, j = i % $O;
-			EACH(r, $Q) h[n] = dot4(h[n], c < $P ? y$B[c * $Q + r] : all4(1.0f), e[j * $Q + r]);
+			V4 u[$Q], t[$Q];
+			ALL(r, $Q) {
+				u[r] = c < $P ? y$B[c * $Q + r] : all4(1.0f);
+				t[r] = e[j * $Q + r];
+			}
+			float sum = 0.0f;
+			ALL(r, $Q) sum = dot4(sum, u[r], t[r]);
+			h[n] += sum;
 		}
 		for (int i = own; i < ($P / 4) * $Q; i += GROUP) {
 			int c = 4 * (i / $Q), r = i % $Q, w = $AT + net * $SIZE + c * $O;
 			V4 t[4];
 			EACH(b, 4) t[b] = all4(0.0f);
 			EACH(j, $O) {
-				V4 u = e[j * $Q + r];
-				EACH(b, 4) t[b] = mad4(t[b], i3[w + b * $O + j], u);
+				V4 u = e[j * $Q + r], by;
+				ALL(b, 4) by[b] = i3[w + b * $O + j];
+				ALL(b, 4) t[b] = mad4(t[b], by[b], u);
 			}
-			EACH(b, 4) s$B[(c + b) * $Q + r] = mul4(t[b], s$B[(c + b) * $Q + r]);
+			ALL(b, 4) s$B[(c + b) * $Q + r] = mul4(t[b], s$B[(c + b) * $Q + r]);
 		}
 		SYNC;
 ";
@@ -174,7 +213,9 @@ const LAST: &str = "
 /// The gradient by the biases of layer `$L`.
 const BIAS: &str = "
 		for (int i = own; i < $V; i += GROUP) {
-			EACH(r, $Q) EACH(j, 4) a$L[j] = dot4(a$L[j], all4(1.0f), s$L[(4 * i + j) * $Q + r]);
+			V4 u[4 * $Q];
+			ALL(k, 4 * $Q) u[k] = s$L[4 * i * $Q + k];
+			ALL(k, 4 * $Q) a$L[k / $Q] = dot4(a$L[k / $Q], all4(1.0f), u[k]);
 		}
 ";
 
@@ -182,28 +223,31 @@ const BIAS: &str = "
 const BACK: &str = "
 		for (int i = own, n = 0; i < ($P / 4) * $V; i += GROUP, n += 4) {
 			int c = 4 * (i / $V), v = 4 * (i % $V);
-			EACH(r, $Q) {
-				V4 u[4];
-				EACH(j, 4) u[j] = s$L[(v + j) * $Q + r];
-				EACH(b, 4) {
-					V4 y = y$B[(c + b) * $Q + r];
-					EACH(j, 4) g$L[n + b][j] = dot4(g$L[n + b][j], y, u[j]);
+			V4 sum[4];
+			ALL(b, 4) sum[b] = all4(0.0f);
+			for (int r = 0; r < $Q; r += 2) {
+				V4 u[8], y[8];
+				ALL(k, 8) {
+					u[k] = s$L[(v + k / 2) * $Q + r + k % 2];
+					y[k] = y$B[(c + k / 2) * $Q + r + k % 2];
 				}
+				ALL(k, 8) ALL(j, 4) sum[k / 2][j] = dot4(sum[k / 2][j], y[k], u[2 * j + k % 2]);
 			}
+			ALL(b, 4) g$L[n + b] = mad4(g$L[n + b], 1.0f, sum[b]);
 		}
 		for (int i = own; i < ($P / 4) * $Q; i += GROUP) {
 			int c = 4 * (i / $Q), r = i % $Q, w = $AT + net * $SIZE + c * $H;
 			V4 t[4];
 			EACH(b, 4) t[b] = all4(0.0f);
-			EACH(v, $V) {
-				V4 u[4];
-				EACH(j, 4) u[j] = s$L[(4 * v + j) * $Q + r];
-				EACH(b, 4) {
-					V4 by = LOAD4(i3, w + b * $H + 4 * v);
-					EACH(j, 4) t[b] = mad4(t[b], by[j], u[j]);
+			for (int v = 0; v < $V; v += $M) {
+				V4 u[4 * $M], by[4 * $M];
+				ALL(k, 4 * $M) {
+					u[k] = s$L[(4 * v + k) * $Q + r];
+					by[k] = LOAD4(i3, w + k % 4 * $H + 4 * (v + k / 4));
 				}
+				ALL(k, 4 * $M) ALL(j, 4) t[k % 4] = mad4(t[k % 4], by[k][j], u[k / 4 * 4 + j]);
 			}
-			EACH(b, 4) s$B[(c + b) * $Q + r] = mul4(t[b], s$B[(c + b) * $Q + r]);
+			ALL(b, 4) s$B[(c + b) * $Q + r] = mul4(t[b], s$B[(c + b) * $Q + r]);
 		}
 		SYNC;
 ";
@@ -213,23 +257,30 @@ const END: &str = "
 		for (int i = own, n = 0; i < $D * $V; i += GROUP, n++) {
 			int c = i / $V, v = 4 * (i % $V);
 			if (net < $BENT && c < $BEND) continue;
-			EACH(r, $Q) {
-				V4 u = x[c * $Q + r];
-				EACH(j, 4) g0[n][j] = dot4(g0[n][j], u, s0[(v + j) * $Q + r]);
+			V4 sum = all4(0.0f);
+			for (int r = 0; r < $Q; r += 2) {
+				V4 u[2], t[8];
+				ALL(b, 2) u[b] = x[c * $Q + r + b];
+				ALL(k, 8) t[k] = s0[(v + k / 2) * $Q + r + k % 2];
+				ALL(k, 8) sum[k / 2] = dot4(sum[k / 2], u[k % 2], t[k]);
 			}
+			g0[n] = mad4(g0[n], 1.0f, sum);
 		}
 		if (net < $BENT) for (int i = own, n = 0; i < $BEND * $V; i += GROUP, n += KNOTS) {
 			int c = i / $V, v = 4 * (i % $V);
 			EACH(r, $Q) {
 				V4 u = x[c * $Q + r], t[4];
-				EACH(j, 4) t[j] = s0[(v + j) * $Q + r];
-				EACH(b, 4) {
+				ALL(j, 4) t[j] = s0[(v + j) * $Q + r];
+				ALL(b, 4) {
 					int k = int(u[b]);
 					float y = u[b] - float(k);
-					EACH(j, 4) {
-						cell[n + k][j] += (1.0f - y) * t[j][b];
-						cell[n + k + 1][j] += y * t[j][b];
+					V4 l = cell[n + k], m = cell[n + k + 1];
+					ALL(j, 4) {
+						l[j] += (1.0f - y) * t[j][b];
+						m[j] += y * t[j][b];
 					}
+					cell[n + k] = l;
+					cell[n + k + 1] = m;
 				}
 			}
 		}
@@ -260,7 +311,7 @@ fn text(s: &Shape<'_>, room: usize) -> Option<(usize, String)> {
         return None;
     }
     let row = s.columns + 2 * hidden.iter().sum::<usize>() + answers;
-    let r = (room / row).min(ROWS) / 4 * 4;
+    let r = (room / row).min(ROWS) / 8 * 8;
     let mine = (s.bend * first / 4).div_ceil(GROUP) * KNOTS;
     let inputs = std::iter::once(s.columns).chain(hidden.iter().copied());
     // The fours that a thread sums up of each layer's gradient.
@@ -323,6 +374,9 @@ fn text(s: &Shape<'_>, room: usize) -> Option<(usize, String)> {
             ("L", l),
             ("B", l.max(1) - 1),
             ("P", p),
+            // Of what comes in fours or eights, how many are read at once.
+            ("N", if p % 8 == 0 { 8 } else { 4 }),
+            ("M", if h % 8 == 0 { 2 } else { 1 }),
             ("V", h / 4),
             ("H", *h),
         ];
