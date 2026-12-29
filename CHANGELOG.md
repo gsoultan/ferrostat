@@ -14,11 +14,12 @@
 ## Unreleased: pictures in files
 
 - `ConvClassifier::fit_files` learns from `PictureFiles`, files that hold the bytes
-  of pictures one after another, and keeps no more of them in memory than
-  `PictureFiles::memory` says. If all fit, the network is the one that `fit` makes.
-  Else a thread reads pieces of 64 pictures from all files in a new order for each
-  epoch and mixes them, while the network learns from those that it read before. A
-  GPU gets them as they come, too.
+  of pictures one after another, best in random order, and keeps no more of them in
+  memory than `PictureFiles::memory` says, or a little over two batches. If all fit,
+  the network is the one that `fit` makes. Else a thread reads pieces of up to 64
+  pictures from all files in a new order for each epoch and mixes about 256 pieces
+  or more, if there is room for them, while the network learns from those that it
+  read before. A GPU gets them as they come, too, and has 1 GiB of them at most.
 
 ## Unreleased: networks for tables learn on a GPU
 

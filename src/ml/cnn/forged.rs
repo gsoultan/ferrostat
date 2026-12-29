@@ -8,6 +8,7 @@ use crate::engine::{
     self, Device, PictureLayer, PicturePlan, PictureWeights, Pupil, Seer, Take, PICTURE_SHARD,
 };
 use crate::error::{Result, StatError};
+use crate::watch::Steps;
 
 /// Steps whose pictures a GPU is told at a time. It runs dry while it is told.
 const STEPS: usize = 32;
@@ -52,25 +53,26 @@ impl<'a> Lesson<'a> {
         }
     }
 
-    /// `net` on a device, which is to learn for `total` steps of `batch` pictures.
-    /// If those of `x` are none, there is room for twice `room` others.
-    pub fn start(
+    /// `net` on a device, which is to learn for `total` steps of `batch` pictures,
+    /// which `watched` is told of. If the pictures of `x` are none, there is room
+    /// for twice `room` others.
+    pub fn start<'b>(
         &self,
         device: Device,
         mut net: Net,
         batch: usize,
-        total: usize,
         room: usize,
-    ) -> Result<Taught> {
+        (total, watched): (usize, &'b Steps),
+    ) -> Result<Taught<'b>> {
         let mut plan = self.plan(&net, batch, STEPS.min(total));
         plan.room = 2 * room;
         let pupil = Pupil::new(device, &plan, &give(&mut net))?;
-        Ok(Taught::new(pupil, net, &plan))
+        Ok(Taught::new(pupil, net, &plan, watched))
     }
 }
 
 /// A network that learns on a device. It is told of several steps at a time.
-pub(super) struct Taught {
+pub(super) struct Taught<'a> {
     pupil: Pupil,
     /// The network without its numbers.
     net: Net,
@@ -82,14 +84,14 @@ pub(super) struct Taught {
     /// The pictures of a chapter at most, and the classes of the last.
     room: usize,
     classes: Vec<usize>,
-    /// The steps that it was told of, and those that have been taken.
+    /// The steps that it was told of, and what is told of those that are taken.
     told: usize,
-    done: usize,
+    watched: &'a Steps,
 }
 
-impl Taught {
+impl<'a> Taught<'a> {
     /// `net`, whose numbers `pupil` has.
-    fn new(pupil: Pupil, net: Net, plan: &PicturePlan<'_>) -> Self {
+    fn new(pupil: Pupil, net: Net, plan: &PicturePlan<'_>, watched: &'a Steps) -> Self {
         Self {
             pupil,
             net,
@@ -99,7 +101,7 @@ impl Taught {
             most: plan.steps,
             room: plan.room / 2,
             told: 0,
-            done: 0,
+            watched,
         }
     }
 
@@ -112,24 +114,25 @@ impl Taught {
         (self.pupil).bring(half * self.room, c.pixels(), &self.classes)
     }
 
-    /// Takes a step with these pictures, and says how many have been taken.
-    pub fn step(&mut self, rates: Rates, rows: impl Iterator<Item = (Row, View)>) -> Result<usize> {
+    /// Takes a step with these pictures, at some time.
+    pub fn step(&mut self, rates: Rates, rows: impl Iterator<Item = (Row, View)>) -> Result<()> {
         if self.rates.len() == self.most {
             self.send()?;
         }
         let at = |r: Row| r.half * self.room + r.at;
         self.takes.extend(rows.map(|(r, view)| seen(at(r), view)));
         self.rates.push(rates);
-        Ok(self.done)
+        Ok(())
     }
 
-    fn send(&mut self) -> Result<()> {
+    /// Has it take the steps that wait, once those before are taken.
+    pub fn send(&mut self) -> Result<()> {
         if self.rates.is_empty() {
             return Ok(());
         }
-        // This waits for the steps before.
+        // This waits for the steps before, after which the fit may be stopped.
         self.pupil.tell(&self.takes)?;
-        self.done = self.told;
+        self.watched.reach(self.told)?;
         self.told += self.rates.len();
         self.takes.clear();
         self.rates
@@ -141,6 +144,7 @@ impl Taught {
     pub fn end(mut self) -> Result<Net> {
         self.send()?;
         take(&mut self.net, self.pupil.weights()?)?;
+        self.watched.reach(self.told)?;
         Ok(self.net)
     }
 }
@@ -284,7 +288,9 @@ mod tests {
     use super::*;
     use crate::engine::{pupils, seers};
     use crate::random::Rng;
-    use std::sync::Mutex;
+    use crate::watch::{self, Watcher};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     /// How far `a` is from `b`, for the size of `b`.
     fn off(a: &[f32], b: &[f32]) -> f64 {
@@ -393,6 +399,19 @@ mod tests {
         }
     }
 
+    /// Stops once a few steps are taken.
+    #[derive(Default)]
+    struct Few(AtomicUsize);
+
+    impl Watcher for Few {
+        fn progress(&self, done: usize, _: usize) {
+            self.0.store(done, Ordering::Relaxed);
+        }
+        fn stop(&self) -> bool {
+            self.0.load(Ordering::Relaxed) >= 3
+        }
+    }
+
     /// A device learns the same from pictures that are brought to it, one half in
     /// place of another, as from those that are there from the start.
     #[test]
@@ -414,7 +433,8 @@ mod tests {
             smooth: 0.2,
         };
         let weights = give(&mut net.clone());
-        let whole = lesson.plan(&net, batch, 2);
+        // More steps wait than there are between two chapters.
+        let whole = lesson.plan(&net, batch, 8);
         let none = PicturePlan {
             pixels: engine::Pixels::Bytes(&[]),
             labels: &[],
@@ -428,12 +448,14 @@ mod tests {
             offset: [0.053, 0.0076, 0.1],
         };
         let all = pupils(&whole, &weights, 64);
-        for ((name, _, a), (_, _, b)) in all.into_iter().zip(pupils(&none, &weights, 64)) {
+        let [some, more] = [(); 2].map(|()| pupils(&none, &weights, 64));
+        for (((name, _, a), (_, _, b)), (_, _, c)) in all.into_iter().zip(some).zip(more) {
             let mut b = b.unwrap();
             assert!(b.bring(60, &pixels[..36 * 40], &y[..40]).is_err());
             assert!(b.bring(0, &pixels[..36 * 40], &y[..39]).is_err());
-            let mut a = Taught::new(a.unwrap(), net.clone(), &whole);
-            let mut b = Taught::new(b, net.clone(), &none);
+            let watched = Steps::new(9);
+            let mut a = Taught::new(a.unwrap(), net.clone(), &whole, &watched);
+            let mut b = Taught::new(b, net.clone(), &none, &watched);
             for step in 0..9 {
                 let (first, half) = (step / 3 * batch, step / 3 % 2);
                 if step % 3 == 0 {
@@ -448,8 +470,8 @@ mod tests {
                         (Row { half, at, id }, View::default())
                     })
                 };
-                assert!(a.step(rates, rows(0, first)).unwrap() <= step);
-                assert!(b.step(rates, rows(half, 0)).unwrap() <= step);
+                a.step(rates, rows(0, first)).unwrap();
+                b.step(rates, rows(half, 0)).unwrap();
             }
             let (a, b) = (a.end().unwrap(), b.end().unwrap());
             let ends = |n: &Net| [&n.mix, &n.offset, &n.head].map(Clone::clone);
@@ -458,6 +480,31 @@ mod tests {
                 assert_eq!([&a.w, &a.bias, &a.mean], [&b.w, &b.bias, &b.mean], "{name}");
                 assert_eq!(a.var, b.var, "{name}");
             }
+            // Whoever stops it does before it is given the steps that wait.
+            watch::with(Arc::new(Few::default()), || {
+                let watched = Steps::new(9);
+                let mut c = Taught::new(c.unwrap(), net.clone(), &none, &watched);
+                let own = Chapter::of(&pixels[..36 * 40], (0..40).collect());
+                let row = |at| {
+                    (
+                        Row {
+                            half: 0,
+                            at,
+                            id: at,
+                        },
+                        View::default(),
+                    )
+                };
+                c.bring(0, &own, &y).unwrap();
+                for _ in 0..2 {
+                    (0..3).for_each(|_| c.step(rates, (0..40).map(row)).unwrap());
+                    if c.told == 0 {
+                        c.bring(1, &own, &y).unwrap();
+                    }
+                }
+                assert_eq!(c.bring(1, &own, &y), Err(StatError::Stopped));
+                assert_eq!((c.told, c.rates.len()), (3, 3), "{name}");
+            });
         }
     }
 

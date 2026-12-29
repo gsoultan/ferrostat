@@ -42,9 +42,9 @@ pub use gpu::{default_device, device_clock, set_default_device, Device};
 #[cfg(test)]
 pub(crate) use gpu::{pupils, school, school_names, seers};
 pub(crate) use gpu::{
-    Forge, Grad, Grown, LeafSums, NetGoal, NetPlan, NetRates, NetWays, Nets, PictureLayer,
-    PicturePlan, PictureRates, PictureWeights, Pixels, Pupil, Seer, Take, TreePlan, BATCH, KNOTS,
-    MAX_DEPTH, PICTURE_SHARD,
+    takes_pictures, Forge, Grad, Grown, LeafSums, NetGoal, NetPlan, NetRates, NetWays, Nets,
+    PictureLayer, PicturePlan, PictureRates, PictureWeights, Pixels, Pupil, Seer, Take, TreePlan,
+    BATCH, KNOTS, MAX_DEPTH, PICTURE_SHARD,
 };
 pub use graph::{DType, Engine, Lazy, Mark};
 pub use mesh::{Mesh, MeshStep, Spec, Traffic};

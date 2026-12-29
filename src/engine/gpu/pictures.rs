@@ -22,6 +22,7 @@ use super::text::{self, bits, bytes, int, matrix, Text, Times};
 use super::{opened, Device, Driver};
 use crate::error::{Result, StatError};
 use crate::map::bytes_of;
+use crate::ml::try_vec;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Pictures that are normalized together.
@@ -83,6 +84,17 @@ impl Layer {
     fn tiles(&self) -> usize {
         self.h.div_ceil(TILE) * self.across()
     }
+}
+
+/// Checks that a GPU takes pictures of these sides.
+pub(crate) fn takes_pictures(h: usize, w: usize) -> Result<()> {
+    let tiles = h.div_ceil(TILE).checked_mul(w.div_ceil(TILE));
+    if tiles.is_none_or(|n| n > MOST) {
+        return Err(StatError::Unsupported(
+            "pictures of more than 64 pixels a side don't train on a GPU",
+        ));
+    }
+    Ok(())
 }
 
 /// What is trained, and on what.
@@ -799,6 +811,8 @@ pub(crate) struct Pupil {
     takes: Mem,
     told: usize,
     done: usize,
+    /// What it is told next, kept so that telling it allocates nothing.
+    words: Vec<i32>,
     mix: Mem,
     offset: Mem,
     pace: Mem,
@@ -883,10 +897,8 @@ impl Pupil {
         {
             return bad("a network of another shape");
         }
-        if plan.layers.iter().any(|l| l.tiles() > MOST) {
-            return Err(StatError::Unsupported(
-                "pictures of more than 64 pixels a side don't train on a GPU",
-            ));
+        for l in &plan.layers {
+            takes_pictures(l.h, l.w)?;
         }
         let points = |l: &Layer, c: usize| POINTS * lot * l.tiles() * c;
         let held = count.saturating_add(plan.room.saturating_mul(each));
@@ -959,6 +971,8 @@ impl Pupil {
         labels.write(bytes(&classes))?;
         let mut still = new(2 * ghosts * patch)?;
         still.write(bytes_of(&[0.0f32, 1.0].repeat(ghosts * patch)))?;
+        let mut words = try_vec(own((2 * plan.steps * plan.batch).max(plan.room)), 0)?;
+        words.clear();
         let scale: Vec<f32> = plan.scale.iter().flatten().copied().collect();
         let mut errors = new(1)?;
         errors.write(&[0; 4])?;
@@ -980,6 +994,7 @@ impl Pupil {
             takes: new(2 * plan.steps.max(1) * plan.batch)?,
             told: 0,
             done: 0,
+            words,
             mix: with(&start.mix)?,
             offset: with(&start.offset)?,
             pace: zeros(patch)?,
@@ -1022,15 +1037,13 @@ impl Pupil {
     /// Says which pictures the next steps take, a batch for each. It waits for
     /// the steps before.
     pub fn tell(&mut self, takes: &[Take]) -> Result<()> {
-        let mut all = crate::ml::try_vec(2 * takes.len(), 0i32)?;
-        for (to, t) in all.as_chunks_mut::<2>().0.iter_mut().zip(takes) {
-            // The kernels believe what they are told.
-            if t.row >= self.labels.words() {
-                return Err(StatError::InvalidParameter("no picture of that number"));
-            }
-            *to = t.words();
+        // The kernels believe what they are told.
+        if takes.iter().any(|t| t.row >= self.labels.words()) {
+            return Err(StatError::InvalidParameter("no picture of that number"));
         }
-        self.takes.write(bytes(&all))?;
+        self.words.clear();
+        self.words.extend(takes.iter().flat_map(|t| t.words()));
+        self.takes.write(bytes(&self.words))?;
         self.told = takes.len() / self.batch;
         self.done = 0;
         Ok(())
@@ -1048,9 +1061,9 @@ impl Pupil {
             return Err(StatError::InvalidParameter("pictures of another shape"));
         }
         self.pixels.write_at(at * each / 4, pixels)?;
-        let mut all = crate::ml::try_vec(labels.len(), 0i32)?;
-        all.iter_mut().zip(labels).for_each(|(to, &y)| *to = int(y));
-        self.labels.write_at(at, bytes(&all))
+        self.words.clear();
+        self.words.extend(labels.iter().map(|&y| int(y)));
+        self.labels.write_at(at, bytes(&self.words))
     }
 
     fn go(&self, kernel: u64, threads: usize, bufs: &[u64], params: &[i32]) -> Result<()> {
@@ -1541,7 +1554,7 @@ impl Seer {
         let n = out.len() / net.classes;
         let len = 2 * ways.len() * n;
         if self.takes.len() < len {
-            self.takes = crate::ml::try_vec(len, 0)?;
+            self.takes = try_vec(len, 0)?;
         }
         let takes = &mut self.takes[..len];
         for (takes, (way, _)) in takes.chunks_exact_mut(2 * n).zip(ways) {
@@ -1580,7 +1593,7 @@ impl Seer {
 }
 
 fn try_zeros(n: usize) -> Result<Vec<f32>> {
-    crate::ml::try_vec(n, 0.0)
+    try_vec(n, 0.0)
 }
 
 /// The network as it answers on every device there is to test, with `lot`

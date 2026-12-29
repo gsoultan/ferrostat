@@ -12,7 +12,7 @@ pub use files::PictureFiles;
 use std::sync::Mutex;
 
 use super::{check_len, try_vec};
-use crate::engine::Device;
+use crate::engine::{takes_pictures, Device};
 use crate::error::{Result, StatError};
 use crate::random::Rng;
 use crate::watch::Steps;
@@ -154,16 +154,18 @@ impl<'a> Pictures<'a> {
 
     /// What to take off each colour and multiply it by.
     fn scale(&self) -> Result<Vec<[f32; 2]>> {
-        scale(&self.sums()?, self.len() * self.size[0] * self.size[1])
+        let [h, w, _] = self.size;
+        let pixels = self.len() as f64 * h as f64 * w as f64;
+        scale(&self.sums()?, pixels)
     }
 }
 
 /// What to take off each colour and multiply it by, if the numbers of `pixels`
 /// pixels and their squares add up to `sums`.
-fn scale(sums: &[[f64; 2]], pixels: usize) -> Result<Vec<[f32; 2]>> {
+fn scale(sums: &[[f64; 2]], pixels: f64) -> Result<Vec<[f32; 2]>> {
     let of = |s: &[f64; 2]| {
-        let mean = s[0] / pixels as f64;
-        let sd = (s[1] / pixels as f64 - mean * mean).max(0.0).sqrt();
+        let mean = s[0] / pixels;
+        let sd = (s[1] / pixels - mean * mean).max(0.0).sqrt();
         if !(mean.is_finite() && sd.is_finite()) {
             return Err(StatError::InvalidParameter("a pixel is no number"));
         }
@@ -353,12 +355,13 @@ impl ConvClassifier {
 
     /// Where the network learns (default [`Device::Cpu`]).
     ///
-    /// A GPU takes pictures of up to 64 pixels a side, which must fit in its
-    /// memory. The network is not the same as the processor's, for a GPU rounds
-    /// differently, and that of a Mac computes with numbers of 16 bits; it errs
-    /// about as often. The GPU works out the trained network's answers too,
-    /// unless [told otherwise](FittedConvClassifier::to_device). A GPU that the
-    /// system does not have is an error.
+    /// A GPU takes pictures of up to 64 pixels a side. They must fit in its memory,
+    /// unless they [come from files](Self::fit_files). The network is not the same
+    /// as the processor's, for a GPU rounds differently, and that of a Mac computes
+    /// with numbers of 16 bits; it errs about as often. The GPU works out the
+    /// trained network's answers too, unless
+    /// [told otherwise](FittedConvClassifier::to_device). A GPU that the system does
+    /// not have is an error.
     pub fn device(mut self, device: Device) -> Self {
         self.device = device;
         self
@@ -419,18 +422,24 @@ impl ConvClassifier {
         self.learn(&part, course, scale, y, rng)
     }
 
-    /// Trains a network on pictures in files, and on `y`, the class of each, as
-    /// [`fit`](Self::fit) does on those in memory.
+    /// Trains a network on pictures in files as [`fit`](Self::fit) does on those in
+    /// memory. `y[i]` is the class of picture `i`, counted through the files in the
+    /// order in which [`PictureFiles::open`] was given them.
     ///
     /// It keeps no more of them in memory than [`PictureFiles::memory`] says. If
     /// all fit, the network is the one that [`fit`](Self::fit) would make. Else
-    /// each epoch goes through the files in pieces of 64 pictures in a new order,
-    /// mixes as many pieces as half the memory holds, and learns from those while a
-    /// thread reads the next.
+    /// each epoch goes through the files in a new order, in pieces of up to 64
+    /// pictures that are next to each other, mixes as many pieces as half the
+    /// memory holds, about 256 or more unless it is small, and learns from those
+    /// while a thread reads the next. So the files should hold the pictures in
+    /// random order, not class by class.
     ///
     /// # Errors
     ///
     /// Those of [`fit`](Self::fit), and [`StatError::Io`] if a file can't be read.
+    /// [`StatError::InvalidParameter`] also if a file changed since it was opened,
+    /// or for [colour sums](PictureFiles::colour_sums) that no pictures have, and
+    /// [`StatError::DimensionMismatch`] if those are not as many as the colours.
     pub fn fit_files(
         &self,
         x: &PictureFiles,
@@ -438,18 +447,15 @@ impl ConvClassifier {
         rng: &mut Rng,
     ) -> Result<FittedConvClassifier> {
         let part = self.part(x.size(), x.len(), y)?;
-        let most = if self.device == Device::Cpu {
-            usize::MAX
-        } else {
-            forged::MOST
-        };
-        let Some(room) = x.room(part.batch, most) else {
+        x.check_sums()?;
+        let Some(room) = x.room(part.batch, self.device) else {
             return self.fit(&Pictures::new(&x.all()?, x.size())?, y, rng);
         };
-        let [h, w, _] = x.size();
-        let scale = scale(&x.sums()?, x.len() * h * w)?;
+        let scale = scale(&x.sums()?, x.pixels())?;
         let own = Rng::seed_from_u64(rng.next_u64());
-        Shelf::with(x, room, part.steps * part.batch, own, |shelf| {
+        let epoch = part.steps * part.batch;
+        let needed = (part.total as u64).saturating_mul(part.batch as u64);
+        Shelf::with(x, room, epoch, needed, own, |shelf| {
             let course = Course::new(Supply::Files(shelf, x.size()), part.batch)?;
             self.learn(&part, course, scale, y, rng)
         })
@@ -465,16 +471,22 @@ impl ConvClassifier {
         let side = size[0].min(size[1]);
         let widths = self.check(side)?;
         self.device.check()?;
+        if self.device != Device::Cpu {
+            takes_pictures(size[0], size[1])?;
+        }
         let lots = (n / (16 * SHARD)).clamp(1, 16);
         let batch = self.batch.unwrap_or(lots * SHARD).min(n);
         // As the fourth root of the number of pictures falls.
         let more = (50_000.0 / n as f64).sqrt().sqrt();
+        let epochs = self.epochs.unwrap_or(8.0 * more.clamp(1.0, 4.0));
+        let steps = n / batch;
         Ok(Part {
             plan: Plan::new(size, &widths, classes),
             shift: self.shift.unwrap_or(2).min(side - 1).cast_signed(),
             batch,
-            steps: n / batch,
-            epochs: self.epochs.unwrap_or(8.0 * more.clamp(1.0, 4.0)),
+            steps,
+            total: (epochs * steps as f64).ceil() as usize,
+            early: (epochs.min(3.0) * steps as f64).ceil() as usize,
         })
     }
 
@@ -491,11 +503,10 @@ impl ConvClassifier {
             shift,
             batch,
             steps,
-            epochs,
+            total,
+            early,
             ..
         } = *part;
-        let total = (epochs * steps as f64).ceil() as usize;
-        let early = (epochs.min(3.0) * steps as f64).ceil() as usize;
         let seed = rng.next_u64();
         let some = |i: usize, to: &mut [f32]| {
             if let Some(r) = course.some(i) {
@@ -562,8 +573,12 @@ impl ConvClassifier {
                 y: all.1,
                 smooth,
             };
-            let mut t = lesson.start(self.device, net, batch, total, room)?;
+            let mut t = lesson.start(self.device, net, batch, room, (total, &watched))?;
             for step in 0..total {
+                // It learns while the next chapter is awaited.
+                if course.ends() {
+                    t.send()?;
+                }
                 course.turn(step, rng)?;
                 if let Supply::Files(s, _) = &mut course.supply {
                     if let Some((half, c)) = s.fresh() {
@@ -571,11 +586,9 @@ impl ConvClassifier {
                     }
                 }
                 let rows = course.rows.iter().map(|r| (*r, seen(step, r.id)));
-                watched.reach(t.step(rates(step), rows)?)?;
+                t.step(rates(step), rows)?;
             }
-            let net = t.end()?;
-            watched.reach(total)?;
-            net
+            t.end()?
         };
         net.settle()?;
         let works = (0..looma::current_num_threads())
@@ -644,6 +657,14 @@ impl<'a> Course<'a> {
         }
     }
 
+    /// Whether the next step takes pictures that may have to be waited for.
+    fn ends(&self) -> bool {
+        match &self.supply {
+            Supply::Memory(..) => false,
+            Supply::Files(s, _) => s.ends(self.rows.len()),
+        }
+    }
+
     /// Goes on to a step, which must be the next.
     fn turn(&mut self, step: usize, rng: &mut Rng) -> Result<()> {
         let batch = self.rows.len();
@@ -674,10 +695,13 @@ struct Part {
     /// The most pixels that a picture moves.
     shift: isize,
     batch: usize,
-    /// The steps of an epoch, and how many epochs.
+    /// The steps of an epoch, those of all epochs, of which the last may end early,
+    /// and those in which the first filters' offsets learn.
     steps: usize,
-    epochs: f64,
+    total: usize,
+    early: usize,
 }
+
 /// A trained [`ConvClassifier`].
 ///
 /// It keeps what its answers are worked out in, so that asking again allocates

@@ -6,6 +6,7 @@
 use ferrostat::ml::{ConvClassifier, FittedConvClassifier, PictureFiles, Pictures};
 use ferrostat::random::Rng;
 use ferrostat::StatError;
+use std::path::PathBuf;
 
 /// Pictures of 16 × 12 pixels in two colours, noisy, each with a bar 5 long:
 /// upright, lying or slanted, wherever it fits.
@@ -206,19 +207,41 @@ fn settings_and_pictures_are_checked() {
     assert!(m.predict_proba_into(&x, &mut [0.0; 3]).is_err());
 }
 
+/// A folder that is gone after a test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let d = std::env::temp_dir().join(format!("ferrostat-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        Self(d)
+    }
+
+    /// Files of 700 pictures each, but for the last.
+    fn files(&self, pixels: &[u8]) -> PictureFiles {
+        let mut paths = Vec::new();
+        for (i, own) in pixels.chunks(700 * 384).enumerate() {
+            paths.push(self.0.join(i.to_string()));
+            std::fs::write(&paths[i], own).unwrap();
+        }
+        PictureFiles::open(&paths, SIZE).unwrap()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// From files a network learns the same as from memory if all fit there, and as
 /// well if only some do.
 #[test]
 fn pictures_in_files_are_learned() {
-    let folder = std::env::temp_dir().join(format!("ferrostat-photos-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = Folder::new("photos");
     let (pixels, y) = bars(1500, 3);
-    let paths = [0, 1, 2].map(|i| folder.join(i.to_string()));
-    for (path, own) in paths.iter().zip(pixels.chunks(700 * 384)) {
-        std::fs::write(path, own).unwrap();
-    }
     let x = Pictures::new(&pixels, SIZE).unwrap();
-    let files = PictureFiles::open(&paths, SIZE).unwrap();
+    let files = folder.files(&pixels);
     assert_eq!((files.len(), files.is_empty()), (1500, false));
     let say = |m: &FittedConvClassifier| {
         let mut p = vec![0.0; 1500 * m.n_classes()];
@@ -250,7 +273,55 @@ fn pictures_in_files_are_learned() {
         let told = of(&some.colour_sums(&sums)).unwrap();
         assert_eq!(say(&told), say(&got));
     }
-    std::fs::remove_file(&paths[1]).unwrap();
+    // Sums that no pictures have are told apart from others even if all fit.
+    for memory in [1 << 30, 0] {
+        for sums in [&[[1.0, 2.0]; 1][..], &[[1.0, 0.5]; 2], &[[f64::NAN; 2]; 2]] {
+            assert!(of(&files.clone().memory(memory).colour_sums(sums)).is_err());
+        }
+    }
+    std::fs::remove_file(folder.0.join("1")).unwrap();
     assert!(of(&files).is_err() && of(&files.clone().memory(0)).is_err());
-    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn files_give_one_network_on_any_number_of_threads() {
+    let folder = Folder::new("threads");
+    let (pixels, y) = bars(900, 7);
+    let files = folder.files(&pixels).memory(400 * 384);
+    let fit = |seed: u64| {
+        let m = small().epochs(2.5).flips(true);
+        m.fit_files(&files, &y, &mut Rng::seed_from_u64(seed))
+            .unwrap()
+    };
+    let a = fit(1);
+    assert!(a == fit(1));
+    assert!(a == looma::with_max_threads(1, || fit(1)));
+    assert!(a != fit(2));
+}
+
+/// Pictures that lie class by class are mixed well where half of them fit.
+#[test]
+fn files_of_one_class_after_another_are_learned() {
+    let (pixels, y) = bars(1500, 8);
+    let mut order: Vec<usize> = (0..1500).collect();
+    order.sort_by_key(|&i| y[i]);
+    let sorted: Vec<u8> = (order.iter())
+        .flat_map(|i| &pixels[i * 384..][..384])
+        .copied()
+        .collect();
+    let classes: Vec<usize> = order.iter().map(|&i| y[i]).collect();
+    let (new, truth) = bars(1000, 9);
+    let new = Pictures::new(&new, SIZE).unwrap();
+    let right = |name: &str, pixels: &[u8], y: &[usize]| {
+        let folder = Folder::new(name);
+        let files = folder.files(pixels).memory(750 * 384);
+        let m = small().fit_files(&files, y, &mut Rng::seed_from_u64(1));
+        let p = m.unwrap().predict(&new).unwrap();
+        p.iter().zip(&truth).filter(|(p, y)| p == y).count()
+    };
+    let (mixed, sorted) = (
+        right("mixed", &pixels, &y),
+        right("sorted", &sorted, &classes),
+    );
+    assert!(mixed > 960 && sorted + 20 > mixed, "{sorted}, not {mixed}");
 }

@@ -7,8 +7,8 @@ use ferrostat::engine::{default_device, device_clock, set_default_device, Device
 use ferrostat::linalg::Matrix;
 use ferrostat::llm::Pretrained;
 use ferrostat::ml::{
-    ConvClassifier, GradientBoostingClassifier, GradientBoostingRegressor, Loss, Pictures, Predict,
-    PredictProba,
+    ConvClassifier, GradientBoostingClassifier, GradientBoostingRegressor, Loss, PictureFiles,
+    Pictures, Predict, PredictProba,
 };
 use ferrostat::random::Rng;
 use ferrostat::StatError;
@@ -194,22 +194,44 @@ fn bars(n: usize, seed: u64) -> (Vec<u8>, Vec<usize>) {
 
 /// The device's networks for pictures tell them apart, too.
 fn pictures(d: Device) {
-    let ((x, y), (xt, yt)) = (bars(320, 1), bars(200, 2));
-    let x = Pictures::new(&x, [12, 12, 1]).unwrap();
+    let ((bytes, y), (xt, yt)) = (bars(320, 1), bars(200, 2));
+    let x = Pictures::new(&bytes, [12, 12, 1]).unwrap();
     let xt = Pictures::new(&xt, [12, 12, 1]).unwrap();
-    let m = ConvClassifier::new()
-        .widths(&[8, 12])
-        .epochs(10.0)
-        .device(d);
+    let all = ConvClassifier::new().widths(&[8, 12]).epochs(10.0);
+    let m = all.clone().device(d);
     let fit = || m.clone().fit(&x, &y, &mut Rng::seed_from_u64(3)).unwrap();
     let on = fit();
     assert_eq!(on, fit());
     let share = wrong(&on.predict(&xt).unwrap(), &yt);
     assert!(share < 0.03, "{d:?}: {share}");
+    // From files that don't all fit it learns what the CPU does. At the usual rate
+    // what is rounded would grow too much to tell.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("device_pictures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = [dir.join("0"), dir.join("1")];
+    let (first, rest) = bytes.split_at(130 * 144);
+    std::fs::write(&paths[0], first).unwrap();
+    std::fs::write(&paths[1], rest).unwrap();
+    let files = PictureFiles::open(&paths, [12, 12, 1]).unwrap().memory(0);
+    let [on, cpu] = [d, Device::Cpu].map(|d| {
+        let m = all.clone().learning_rate(0.002).epochs(4.0).device(d);
+        let m = m.fit_files(&files, &y, &mut Rng::seed_from_u64(3)).unwrap();
+        let mut p = vec![0.0; 200 * 2];
+        m.predict_proba_into(&xt, &mut p).unwrap();
+        p
+    });
+    let off = |(a, b): (&f32, &f32)| (a - b).abs();
+    let most = on.iter().zip(&cpu).map(off).fold(0.0, f32::max);
+    assert!(most < 0.01, "{d:?}: {most}");
+    let large = PictureFiles::open(&paths[..1], [130, 144, 1]).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
     // Too large for a device.
     let wide = vec![0u8; 100 * 80 * 4];
     let wide = Pictures::new(&wide, [100, 80, 1]).unwrap();
     let r = m.fit(&wide, &[0, 1, 0, 1], &mut Rng::seed_from_u64(0));
+    assert!(matches!(r, Err(StatError::Unsupported(_))));
+    // It says so before it looks for the file, which is gone.
+    let r = m.fit_files(&large, &[1], &mut Rng::seed_from_u64(0));
     assert!(matches!(r, Err(StatError::Unsupported(_))));
 }
 
