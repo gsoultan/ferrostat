@@ -289,3 +289,145 @@ fn global_forecaster_beats_naive_and_is_deterministic() {
     assert!(pm.forecast(&promo[0], None, 2).is_err());
     assert!(m.forecast(&series[0][..5], None, 2).is_err());
 }
+
+/// Every day from 1890 to 2110 is in the step whose days it is among, and the
+/// steps begin where the calendar says.
+#[test]
+fn periods_follow_the_calendar() {
+    let (from, to) = (civil_day(1890, 1, 1), civil_day(2110, 1, 1));
+    for day in from..to {
+        let (year, month, of_month) = civil_date(day);
+        assert_eq!(civil_day(year, month, of_month), day);
+        // The first of January 1970 was a Thursday, 3 days after a Monday.
+        let monday = (day + 3).rem_euclid(7) == 0;
+        let first = of_month == 1;
+        let begins = [
+            true,
+            monday,
+            first,
+            first && month % 3 == 1,
+            first && month % 6 == 1,
+            first && month == 1,
+        ];
+        for (p, begins) in Period::ALL.into_iter().zip(begins) {
+            let step = p.step(day);
+            let start = p.first_day(step);
+            assert!((start..start + p.days(step)).contains(&day), "{p:?} {day}");
+            assert_eq!(start == day, begins, "{p:?} {day}");
+            assert_eq!(p.step(day - 1), step - i64::from(begins), "{p:?} {day}");
+        }
+    }
+    assert!(Period::ALL.iter().all(|p| p.step(0) == 0));
+    for far in [i64::MIN, i64::MAX] {
+        for p in Period::ALL {
+            assert!(p.days(p.step(far)) >= 0 && p.days(far) >= 0);
+        }
+    }
+}
+
+#[test]
+fn periods_are_told_from_the_gaps_between_days() {
+    for p in Period::ALL {
+        let mut days: Vec<i64> = (600..640).map(|s| p.first_day(s) + 1).collect();
+        // A step left out, days given twice, and in any order.
+        days.remove(7);
+        days.extend_from_within(3..9);
+        days.reverse();
+        assert_eq!(Period::between(&days).unwrap(), Some(p));
+    }
+    assert_eq!(Period::between(&[5, 5]).unwrap(), None);
+    assert_eq!(Period::between(&[]).unwrap(), None);
+}
+
+#[test]
+fn totals_leave_out_periods_that_are_not_whole() {
+    let day = |m, d| civil_day(2026, m, d);
+    let days = [
+        day(1, 20),
+        day(2, 1),
+        day(2, 28),
+        day(4, 1),
+        day(5, 1),
+        day(5, 9),
+    ];
+    let values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let of = |p: Period, from, to| p.totals(&days, &values, from, to).unwrap();
+    // January and May are not whole, and March is empty.
+    let february = Period::Month.step(day(2, 1));
+    let months = of(Period::Month, day(1, 20), day(5, 10));
+    assert_eq!(months, (february, vec![5.0, 0.0, 4.0]));
+    let all = of(Period::Month, day(1, 1), day(6, 1));
+    assert_eq!(all, (february - 1, vec![1.0, 5.0, 0.0, 4.0, 11.0]));
+    let quarter = Period::Quarter.step(day(1, 1));
+    assert_eq!(
+        of(Period::Quarter, day(1, 1), day(5, 10)),
+        (quarter, vec![6.0])
+    );
+    assert_eq!(of(Period::Year, day(1, 1), day(5, 10)).1, []);
+    assert_eq!(of(Period::Year, day(5, 10), day(1, 1)).1, []);
+    let short = Period::Day.totals(&days, &values[..3], 0, 9);
+    assert!(short.is_err());
+    assert!(Period::Day.totals(&[1], &[f64::NAN], 0, 9).is_err());
+}
+
+#[test]
+fn events_are_shared_among_the_periods_they_fall_in() {
+    let events = [Event::lebaran(), Event::harbolnas()];
+    // From 7 March to 28 March 2026, and from 24 February to 17 March 2027.
+    let first = Period::Month.step(civil_day(2026, 1, 1));
+    let s = event_shares(Period::Month, first, 24, &events).unwrap();
+    let lebaran: Vec<f64> = (0..24).map(|i| s[(i, 0)]).collect();
+    let mut want = vec![0.0; 24];
+    (want[2], want[13], want[14]) = (1.0, 5.0 / 22.0, 17.0 / 22.0);
+    assert_eq!(lebaran, want);
+    assert_eq!((s[(11, 1)], s[(23, 1)]), (1.0, 1.0));
+    for p in Period::ALL {
+        // Whatever the steps, each date counts once.
+        let first = p.step(civil_day(2020, 1, 1));
+        let n = (p.step(civil_day(2025, 1, 1)) - first) as usize;
+        let s = event_shares(p, first, n, &events).unwrap();
+        for j in 0..2 {
+            let sum: f64 = (0..n).map(|i| s[(i, j)]).sum();
+            assert!((sum - 5.0).abs() < 1e-9, "{p:?}: {sum}");
+        }
+    }
+    let odd = Event {
+        before: -1,
+        ..Event::lebaran()
+    };
+    assert!(event_shares(Period::Week, 0, 3, &[odd]).is_err());
+}
+
+/// Three years of quarters are enough to learn from: by default the forecaster
+/// looks back over fewer of them than it would over days.
+#[test]
+fn short_series_leave_steps_to_learn_from() {
+    let mut rng = Rng::seed_from_u64(3);
+    let (n, ahead) = (12, 4);
+    let all: Vec<Vec<f64>> = (0..30)
+        .map(|_| {
+            let size = 50.0 + 100.0 * rng.next_f64();
+            let season = [0.8, 1.0, 0.9, 1.3].map(|s| s + 0.1 * rng.standard_normal());
+            let at = |t: usize| size * (season[t % 4] + 0.05 * rng.standard_normal());
+            (0..n + ahead).map(at).collect()
+        })
+        .collect();
+    let seen: Vec<&[f64]> = all.iter().map(|s| &s[..n]).collect();
+    let error = |f: GlobalForecaster| {
+        let m = f.season(4).fit(&seen, None, &mut Rng::seed_from_u64(1));
+        let m = m.unwrap();
+        let mut sum = 0.0;
+        for s in &all {
+            let p = m.forecast(&s[..n], None, ahead).unwrap();
+            let off = |(p, y): (&f64, &f64)| (p - y).abs() / y;
+            sum += p.iter().zip(&s[n..]).map(off).sum::<f64>();
+        }
+        sum / (all.len() * ahead) as f64
+    };
+    let (own, days) = (
+        error(GlobalForecaster::new()),
+        error(GlobalForecaster::new().lags(8)),
+    );
+    assert!(own < 0.8 * days, "{own} {days}");
+    assert!(own < 0.1, "{own}");
+}

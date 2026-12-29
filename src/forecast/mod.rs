@@ -6,7 +6,8 @@
 //! | [`HoltWinters`] | damped-trend exponential smoothing with an additive season, tuned on its one-step errors |
 //! | [`Croston`] | intermittent demand (many zero steps): Syntetos–Boylan corrected Croston or Teunter–Syntetos–Babai |
 //! | [`GlobalForecaster`] | one gradient-boosted model over the recent values of many series at once, with known-ahead inputs |
-//! | [`Event`], [`event_columns`] | days around holidays and sales (Lebaran, Harbolnas, any annual date) as inputs |
+//! | [`Event`], [`event_columns`], [`event_shares`] | days around holidays and sales (Lebaran, Harbolnas, any annual date) as inputs |
+//! | [`Period`] | days, weeks, months, quarters, half years and years as steps: their numbers, first days, seasons and totals |
 //! | [`Hierarchy`] | sums of series (stores in regions) and reconciliation: bottom-up, OLS, structural WLS, MinT |
 //!
 //! Each series is scaled by the mean absolute size of its values, so
@@ -25,12 +26,14 @@ mod croston;
 mod events;
 mod global;
 mod hierarchy;
+mod period;
 mod smoothing;
 
 pub use croston::{Croston, CrostonMethod, FittedCroston};
-pub use events::{civil_day, event_columns, Event, NOT_NEAR};
+pub use events::{civil_date, civil_day, event_columns, Event, NOT_NEAR};
 pub use global::{FittedGlobalForecaster, GlobalForecaster};
 pub use hierarchy::{Hierarchy, Reconciliation};
+pub use period::{event_shares, Period};
 pub use smoothing::{FittedHoltWinters, HoltWinters};
 
 use crate::error::{Result, StatError};
