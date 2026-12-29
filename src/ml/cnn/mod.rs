@@ -230,6 +230,7 @@ pub struct ConvClassifier {
     rate: f64,
     smooth: f64,
     device: Device,
+    classes: Option<usize>,
 }
 
 impl Default for ConvClassifier {
@@ -251,6 +252,7 @@ impl ConvClassifier {
             rate: 0.17,
             smooth: 0.2,
             device: Device::Cpu,
+            classes: None,
         }
     }
 
@@ -324,6 +326,14 @@ impl ConvClassifier {
         self
     }
 
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.classes = Some(k);
+        self
+    }
+
     /// Where the network learns (default [`Device::Cpu`]).
     ///
     /// A GPU takes pictures of up to 64 pixels a side, which must fit in its
@@ -390,7 +400,7 @@ impl ConvClassifier {
         if n == 0 {
             return Err(StatError::EmptyInput);
         }
-        let classes = super::count_classes(y)?;
+        let classes = super::classes_of(y, self.classes)?;
         let [h, w, _] = x.size;
         let side = h.min(w);
         let widths = self.check(side)?;

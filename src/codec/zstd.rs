@@ -426,18 +426,14 @@ impl Decoder {
             return Ok(rest);
         }
         let part = len.div_ceil(4);
-        let w = take(&mut b, 6).ok_or(BAD)? as usize;
-        let mut cut = |n: usize| {
+        let w = take(&mut b, 6).ok_or(BAD)?;
+        let mut cut = |i: u32| {
+            let n = (w >> (16 * i) & 0xffff) as usize;
             let (s, more) = b.split_at_checked(n).ok_or(BAD)?;
             b = more;
             Back::new(s)
         };
-        let mut s = [
-            cut(w & 0xffff)?,
-            cut(w >> 16 & 0xffff)?,
-            cut(w >> 32 & 0xffff)?,
-            Back::new(b)?,
-        ];
+        let mut s = [cut(0)?, cut(1)?, cut(2)?, Back::new(b)?];
         let mut parts = [0; 4].map(|_| {
             let n = part.min(lit.len());
             let (dst, more) = std::mem::take(&mut lit).split_at_mut(n);

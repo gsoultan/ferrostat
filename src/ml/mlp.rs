@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use super::dense::{silu, Dense, Goal};
 use super::tree::{Group, Shared};
 use super::{
-    check_len, check_out, check_predict, check_train, count_classes, softmax_in_place, try_vec,
+    check_len, check_out, check_predict, check_train, classes_of, softmax_in_place, try_vec,
     Predict, PredictProba,
 };
 use crate::error::{Result, StatError};
@@ -223,6 +223,7 @@ macro_rules! setters {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MlpClassifier {
     config: Config,
+    n_classes: Option<usize>,
 }
 
 /// A multilayer perceptron regressor (scikit-learn's `MLPRegressor`):
@@ -243,6 +244,14 @@ impl MlpClassifier {
     /// 64 for fewer than 50,000 rows of 3 columns or fewer.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
     }
 
     /// Trains on the rows of `x` with labels `y` in `0..k`.
@@ -295,15 +304,10 @@ impl MlpClassifier {
         check_len(x.rows(), y.len())?;
         let k = if shared.on() {
             let most = y.iter().copied().max().unwrap_or(0);
-            shared.max(most)?.saturating_add(1)
+            classes_of(&[shared.max(most)?], self.n_classes)?
         } else {
-            count_classes(y)?
+            classes_of(y, self.n_classes)?
         };
-        if k < 2 {
-            return Err(StatError::InvalidParameter(
-                "classification needs at least two classes",
-            ));
-        }
         let nets = train(&self.config, x, Target::Classes(y), k, rng, shared)?;
         Ok(FittedMlpClassifier { nets, k })
     }

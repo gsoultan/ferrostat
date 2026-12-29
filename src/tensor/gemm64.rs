@@ -11,6 +11,7 @@
 //! only made from a slice that holds it, or from part of another.
 #![allow(unsafe_code)]
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use super::gemm::tile_kernel;
 use looma::prelude::*;
 use std::cell::Cell;

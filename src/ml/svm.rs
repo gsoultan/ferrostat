@@ -4,7 +4,7 @@
 use super::kernel::{Groups, Kern, Machine, GROUP};
 use super::tree::with_block;
 use super::{
-    check_finite, check_len, check_predict, check_train, count_classes, par, try_vec, with_scratch,
+    check_finite, check_len, check_predict, check_train, classes_of, par, try_vec, with_scratch,
     Predict,
 };
 use crate::error::{Result, StatError};
@@ -757,6 +757,7 @@ pub struct Svc {
     params: SvmParams,
     class_weight: Vec<f64>,
     probability: bool,
+    n_classes: Option<usize>,
 }
 
 impl Default for Svc {
@@ -772,6 +773,7 @@ impl Svc {
             params: DEFAULT,
             class_weight: Vec::new(),
             probability: false,
+            n_classes: None,
         }
     }
 
@@ -794,6 +796,15 @@ impl Svc {
         self
     }
 
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label, and each must have rows. A class without any is never the
+    /// answer.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
+
     /// Fits the classifier to rows `x` with labels `y` in `0..k`.
     pub fn fit(&self, x: &Matrix, y: &[usize]) -> Result<FittedSvc> {
         self.params.check()?;
@@ -802,7 +813,7 @@ impl Svc {
         if x.rows() >= u32::MAX as usize {
             return Err(StatError::InvalidParameter("at most 2^32 - 2 rows"));
         }
-        let k = count_classes(y)?;
+        let k = classes_of(y, self.n_classes)?;
         if !self.class_weight.is_empty() {
             check_len(k, self.class_weight.len())?;
             if self
@@ -822,9 +833,10 @@ impl Svc {
         for (i, &c) in y.iter().enumerate() {
             by_class[c].push(i as u32);
         }
-        if by_class.iter().any(Vec::is_empty) {
+        let there = by_class.iter().filter(|rows| !rows.is_empty()).count();
+        if there < if self.n_classes.is_some() { 2 } else { k } {
             return Err(StatError::InvalidParameter(
-                "every class 0..k must have rows",
+                "every class must have rows, or two of those that n_classes tells",
             ));
         }
         let pairs = k * (k - 1) / 2;
@@ -838,6 +850,18 @@ impl Svc {
         let steps = Steps::new(k * (k - 1) / 2);
         for a in 0..k {
             for b in a + 1..k {
+                if by_class[a].is_empty() || by_class[b].is_empty() {
+                    // The one with rows wins, or the first: a class without
+                    // any then has fewer votes than each that has some.
+                    let last = !by_class[b].is_empty();
+                    rho.push(if last { 1.0 } else { -1.0 });
+                    if self.probability {
+                        prob_a.push(-20.0);
+                        prob_b.push(0.0);
+                    }
+                    steps.add(1)?;
+                    continue;
+                }
                 let rows: Vec<u32> = by_class[a].iter().chain(&by_class[b]).copied().collect();
                 let l = rows.len();
                 let na = by_class[a].len();
@@ -1542,6 +1566,7 @@ pub struct LinearSvc {
     fit_intercept: bool,
     intercept_scaling: f64,
     solver: LinearSvcSolver,
+    n_classes: Option<usize>,
 }
 
 /// How [`LinearSvc`] solves its problem.
@@ -1576,6 +1601,7 @@ impl LinearSvc {
             fit_intercept: true,
             intercept_scaling: 1.0,
             solver: LinearSvcSolver::Auto,
+            n_classes: None,
         }
     }
 
@@ -1621,6 +1647,14 @@ impl LinearSvc {
         self
     }
 
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
+
     /// Fits to rows `x` with labels `y` in `0..k`. `rng` orders the
     /// coordinates in each epoch.
     pub fn fit(&self, x: &Matrix, y: &[usize], rng: &mut Rng) -> Result<FittedLinearSvc> {
@@ -1637,7 +1671,7 @@ impl LinearSvc {
         }
         check_train(x)?;
         check_len(x.rows(), y.len())?;
-        let k = count_classes(y)?;
+        let k = classes_of(y, self.n_classes)?;
         let (n, d) = x.shape();
         let bias = if self.fit_intercept {
             self.intercept_scaling

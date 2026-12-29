@@ -4,8 +4,8 @@ use super::linear::soft_threshold;
 use super::par;
 use super::tree::simd::wide;
 use super::{
-    check_finite, check_len, check_out, check_predict, check_train, count_classes,
-    softmax_in_place, try_vec, Predict, PredictProba,
+    check_finite, check_len, check_out, check_predict, check_train, classes_of, softmax_in_place,
+    try_vec, Predict, PredictProba,
 };
 use crate::error::{Result, StatError};
 use crate::linalg::{dot, Matrix};
@@ -69,6 +69,7 @@ pub struct LogisticRegression {
     max_iter: Option<usize>,
     tol: f64,
     solver: Solver,
+    n_classes: Option<usize>,
 }
 
 /// The optimizer behind [`LogisticRegression`].
@@ -104,6 +105,7 @@ impl LogisticRegression {
             max_iter: None,
             tol: 1e-9,
             solver: Solver::Auto,
+            n_classes: None,
         }
     }
 
@@ -145,6 +147,14 @@ impl LogisticRegression {
         self
     }
 
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
+
     /// Fits the model to the rows of `x` and the class labels `y`.
     pub fn fit(&self, x: &Matrix, y: &[usize]) -> Result<FittedLogisticRegression> {
         if !(self.l1 >= 0.0 && self.l1.is_finite()) || !(self.l2 >= 0.0 && self.l2.is_finite()) {
@@ -159,7 +169,7 @@ impl LogisticRegression {
         }
         check_train(x)?;
         check_len(x.rows(), y.len())?;
-        let k = count_classes(y)?;
+        let k = classes_of(y, self.n_classes)?;
         let d = x.cols();
         let problem = Problem {
             x,

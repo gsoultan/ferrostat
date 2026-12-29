@@ -13,7 +13,7 @@ use crate::engine::Device;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{
-    argmax, check_finite, check_len, check_out, count_classes, par, softmax_in_place, try_vec,
+    argmax, check_finite, check_len, check_out, classes_of, par, softmax_in_place, try_vec,
     Predict, PredictProba,
 };
 use crate::random::Rng;
@@ -629,7 +629,10 @@ macro_rules! boost_setters {
             self
         }
 
-        /// The least total Hessian a child may have (default 1).
+        /// The least total Hessian a child may have (default 1). That of a
+        /// row is 1 for squared error, so 5 leaves no leaf fewer than 5 rows;
+        /// for classes it is a quarter at most, so 1 leaves none fewer than 4
+        /// and 1.25 none fewer than 5.
         pub fn min_child_weight(mut self, w: f64) -> Self {
             self.params.min_child_weight = w;
             self
@@ -2455,18 +2458,7 @@ impl GradientBoostingClassifier {
     }
 
     fn prepare(&self, y: &[usize]) -> Result<(Obj, Vec<f64>)> {
-        let k = match self.n_classes {
-            Some(k) => {
-                let top = y.iter().copied().max().ok_or(StatError::EmptyInput)?;
-                if k < 2 || top >= k {
-                    return Err(StatError::InvalidParameter(
-                        "n_classes must be at least 2 and above every label",
-                    ));
-                }
-                k
-            }
-            None => count_classes(y)?,
-        };
+        let k = classes_of(y, self.n_classes)?;
         self.prepare_k(k, y)
     }
 

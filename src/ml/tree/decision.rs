@@ -9,7 +9,7 @@ use super::walk::{each_leaf, with_block};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{
-    argmax, check_finite, check_len, check_out, count_classes, par, try_vec, Predict, PredictProba,
+    argmax, check_finite, check_len, check_out, classes_of, par, try_vec, Predict, PredictProba,
 };
 use crate::random::Rng;
 use crate::watch::Steps;
@@ -809,6 +809,7 @@ pub struct DecisionTreeClassifier {
     params: TreeParams,
     criterion: ClassCriterion,
     seed: u64,
+    n_classes: Option<usize>,
 }
 
 impl Default for DecisionTreeClassifier {
@@ -824,10 +825,19 @@ impl DecisionTreeClassifier {
             params: TreeParams::new(MaxFeatures::All),
             criterion: ClassCriterion::Gini,
             seed: 0,
+            n_classes: None,
         }
     }
 
     tree_setters!();
+
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
 
     /// The impurity measure.
     pub fn criterion(mut self, c: ClassCriterion) -> Self {
@@ -845,7 +855,7 @@ impl DecisionTreeClassifier {
     pub fn fit(&self, x: &Matrix, y: &[usize]) -> Result<FittedDecisionTreeClassifier> {
         let prep = prepare(x, &self.params.cats)?;
         check_len(x.rows(), y.len())?;
-        let k = count_classes(y)?;
+        let k = classes_of(y, self.n_classes)?;
         let (n, d) = x.shape();
         let config = self.params.config(n, prep.features.len())?;
         let bins = Bins::new(&prep.x, self.params.max_bins, &prep.kinds)?;
@@ -1027,6 +1037,7 @@ pub struct RandomForestClassifier {
     criterion: ClassCriterion,
     n_trees: usize,
     bootstrap: bool,
+    n_classes: Option<usize>,
 }
 
 impl RandomForestClassifier {
@@ -1038,11 +1049,20 @@ impl RandomForestClassifier {
             criterion: ClassCriterion::Gini,
             n_trees,
             bootstrap: true,
+            n_classes: None,
         }
     }
 
     tree_setters!();
     forest_setters!();
+
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
 
     /// The impurity measure.
     pub fn criterion(mut self, c: ClassCriterion) -> Self {
@@ -1069,7 +1089,7 @@ impl RandomForestClassifier {
         }
         let prep = prepare(x, &self.params.cats)?;
         check_len(x.rows(), y.len())?;
-        let k = count_classes(y)?;
+        let k = classes_of(y, self.n_classes)?;
         let (n, d) = x.shape();
         let config = self.params.config(n, prep.features.len())?;
         let bins = Bins::new(&prep.x, self.params.max_bins, &prep.kinds)?;

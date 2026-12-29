@@ -149,7 +149,7 @@ impl Fft {
         if n == 0 {
             return Err(StatError::InvalidParameter("FFT length must be at least 1"));
         }
-        if n > (1 << 40) {
+        if n as u64 > 1 << 40 {
             return Err(StatError::InvalidParameter("FFT length too large"));
         }
         let radices = factor(n);

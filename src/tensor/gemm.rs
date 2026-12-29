@@ -187,6 +187,7 @@ unsafe fn tile_portable(
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! tile_kernel {
     ($t:ty, $name:ident, $feat:literal, $mr:literal x $regs:literal of $lanes:literal,
      $zero:expr, $load:path, $splat:path, $fma:expr, $add:path, $store:path) => {
@@ -229,6 +230,7 @@ macro_rules! tile_kernel {
         }
     };
 }
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(super) use tile_kernel;
 
 /// A kernel that takes the rows of one operand from where they lie.

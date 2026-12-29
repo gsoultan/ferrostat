@@ -2,7 +2,7 @@
 
 use super::kdtree::KdTree;
 use super::{
-    argmax, check_finite, check_len, check_out, check_predict, check_train, count_classes, par,
+    argmax, check_finite, check_len, check_out, check_predict, check_train, classes_of, par,
     with_scratch, Predict, PredictProba,
 };
 use crate::engine::wide;
@@ -437,7 +437,7 @@ fn neighbour_weights(best: &[(f64, usize)], weights: Weights, w: &mut [f64]) -> 
 }
 
 macro_rules! builder {
-    ($t:ident) => {
+    ($t:ident $(, $more:ident)?) => {
         impl Default for $t {
             fn default() -> Self {
                 Self::new()
@@ -448,6 +448,7 @@ macro_rules! builder {
             pub fn new() -> Self {
                 Self {
                     config: Config::new(),
+                    $($more: None,)?
                 }
             }
             /// The number of neighbours, `≥ 1`.
@@ -488,16 +489,25 @@ macro_rules! builder {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct KnnClassifier {
     config: Config,
+    n_classes: Option<usize>,
 }
-builder!(KnnClassifier);
+builder!(KnnClassifier, n_classes);
 
 impl KnnClassifier {
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
+
     /// Stores the training rows and labels.
     pub fn fit(&self, x: &Matrix, y: &[usize]) -> Result<FittedKnnClassifier> {
         check_train(x)?;
         check_len(x.rows(), y.len())?;
         self.config.check(x.rows())?;
-        let n_classes = count_classes(y)?;
+        let n_classes = classes_of(y, self.n_classes)?;
         Ok(FittedKnnClassifier {
             config: self.config,
             search: Search::new(x, self.config.distance)?,
