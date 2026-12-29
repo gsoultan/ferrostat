@@ -394,13 +394,29 @@ pub(crate) struct Ways {
 /// Rows that are asked for together.
 pub(super) const LOT: usize = 32;
 
-/// Writes how rows of the table enter, a number for each column.
+/// Writes something of rows of the table, a number for each column.
 pub(crate) type Enter<'a> = dyn Fn(&[u32], &mut [f32]) + Sync + 'a;
+
+/// How a column's numbers become the places at which it enters: which column of
+/// the table it is, and of each of its pieces where it starts and one over its
+/// length.
+#[derive(Clone, Debug)]
+pub(crate) struct Marks {
+    pub column: usize,
+    pub pieces: Vec<[f32; 2]>,
+}
 
 /// What is trained, and on what.
 #[derive(Clone)]
 pub(crate) struct Plan<'a> {
+    /// Writes how rows enter.
     pub enter: &'a Enter<'a>,
+    /// Writes their numbers, as far as these are from one near the middle of
+    /// their column. If there is room for more than a number for each column, it
+    /// leaves the last of each row. The columns are in the table's order, and
+    /// `marks` in that in which they enter.
+    pub numbers: &'a Enter<'a>,
+    pub marks: Vec<Marks>,
     pub columns: usize,
     pub goal: Goal<'a>,
     /// Networks, and those of them, the first, in which columns bend.
@@ -658,7 +674,11 @@ impl Plan<'_> {
             Goal::Squares(y) | Goal::Counts(y) => y.len(),
             Goal::Classes(y) => y.len(),
         };
-        let one = self.lines.iter().all(|l| l.len() == d) && self.pieces.len() == bend;
+        let marked = |m: &Marks| m.column < d && (1..KNOTS).contains(&m.pieces.len());
+        let one = self.lines.iter().all(|l| l.len() == d)
+            && self.pieces.len() == bend
+            && self.marks.len() == d
+            && self.marks.iter().all(marked);
         let short = |c: &[usize]| c[0] < c[1] && c[1] - c[0] <= KNOTS;
         let answers = self.outs.last().copied().unwrap_or(0);
         if d == 0
@@ -868,11 +888,14 @@ impl Wide {
             networks,
         };
         let mut xs = new(rows * d)?;
-        bring(&mut xs, [rows, d], bytes_of, |from, to| {
+        let fill = |from: usize, to: &mut [f32]| {
             for (i, to) in to.chunks_mut(LOT * d).enumerate() {
                 let own: [u32; LOT] = std::array::from_fn(|k| (from + i * LOT + k) as u32);
                 (plan.enter)(&own[..to.len() / d], to);
             }
+        };
+        bring([rows, d], fill, |from, own| {
+            xs.write_at(from * d, bytes_of(own))
         })?;
         let mut me = Self {
             k: Kernels::kept(dev, &plan.ways)?,

@@ -30,11 +30,11 @@ HERE = "/work/ferrostat"
 KEPT = "/kept"
 LIBRARIES = "xgboost,catboost,pytorch,pytorch_muon,tensorflow"
 # Each library with what it needs, apart from the others: they want other versions of
-# NVIDIA's.
+# NVIDIA's. TensorFlow 2.22 doesn't start with NumPy 2.6.
 PARTS = {
-    "trees": "numpy xgboost==3.5.0 catboost==1.2.10 nvidia-ml-py",
-    "torch": "numpy torch==2.16.0",
-    "tensorflow": "numpy tensorflow[and-cuda]==2.22.1 keras==3.16.0",
+    "trees": "numpy==2.5.5 xgboost==3.5.0 catboost==1.2.10 nvidia-ml-py",
+    "torch": "numpy==2.5.5 torch==2.16.0",
+    "tensorflow": "numpy==2.5.5 tensorflow[and-cuda]==2.22.1 keras==3.16.0",
 }
 PART = {"pytorch": "torch", "pytorch_muon": "torch", "tensorflow": "tensorflow"}
 

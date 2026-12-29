@@ -3,10 +3,10 @@
 use super::super::dialect::{Dialect, Ty};
 use super::super::nets::KNOTS;
 use super::super::text::{source, Text};
-use super::{step, turn};
+use super::{rows, step, turn};
 
 /// Steps from a knot to the next in the places that the rows of a table have.
-pub(in super::super) const STEPS: f32 = 4095.0;
+const STEPS: f32 = 4095.0;
 /// What the slopes by sums are multiplied by before 16 bits take them.
 const LIFT: f32 = 16.0;
 /// One, in what bending is worth everywhere: a whole number, so that any order
@@ -185,13 +185,25 @@ pub(super) fn sources(d: Dialect, s: &Sizes, ways: &str) -> [String; 3] {
     ]
 }
 
+/// The kernel that makes records of rows of numbers.
+pub(super) fn placing(d: Dialect) -> String {
+    let t = Text {
+        outs: &[Ty::I],
+        ins: &[Ty::F, Ty::F, Ty::I],
+        params: &["first", "rows", "d", "stride"],
+        body: rows::PLACE,
+    };
+    let consts = format!("#define PIECES {}\n#define STEPS {STEPS:?}f\n", KNOTS - 1);
+    source(d, &[&consts], &t)
+}
+
 /// The kernel that puts rows in an order for each network.
 pub(super) fn shuffle(d: Dialect) -> String {
     let t = Text {
         outs: &[Ty::I],
         ins: &[],
         params: &["nets", "rows", "low", "high"],
-        body: turn::SHUFFLE,
+        body: rows::SHUFFLE,
     };
-    source(d, &[turn::MIX], &t)
+    source(d, &[rows::MIX], &t)
 }

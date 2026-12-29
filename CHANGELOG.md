@@ -18,7 +18,8 @@
   their tensor cores, in place of six or more. The GPU also puts the rows in a new
   order for each network, and says how good each network is on the rows held back.
 - Tables go to a GPU some rows at a time, so that they no longer lie in the
-  processor's memory once more.
+  processor's memory once more. There the GPU itself finds which piece of a column's
+  line each number is on; the processor only moves the numbers.
 - `FERROSTAT_CLOCK` now also tells what the processor did meanwhile: how long it
   copied, compiled and launched, and how long it was away between two of these.
 

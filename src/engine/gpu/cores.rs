@@ -7,21 +7,23 @@
 //! came of it. Factors have 19 bits (or 16 for what bends columns), sums 32.
 //!
 //! A row of the table is a record of its goal and its places in the columns,
-//! of 16 bits each. Those of the rows held back come last.
+//! of 16 bits each, which another kernel makes of its numbers. Those of the rows
+//! held back come last.
 
+mod rows;
 mod shape;
 mod step;
 mod turn;
 
 use super::dialect::GROUP;
-use super::mem::{bring, launch, launch_of, Mem};
-use super::nets::{Goal, Plan, Rates, Ways, LOT};
+use super::mem::{bring, launch, launch_of, Mem, MANY};
+use super::nets::{Goal, Plan, Rates, Ways, KNOTS, LOT};
 use super::text::{bits, bytes, int};
 use super::Driver;
 use crate::error::{Result, StatError};
 use crate::map::bytes_of;
 use crate::ml::try_vec;
-use shape::{Sizes, STEPS, THREADS};
+use shape::{Sizes, THREADS};
 use std::sync::Arc;
 
 const SHAPE: StatError = StatError::InvalidParameter("a network of another shape");
@@ -77,6 +79,7 @@ pub(crate) struct Cores {
 }
 
 struct Kernels {
+    place: u64,
     step: u64,
     test: u64,
     turn: u64,
@@ -96,13 +99,6 @@ fn text(w: &Ways) -> String {
         }
     }
     t
-}
-
-/// Two places in columns, of 16 bits each.
-fn pair(p: &[f32]) -> i32 {
-    let code = |p: &f32| u32::from((p * STEPS + 0.5) as u16);
-    let all = p.iter().rev().fold(0, |all, p| all << 16 | code(p));
-    all.cast_signed()
 }
 
 /// The order in which the rows of a table lie: those learned from as they come,
@@ -152,29 +148,62 @@ impl<'a> Order<'a> {
     }
 }
 
-/// Writes the records of a plan's table in that order.
-fn record(to: &mut Mem, s: &Sizes, plan: &Plan<'_>, order: &Order<'_>) -> Result<()> {
-    let d = s.columns;
-    bring(to, [order.rows, s.stride], bytes, |from, to| {
-        let mut places = vec![0.0f32; LOT * d];
-        for (i, to) in to.chunks_mut(LOT * s.stride).enumerate() {
+/// Has the kernel `place` make the records of a plan's table, in that order.
+fn record(
+    dev: &Arc<dyn Driver>,
+    place: u64,
+    s: &Sizes,
+    plan: &Plan<'_>,
+    order: &Order<'_>,
+    errors: &Mem,
+) -> Result<Mem> {
+    let (d, wide) = (s.columns, s.columns + 1);
+    let mut table = Mem::new(dev, order.rows * s.stride)?;
+    let (mut marks, mut which) = (Vec::new(), Vec::new());
+    for m in &plan.marks {
+        let rest = [[0.0; 2]; KNOTS - 1];
+        let all = m.pieces.iter().chain(&rest).take(KNOTS - 1);
+        marks.extend(all.flatten());
+        which.extend([m.column, m.pieces.len()].map(int));
+    }
+    let mut held = [Mem::new(dev, marks.len())?, Mem::new(dev, which.len())?];
+    held[0].write(bytes_of(&marks))?;
+    held[1].write(bytes(&which))?;
+    let mut raw = Mem::new(dev, MANY.min(order.rows) * wide)?;
+
+    let fill = |from: usize, to: &mut [f32]| {
+        for (i, to) in to.chunks_mut(LOT * wide).enumerate() {
             let mut rows = [0; LOT];
-            let rows = &mut rows[..to.len() / s.stride];
+            let rows = &mut rows[..to.len() / wide];
             order.fill(from + i * LOT, rows);
-            let places = &mut places[..rows.len() * d];
-            (plan.enter)(rows, places);
-            let own = to.chunks_exact_mut(s.stride).zip(places.chunks_exact(d));
-            for ((to, places), &r) in own.zip(&*rows) {
-                to[0] = match plan.goal {
-                    Goal::Squares(y) | Goal::Counts(y) => bits(y[r as usize]),
-                    Goal::Classes(y) => int(y[r as usize]),
+            (plan.numbers)(rows, to);
+            // The last word is any number of 32 bits.
+            for (to, &r) in to[d..].iter_mut().step_by(wide).zip(&*rows) {
+                *to = match plan.goal {
+                    Goal::Squares(y) | Goal::Counts(y) => y[r as usize],
+                    Goal::Classes(y) => f32::from_bits(y[r as usize] as u32),
                 };
-                (to[1..].iter_mut())
-                    .zip(places.chunks(2))
-                    .for_each(|(to, p)| *to = pair(p));
             }
         }
-    })
+    };
+    bring([order.rows, wide], fill, |from, own| {
+        raw.write(bytes_of(own))?;
+        let rows = own.len() / wide;
+        launch(
+            &**dev,
+            place,
+            u32::try_from(rows.div_ceil(GROUP)).unwrap_or(u32::MAX),
+            &[
+                table.written(),
+                raw.device()?,
+                held[0].device()?,
+                held[1].device()?,
+            ],
+            &[from, rows, d, s.stride].map(int),
+            errors,
+        )
+    })?;
+    Ok(table)
 }
 
 impl Cores {
@@ -223,6 +252,7 @@ impl Cores {
         let d = dev.dialect();
         let [step, test, turn] = shape::sources(d, &s, &text(&plan.ways));
         let k = Kernels {
+            place: dev.compile(&shape::placing(d))?,
             step: dev.compile(&step)?,
             test: dev.compile(&test)?,
             turn: dev.compile(&turn)?,
@@ -230,8 +260,8 @@ impl Cores {
         };
 
         let order = Order::new(rows, plan.held)?;
-        let mut table = new(rows * s.stride)?;
-        record(&mut table, &s, plan, &order)?;
+        let errors = with(&[0; 4])?;
+        let table = record(dev, k.place, &s, plan, &order, &errors)?;
         let mut places = Vec::new();
         if plan.told {
             let mut all = try_vec(rows, 0)?;
@@ -298,7 +328,7 @@ impl Cores {
             sums: try_vec(networks * held.div_ceil(plan.part), 0.0)?,
             said: new(networks * held)?,
             at,
-            errors: with(&[0; 4])?,
+            errors,
             s,
             dev: Arc::clone(dev),
         };

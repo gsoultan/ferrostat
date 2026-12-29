@@ -33,8 +33,8 @@ pub(super) use mem::Mem;
 #[cfg(test)]
 pub(crate) use nets::{school, school_names};
 pub(crate) use nets::{
-    Enter as NetEnter, Goal as NetGoal, Nets, Plan as NetPlan, Rates as NetRates, Ways as NetWays,
-    KNOTS,
+    Enter as NetEnter, Goal as NetGoal, Marks as NetMarks, Nets, Plan as NetPlan,
+    Rates as NetRates, Ways as NetWays, KNOTS,
 };
 #[cfg(test)]
 pub(crate) use pictures::{pupils, seers};

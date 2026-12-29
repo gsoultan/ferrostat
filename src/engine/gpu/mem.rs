@@ -192,24 +192,25 @@ pub(super) fn launch_of(
     unsafe { dev.launch(kernel, groups, threads, bufs, params, errors.ptr) }
 }
 
-/// Writes `rows` rows of `wide` words each to the start of `to`, some at a time,
-/// so that a large table need not lie in this machine's memory once more. `fill`
-/// is given the first of some rows and room for them, whose bytes are `bytes`.
-pub(super) fn bring<T: Copy + Default + Send>(
-    to: &mut Mem,
+/// The most rows that [`bring`] brings at a time.
+pub(super) const MANY: usize = 1 << 16;
+
+/// Has `fill` write `rows` rows of `wide` numbers each, and `take` take them, some
+/// at a time, so that a large table need not lie in this machine's memory once
+/// more. Both are given the first of some rows; many threads fill at once.
+pub(super) fn bring(
     [rows, wide]: [usize; 2],
-    bytes: fn(&[T]) -> &[u8],
-    fill: impl Fn(usize, &mut [T]) + Sync,
+    fill: impl Fn(usize, &mut [f32]) + Sync,
+    mut take: impl FnMut(usize, &[f32]) -> Result<()>,
 ) -> Result<()> {
-    /// Rows that are brought at a time, and those of one thread.
-    const MANY: usize = 1 << 16;
+    /// The rows of one thread.
     const SOME: usize = 1 << 10;
-    let mut room = try_vec(MANY.min(rows) * wide, T::default())?;
+    let mut room = try_vec(MANY.min(rows) * wide, 0.0)?;
     for from in (0..rows).step_by(MANY) {
         let room = &mut room[..MANY.min(rows - from) * wide];
         (room.par_chunks_mut(SOME * wide).enumerate())
             .for_each(|(i, to)| fill(from + i * SOME, to));
-        to.write_at(from * wide, bytes(room))?;
+        take(from, room)?;
     }
     Ok(())
 }

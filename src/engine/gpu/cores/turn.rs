@@ -215,36 +215,6 @@ const MOVE: &str = "
 #endif
 ";
 
-/// The rows in an order for each network, which `@low` and `@high` choose: the
-/// numbers below a power of two, stirred, as often as it takes to get to one
-/// that there is.
-pub(super) const SHUFFLE: &str = "
-	if (gid >= uint(@nets) * uint(@rows)) return;
-	uint net = gid / uint(@rows), v = gid % uint(@rows), n = uint(@rows);
-	int bits = 2;
-	while (bits < 31 && 1u << bits < n) bits++;
-	int low = bits / 2;
-	uint a = (1u << low) - 1u, b = (1u << (bits - low)) - 1u;
-	do {
-		uint l = v & a, r = v >> low, key = uint(@low) + net * 0x9e3779b9u;
-		EACH(i, 4) {
-			l ^= mix(r + key) & a;
-			key = key * 0x915f77f5u + uint(@high);
-			r ^= mix(l + key) & b;
-			key = key * 0x915f77f5u + uint(@high);
-		}
-		v = r << low | l;
-	} while (v >= n);
-	o0[gid] = int(v);
-";
-pub(super) const MIX: &str = "
-DECL uint mix(uint x) {
-	x = (x ^ x >> 16) * 0x45d9f3bu;
-	x = (x ^ x >> 15) * 0x2c1b3c6du;
-	return x ^ x >> 14;
-}
-";
-
 /// The columns whose bends a group moves.
 fn columns(s: &Sizes) -> usize {
     (super::shape::THREADS / (s.hidden[0] / 2)).min(4)

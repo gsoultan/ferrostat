@@ -28,8 +28,11 @@ struct Pupil {
 type Taught = (Vec<Net>, Option<Vec<f32>>);
 
 impl Task<'_> {
-    /// What a device is to train on rows that enter like that.
-    fn plan<'a>(&'a self, networks: usize, told: bool, enter: &'a NetEnter<'a>) -> NetPlan<'a> {
+    /// What a device is to train.
+    ///
+    /// The first of `rows` writes how they enter, the other their numbers before
+    /// that.
+    fn plan<'a>(&'a self, networks: usize, told: bool, rows: [&'a NetEnter<'a>; 2]) -> NetPlan<'a> {
         let [bent, straight] = self.bases;
         let outs = &self.widths[1..];
         let inputs = |first: usize| std::iter::once(first).chain(outs.iter().copied());
@@ -39,7 +42,9 @@ impl Task<'_> {
             .map(|((a, b), &out)| [a, b].map(|inp| (out as f64 / inp as f64).sqrt() as f32));
         let fit = self.order.len() - self.held;
         NetPlan {
-            enter,
+            enter: rows[0],
+            numbers: rows[1],
+            marks: bent.knots().marks(),
             columns: self.widths[0],
             goal: match self.target {
                 Target::Values(y) => NetGoal::Squares(y),
@@ -116,7 +121,8 @@ impl Task<'_> {
             });
         }
         let enter = |rows: &[u32], to: &mut [f32]| self.enter(rows, to);
-        let plan = self.plan(seeds.len(), told, &enter);
+        let near = |rows: &[u32], to: &mut [f32]| self.bases[0].knots().near(self.x, rows, to);
+        let plan = self.plan(seeds.len(), told, [&enter, &near]);
         let mut nets = make(&plan, &starts)?;
         drop(starts);
         let own = nets.shuffles();
@@ -198,14 +204,16 @@ mod tests {
         (gap / size.max(1e-30)).sqrt()
     }
 
-    /// Even values, a few, two, always one and some far out, or only two.
+    /// Even values, a few, two, always one, and some far out with others close
+    /// together farther still, or only two.
     fn table(n: usize, bends: bool, rng: &mut Rng) -> Matrix {
         let x: Vec<f64> = (0..n)
             .flat_map(|_| {
                 let v = rng.standard_normal();
                 let two = [v, rng.standard_normal()].map(|v| f64::from(u8::from(v > 0.5)));
                 if bends {
-                    [two[0], v, 3.0, (4.0 * rng.next_f64()).floor(), v.exp()]
+                    let far = if v > 1.0 { 1e6 + 1e-3 * v } else { v.exp() };
+                    [two[0], v, 3.0, (4.0 * rng.next_f64()).floor(), far]
                 } else {
                     [two[0], two[1], 1.0, two[1], two[0]]
                 }
