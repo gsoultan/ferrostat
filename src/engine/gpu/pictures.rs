@@ -44,8 +44,11 @@ const STEEP: f32 = 1.702;
 const FRESH: f32 = 0.6;
 const QUICK: f32 = 0.6;
 const SLOW: f32 = 0.85;
-/// Channels that a group sums up, a slice of their numbers for each thread.
+/// Channels that a group sums up, a slice of their numbers for each thread, and
+/// how many of a channel's numbers it takes. More of them would leave most of a
+/// GPU idle, which runs a few dozen groups at once.
 const CHANNELS: usize = 32;
+const PART: usize = 1024;
 
 /// The pixels of all pictures.
 #[derive(Clone, Copy, Debug)]
@@ -272,21 +275,24 @@ const OUT: &str = "
 #endif
 ";
 
-/// The means of a shard's channels, and one over their deviations. Buffers:
-/// moments; maps.
-const MOMENTS: &str = "
+/// Which part of which shard's channels a thread is to sum up: `n` numbers of
+/// channel `c`, `from` rows down. A shard's parts lie one after another, for
+/// [`MEANS`] or [`SUMS`] to put together. What it reads first and what it does
+/// with each number take the places of `FIRST` and `EACH_ONE`.
+const PARTS: &str = "
 	SHARED float part[GROUP * 2];
-	int blocks = (@out + CHANNELS - 1) / CHANNELS, g = int(bid) / blocks;
+	int blocks = (@out + CHANNELS - 1) / CHANNELS, at = int(bid) / blocks;
+	int parts = (SHARD * @size + PART - 1) / PART, g = at / parts, own = at % parts * PART;
 	int c = int(bid) % blocks * CHANNELS + int(tid) % CHANNELS;
 	const int many = GROUP / CHANNELS;
-	uint n = uint(least_(SHARD, @lot - g * SHARD) * @size), from = uint(g * SHARD * @size);
-	float a = 0.0f, b = 0.0f, one = 0.0f;
+	int left = least_(SHARD, @lot - g * SHARD) * @size - own;
+	uint n = uint(left < 0 ? 0 : least_(PART, left)), from = uint(g * SHARD * @size + own);
+	float a = 0.0f, b = 0.0f;
 	if (c < @out) {
-		one = float(i0[from * uint(@out) + uint(c)]);
+		FIRST
 		for (uint i = tid / CHANNELS; i < n; i += uint(many)) {
-			float x = float(i0[(from + i) * uint(@out) + uint(c)]) - one;
-			a += x;
-			b += x * x;
+			uint q = (from + i) * uint(@out) + uint(c);
+			EACH_ONE
 		}
 	}
 	part[2 * tid] = a;
@@ -298,12 +304,36 @@ const MOMENTS: &str = "
 			a += part[2 * (uint(s) * CHANNELS + tid)];
 			b += part[2 * (uint(s) * CHANNELS + tid) + 1];
 		}
-		a = a / float(n);
-		b = b / float(n) - a * a;
-		uint at = 2 * uint((@ghost + g) * @out + c);
-		o0[at] = one + a;
-		o0[at + 1] = 1.0f / sqrt((b > 0.0f ? b : 0.0f) + EPS);
+		o0[2 * uint(at * @out + c)] = a;
+		o0[2 * uint(at * @out + c) + 1] = b;
 	}
+";
+
+/// What [`PARTS`] sums up of a layer's outputs: how far they are from the first
+/// of their shard, and the squares of that. Buffers: parts; maps.
+const MOMENTS: [&str; 2] = [
+    "float one = float(i0[uint(g * SHARD * @size) * uint(@out) + uint(c)]);",
+    "float x = float(i0[q]) - one;
+			a += x;
+			b += x * x;",
+];
+
+/// The means of a shard's channels, and one over their deviations. Buffers:
+/// moments; parts, maps.
+const MEANS: &str = "
+	int g = int(gid) / @out, c = int(gid) % @out;
+	if (g * SHARD >= @lot) return;
+	int parts = (SHARD * @size + PART - 1) / PART;
+	float a = 0.0f, b = 0.0f, n = float(least_(SHARD, @lot - g * SHARD) * @size);
+	EACH(q, parts) {
+		a += i0[2 * ((g * parts + q) * @out + c)];
+		b += i0[2 * ((g * parts + q) * @out + c) + 1];
+	}
+	a = a / n;
+	b = b / n - a * a;
+	uint own = 2 * uint((@ghost + g) * @out + c);
+	o0[own] = float(i1[uint(g * SHARD * @size) * uint(@out) + uint(c)]) + a;
+	o0[own + 1] = 1.0f / sqrt((b > 0.0f ? b : 0.0f) + EPS);
 ";
 
 /// The largest number of each channel, and where it is. Buffers: numbers,
@@ -349,38 +379,30 @@ const PLACE: &str = "
 	o0[gid] = real(i1[at] == int(q % uint(@size)) ? i0[at] : 0.0f);
 ";
 
-/// Sums over a shard's channels of the slopes by the normalized numbers, and of
-/// their products with these. Buffers: sums; slopes by what the layer after
-/// reads, maps, moments, biases.
-const LEAN: &str = "
-	SHARED float part[GROUP * 2];
-	int blocks = (@out + CHANNELS - 1) / CHANNELS, g = int(bid) / blocks;
-	int c = int(bid) % blocks * CHANNELS + int(tid) % CHANNELS;
-	const int many = GROUP / CHANNELS;
-	uint n = uint(least_(SHARD, @lot - g * SHARD) * @size), from = uint(g * SHARD * @size);
-	float a = 0.0f, b = 0.0f;
-	uint own = 2 * uint((@ghost + g) * @out + c);
-	if (c < @out) {
-		float mean = i2[own], by = i2[own + 1], bias = i3[c];
-		for (uint i = tid / CHANNELS; i < n; i += uint(many)) {
-			uint at = (from + i) * uint(@out) + uint(c);
-			float z = (float(i1[at]) - mean) * by, d = float(i0[at]) * slope_(z + bias);
+/// What [`PARTS`] sums up of the slopes by a layer's normalized numbers: these,
+/// and their products with the numbers. Buffers: parts; slopes by what the layer
+/// after reads, maps, moments, biases.
+const LEAN: [&str; 2] = [
+    "uint of = 2 * uint((@ghost + g) * @out + c);
+		float mean = i2[of], by = i2[of + 1], bias = i3[c];",
+    "float z = (float(i1[q]) - mean) * by, d = float(i0[q]) * slope_(z + bias);
 			a += d;
-			b += d * z;
-		}
+			b += d * z;",
+];
+
+/// Those sums over a shard's channels. Buffers: sums; parts.
+const SUMS: &str = "
+	int g = int(gid) / @out, c = int(gid) % @out;
+	if (g * SHARD >= @lot) return;
+	int parts = (SHARD * @size + PART - 1) / PART;
+	float a = 0.0f, b = 0.0f;
+	EACH(q, parts) {
+		a += i0[2 * ((g * parts + q) * @out + c)];
+		b += i0[2 * ((g * parts + q) * @out + c) + 1];
 	}
-	part[2 * tid] = a;
-	part[2 * tid + 1] = b;
-	SYNC;
-	if (tid < CHANNELS && c < @out) {
-		a = 0.0f, b = 0.0f;
-		EACH(s, many) {
-			a += part[2 * (uint(s) * CHANNELS + tid)];
-			b += part[2 * (uint(s) * CHANNELS + tid) + 1];
-		}
-		o0[own] = a;
-		o0[own + 1] = b;
-	}
+	uint own = 2 * uint((@ghost + g) * @out + c);
+	o0[own] = a;
+	o0[own + 1] = b;
 ";
 
 /// The slopes by a layer's outputs at the points. Buffers: points; slopes by
@@ -642,6 +664,7 @@ fn source(d: Dialect, consts: &str, t: &Text<'_>) -> String {
     let help = HELP.replace("THREAD ", if metal { "thread " } else { "" });
     let consts = format!(
         "#define GROUP {GROUP}\n#define SHARD {SHARD}\n#define CHANNELS {CHANNELS}\n\
+         #define PART {PART}\n\
          #define UP {UP:?}f\n#define EPS {EPS:?}f\n#define STEEP {STEEP:?}f\n\
          #define FRESH {FRESH:?}f\n#define QUICK {QUICK:?}f\n#define SLOW {SLOW:?}f\n{consts}"
     );
@@ -661,10 +684,12 @@ struct Kernels {
     /// Without pooling, and with it.
     out: [u64; 2],
     moments: u64,
+    means: u64,
     top: u64,
     loss: u64,
     place: u64,
     lean: u64,
+    sums: u64,
     spread: [u64; 2],
     back: u64,
     total: u64,
@@ -713,6 +738,8 @@ impl Kernels {
         };
         let map = ["lot", "h", "w", "out", "ghost", "tiles", "each", "across"];
         let sums = ["lot", "size", "out", "ghost"];
+        let parts =
+            |[first, one]: [&str; 2]| (PARTS.replace("FIRST", first)).replace("EACH_ONE", one);
         let times = |[out, a, b]: [Ty; 3]| {
             let output = if out == R { "real" } else { "float" };
             make(
@@ -739,7 +766,8 @@ impl Kernels {
                 INTO,
             )?,
             out: both(&|c| make(c, &[R, B], &[R], &map, OUT))?,
-            moments: make("", &[F], &[R], &sums, MOMENTS)?,
+            moments: make("", &[F], &[R], &sums, &parts(MOMENTS))?,
+            means: make("", &[F], &[F, R], &sums, MEANS)?,
             top: make("", &[F, I], &[R, F, F], &sums, TOP)?,
             loss: make(
                 "",
@@ -749,7 +777,8 @@ impl Kernels {
                 LOSS,
             )?,
             place: make("", &[R], &[F, I], &sums, PLACE)?,
-            lean: make("", &[F], &[R, R, F, F], &sums, LEAN)?,
+            lean: make("", &[F], &[R, R, F, F], &sums, &parts(LEAN))?,
+            sums: make("", &[F], &[F], &sums, SUMS)?,
             spread: both(&|c| make(c, &[R], &[R, R, F, F, F, B], &map, SPREAD))?,
             back: make(
                 "",
@@ -874,6 +903,8 @@ pub(crate) struct Pupil {
     /// turned.
     push: Mem,
     turned: [Mem; 2],
+    /// Sums over parts of a lot's channels.
+    parts: Mem,
     gram: [Mem; 3],
     errors: Mem,
 }
@@ -1009,6 +1040,9 @@ impl Pupil {
         let scale: Vec<f32> = plan.scale.iter().flatten().copied().collect();
         let mut errors = new(1)?;
         errors.write(&[0; 4])?;
+        let of =
+            |size: usize, c: usize| 2 * lot.div_ceil(SHARD) * (SHARD * size).div_ceil(PART) * c;
+        let parts = widest(&|l| of(l.after(), l.out)).max(of(h * w, patch));
         let me = Self {
             k: Kernels::kept(dev, colours, matches!(plan.pixels, Pixels::Bytes(_)))?,
             size: plan.size,
@@ -1042,6 +1076,7 @@ impl Pupil {
             spare: [real(across)?, real(own(across))?],
             push: new(own(wide))?,
             turned: [new(own(taps))?, zeros(taps)?],
+            parts: new(own(parts))?,
             gram: [new(own(grams))?, new(own(grams))?, new(own(grams))?],
             layers,
             errors,
@@ -1215,12 +1250,11 @@ impl Pupil {
                 &Self::tiles(l, lot, ghost, l.out),
             )?;
             if self.learns {
-                self.go(
-                    k.moments,
-                    Self::slices(lot, l.out),
-                    &[s.moments.device()?, s.map.device()?],
-                    &[lot, l.after(), l.out, ghost].map(int),
-                )?;
+                let (parts, map) = (self.parts.device()?, s.map.device()?);
+                let of = [lot, l.after(), l.out, ghost];
+                self.go(k.moments, Self::slices(of), &[parts, map], &of.map(int))?;
+                let bufs = [s.moments.device()?, parts, map];
+                self.go(k.means, Self::shards(of), &bufs, &of.map(int))?;
             }
             from = [&s.map, &s.moments, &s.bias];
         }
@@ -1256,9 +1290,36 @@ impl Pupil {
         )
     }
 
-    /// The threads that sum up the channels of a lot's shards.
-    fn slices(lot: usize, channels: usize) -> usize {
-        lot.div_ceil(SHARD) * channels.div_ceil(CHANNELS) * GROUP
+    /// The threads that sum up parts of a lot's channels, of so many numbers a
+    /// picture.
+    fn slices([lot, size, channels, _]: [usize; 4]) -> usize {
+        let parts = (SHARD * size).div_ceil(PART);
+        lot.div_ceil(SHARD) * parts * channels.div_ceil(CHANNELS) * GROUP
+    }
+
+    /// The channels of a lot's shards.
+    fn shards([lot, _, channels, _]: [usize; 4]) -> usize {
+        lot.div_ceil(SHARD) * channels
+    }
+
+    /// Sums up the slopes by a map's normalized numbers.
+    fn lean(&self, of: [usize; 4], sums: &Mem, bufs: [&Mem; 4]) -> Result<()> {
+        let [d, map, moments, bias] = bufs;
+        let parts = self.parts.device()?;
+        self.go(
+            self.k.lean,
+            Self::slices(of),
+            &[
+                parts,
+                d.device()?,
+                map.device()?,
+                moments.device()?,
+                bias.device()?,
+            ],
+            &of.map(int),
+        )?;
+        let bufs = [sums.device()?, parts];
+        self.go(self.k.sums, Self::shards(of), &bufs, &of.map(int))
     }
 
     /// The gradients of the lot that went ahead last, added to those of the
@@ -1322,18 +1383,8 @@ impl Pupil {
         for (i, s) in self.layers.iter().enumerate().rev() {
             let l = &s.at;
             let rows = lot * l.tiles();
-            self.go(
-                k.lean,
-                Self::slices(lot, l.out),
-                &[
-                    s.sums.device()?,
-                    d.device()?,
-                    s.map.device()?,
-                    s.moments.device()?,
-                    s.bias.device()?,
-                ],
-                &[lot, l.after(), l.out, ghost].map(int),
-            )?;
+            let of = [lot, l.after(), l.out, ghost];
+            self.lean(of, &s.sums, [d, &s.map, &s.moments, &s.bias])?;
             self.go(
                 k.spread[usize::from(l.pool)],
                 rows * l.out,
@@ -1371,19 +1422,8 @@ impl Pupil {
             std::mem::swap(&mut d, &mut next);
         }
         let [h, w, colours] = self.size;
-        let n = 8 * colours;
-        self.go(
-            k.lean,
-            Self::slices(lot, n),
-            &[
-                self.sums.device()?,
-                d.device()?,
-                self.first.device()?,
-                self.still.device()?,
-                self.zero.device()?,
-            ],
-            &[lot, h * w, n, ghost].map(int),
-        )
+        let bufs = [d, &self.first, &self.still, &self.zero];
+        self.lean([lot, h * w, 8 * colours, ghost], &self.sums, bufs)
     }
 
     /// Moves everything by the gradients of the batch.
@@ -1449,9 +1489,9 @@ impl Pupil {
         Ok(())
     }
 
-    /// Turns what moves a layer's weights, in the first of `turned`, into the nearest matrix whose rows or
-    /// columns, whichever are fewer, are at right angles and of length 1, about. It
-    /// ends up in the second.
+    /// Turns what moves a layer's weights, in the first of `turned`, into the
+    /// nearest matrix whose rows or columns, whichever are fewer, are at right
+    /// angles and of length 1, about. It ends up in the second.
     fn square(&self, s: &Side) -> Result<()> {
         let (rows, n) = (TAPS * s.at.inp, s.at.out);
         let k = rows.min(n);
