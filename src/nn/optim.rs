@@ -497,10 +497,12 @@ impl<T: Float> Step<T> {
     /// `x`, or 0 where it is too small to be a normal number. An average of
     /// gradients that have become 0, as those of a unit that no longer
     /// answers have, shrinks to such a number and stays there, and x86
-    /// processors take a hundred times as long to compute with one.
+    /// processors take a hundred times as long to compute with one. A dual
+    /// number stays as it is, for its derivative may be large where its value
+    /// is 0.
     #[inline(always)]
     fn normal(&self, x: T) -> T {
-        if x.abs() < T::MIN_POSITIVE {
+        if !T::DUAL && x.abs() < T::MIN_POSITIVE {
             T::ZERO
         } else {
             x
@@ -512,7 +514,7 @@ impl<T: Float> Step<T> {
     #[inline(always)]
     fn gradient(&self, g: T) -> T {
         let d = g * self.coef;
-        if d.abs() < self.faint {
+        if !T::DUAL && d.abs() < self.faint {
             T::ZERO
         } else {
             d
