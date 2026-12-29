@@ -985,9 +985,11 @@ impl XgboostConfig {
 /// `nthread`, are accepted and change nothing.
 ///
 /// Defaults are XGBoost's: `eta` 0.3, `max_depth` 6, `min_child_weight` 1,
-/// `lambda` 1, 256 bins and 100 rounds. The trees are XGBoost's in kind,
-/// not bit for bit: bin edges and the order of random draws differ. A
-/// model trained in XGBoost itself loads with [`load_xgboost`].
+/// `lambda` 1, 256 bins and 100 rounds. Bin edges and the order of random
+/// draws differ, and trees may have lines in their leaves or be symmetric, as
+/// is this crate's default: `linear_leaves(false).symmetric(false)` on the
+/// estimator gives trees of XGBoost's kind. A model trained in XGBoost itself
+/// loads with [`load_xgboost`].
 pub fn xgboost_params(params: &str) -> Result<XgboostConfig> {
     let doc = parse(params.as_bytes())?;
     let Value::Obj(items) = doc else {

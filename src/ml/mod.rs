@@ -44,6 +44,7 @@
 //! | [`Svc`], [`Svr`] | kernel SVM (SMO) | `SVC`, `SVR` |
 //! | [`LinearSvc`] | linear SVM (dual coordinate descent) | `LinearSVC` |
 //! | [`MlpClassifier`], [`MlpRegressor`] | neural network for tables | `MLPClassifier`, `MLPRegressor` |
+//! | [`ConvClassifier`] | convolutional network for pictures | none; airbench94 in PyTorch |
 //!
 //! Boosted trees and the networks for tables can train across processes and
 //! machines, linked by a [`TcpGroup`] or any other [`Group`].
@@ -51,12 +52,14 @@
 //! Linear models, trees, networks, naive Bayes, k-NN, k-means, support vector
 //! machines, PCA, Gaussian mixtures and isolation forests are saved as `.mim`
 //! files by [`Export`] and read again by [`Restore`]. [`TableModel`] opens any
-//! of these files without being told which kind it holds.
+//! of these files without being told which kind it holds, but for those of
+//! networks for pictures.
 //!
 //! Trees grow on histograms of binned features; see the tree types' docs for
 //! the details.
 
 mod agglomerative;
+mod cnn;
 mod dbscan;
 mod dense;
 mod gmm;
@@ -79,6 +82,7 @@ mod tcp;
 mod tree;
 
 pub use agglomerative::{AgglomerativeClustering, FittedAgglomerative, Linkage, Merge};
+pub use cnn::{ConvClassifier, FittedConvClassifier, Pictures};
 pub use dbscan::{Dbscan, FittedDbscan};
 pub use gmm::{CovarianceType, FittedGaussianMixture, GaussianMixture};
 pub use kmeans::{FittedKMeans, KMeans};

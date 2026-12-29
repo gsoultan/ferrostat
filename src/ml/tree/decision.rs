@@ -222,6 +222,7 @@ impl TreeParams {
             hist_budget: HIST_BUDGET,
             level_frac: 1.0,
             node_frac: 1.0,
+            even: false,
         })
     }
 }

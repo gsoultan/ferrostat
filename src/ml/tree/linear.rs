@@ -34,6 +34,10 @@ const WIDEST: usize = 64;
 /// never sees; a steep line over few bins makes that differ much, and tree
 /// after tree it adds up to a wild answer.
 const FEW: u8 = 8;
+/// How far outside the middle 98% of a feature's values, as a share of how far
+/// these are apart, a value still counts as what it is. A few values far out
+/// would turn a line towards them and make it wild at those between.
+const FAR: f64 = 2.0;
 /// The most steps that a feature's line is tried against.
 const STEPS: usize = 32;
 /// Rows taken together when the line over all rows is fitted.
@@ -172,6 +176,8 @@ struct Values<'a> {
     wide: Vec<[bool; 256]>,
     /// The first and last of the codes around the middle one that aren't wide.
     close: Vec<[u8; 2]>,
+    /// The least and most that a value of each feature counts as.
+    caps: Vec<[f64; 2]>,
     /// By feature, whether each bin is of one value.
     exact: Vec<bool>,
 }
@@ -664,7 +670,7 @@ impl Values<'_> {
         if lo < self.close[f][0] || hi > self.close[f][1] {
             for ((z, &c), &j) in out.iter_mut().zip(codes).zip(rows) {
                 if self.wide[f][usize::from(c)] {
-                    *z = (self.x.row(first + usize::from(j))[f] - self.mids[f]) as f32;
+                    *z = self.near(first + usize::from(j), f) as f32;
                 }
             }
         }
@@ -674,29 +680,43 @@ impl Values<'_> {
     #[inline(always)]
     fn one(&self, i: usize, f: usize, c: u8) -> f64 {
         if self.wide[f][usize::from(c)] {
-            self.x.row(i)[f] - self.mids[f]
+            self.near(i, f)
         } else {
             f64::from(self.means[f][usize::from(c)])
         }
     }
+
+    /// The same from what the row holds rather than its bin's mean.
+    #[inline(always)]
+    fn near(&self, i: usize, f: usize) -> f64 {
+        let [lo, hi] = self.caps[f];
+        self.x.row(i)[f].max(lo).min(hi) - self.mids[f]
+    }
+}
+
+/// The means of the bins, of these counts and sums, that hold the row a share
+/// `cut` of all from the first and the one as far from the last.
+fn most_of(sums: &[[f64; 3]; 256], cut: f64) -> [f64; 2] {
+    let total: f64 = sums.iter().map(|s| s[0]).sum();
+    let (mut before, mut lo, mut hi) = (0.0, 0.0, 0.0);
+    for s in sums.iter().filter(|s| s[0] > 0.0) {
+        if before <= cut * total {
+            lo = s[1] / s[0];
+        }
+        if before <= (1.0 - cut) * total {
+            hi = s[1] / s[0];
+        }
+        before += s[0];
+    }
+    [lo, hi]
 }
 
 /// Marks the bins whose rows, of these counts, sums and squares, are spread
 /// over more than a tenth of what the middle four fifths of all rows are, and
 /// gives the first and last code around the `middle` one that aren't.
 fn find_wide(sums: &[[f64; 3]; 256], middle: usize, wide: &mut [bool; 256]) -> [u8; 2] {
-    let total: f64 = sums.iter().map(|s| s[0]).sum();
     let mean = |s: &[f64; 3]| s[1] / s[0];
-    let (mut before, mut lo, mut hi) = (0.0, 0.0, 0.0);
-    for s in sums.iter().filter(|s| s[0] > 0.0) {
-        if before <= 0.1 * total {
-            lo = mean(s);
-        }
-        if before <= 0.9 * total {
-            hi = mean(s);
-        }
-        before += s[0];
-    }
+    let [lo, hi] = most_of(sums, 0.1);
     // For normal values the middle is 2.6 standard deviations wide.
     let far = 0.04 * (hi - lo);
     for (w, s) in wide.iter_mut().zip(sums) {
@@ -765,6 +785,18 @@ impl<'a> Liner<'a> {
         ends.iter_mut().for_each(|e| e[0] = -e[0]);
         shared.most(ends.as_flattened_mut())?;
         ends.iter_mut().for_each(|e| e[0] = -e[0]);
+        let mut caps = try_vec(d, [f64::NEG_INFINITY, f64::INFINITY])?;
+        for (((s, near), cap), end) in (all[0].as_chunks::<256>().0.iter().zip(&near))
+            .zip(&mut caps)
+            .zip(&mut ends)
+        {
+            let [lo, hi] = most_of(s, 0.01);
+            if lo < hi {
+                let far = FAR * (hi - lo);
+                *cap = [near + lo - far, near + hi + far];
+                *end = end.map(|v| v.max(cap[0]).min(cap[1]));
+            }
+        }
         let mut mids = try_vec(d, 0.0)?;
         let mut means = try_vec(d + 1, [0.0f32; 256])?;
         let mut wide = try_vec(d, [false; 256])?;
@@ -780,16 +812,17 @@ impl<'a> Liner<'a> {
         for (e, s) in exact.iter_mut().zip(all[0].as_chunks::<256>().0) {
             *e = (s.iter()).all(|s| s[0] * s[2] - s[1] * s[1] <= 1e-9 * s[0] * s[2]);
         }
-        for (((s, near), mid), means) in (all[0].as_chunks::<256>().0.iter().zip(&near))
+        for ((((s, near), mid), means), cap) in (all[0].as_chunks::<256>().0.iter().zip(&near))
             .zip(&mut mids)
             .zip(&mut means)
+            .zip(&caps)
         {
             let (n, sum) = s.iter().fold((0.0, 0.0), |a, s| (a.0 + s[0], a.1 + s[1]));
             let mean = if n > 0.0 { sum / n } else { 0.0 };
             *mid = near + mean;
             for (m, s) in means.iter_mut().zip(s) {
                 if s[0] > 0.0 {
-                    *m = (s[1] / s[0] - mean) as f32;
+                    *m = ((near + s[1] / s[0]).max(cap[0]).min(cap[1]) - *mid) as f32;
                 }
             }
         }
@@ -800,6 +833,7 @@ impl<'a> Liner<'a> {
                 means,
                 wide,
                 close,
+                caps,
                 exact,
             },
             ends,
@@ -1156,13 +1190,15 @@ impl<'a> Liner<'a> {
                     }
                     let f_ = f as usize;
                     let (mid, cuts, ends) = (self.at.mids[f_], &bins.cuts[f_], self.ends[f_]);
+                    let cap = self.at.caps[f_];
+                    let counts = |v: f64| v.max(cap[0]).min(cap[1]);
                     let (lo, hi) = (usize::from(s.lo[q]), usize::from(s.hi[q]));
                     lines.terms.push(Term {
                         feature: f,
                         slope,
                         mid: mid + mean[q + 1],
-                        lo: lo.checked_sub(1).map_or(ends[0], |c| cuts[c]),
-                        hi: cuts.get(hi).copied().unwrap_or(ends[1]),
+                        lo: counts(lo.checked_sub(1).map_or(ends[0], |c| cuts[c])),
+                        hi: counts(cuts.get(hi).copied().unwrap_or(ends[1])),
                         none: mid,
                     });
                 }

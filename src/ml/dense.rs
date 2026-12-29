@@ -60,7 +60,7 @@ pub(super) enum Goal<'a> {
 
 /// `a b + c`, rounded once if the loop is compiled for that.
 #[inline(always)]
-fn mul(fma: bool, a: f32, b: f32, c: f32) -> f32 {
+pub(super) fn mul(fma: bool, a: f32, b: f32, c: f32) -> f32 {
     if fma {
         a.mul_add(b, c)
     } else {
@@ -70,7 +70,7 @@ fn mul(fma: bool, a: f32, b: f32, c: f32) -> f32 {
 
 /// `eˣ` for `x` in ±87, to 2 units in the last place.
 #[inline(always)]
-fn exp(fma: bool, x: f32) -> f32 {
+pub(super) fn exp(fma: bool, x: f32) -> f32 {
     // The nearest whole number of ln 2, in the low bits of a large float.
     let big = 12_582_912.0f32;
     let x = if x > -87.0 { x } else { -87.0 };

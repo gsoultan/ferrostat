@@ -105,6 +105,8 @@ pub(crate) struct GrowConfig {
     /// With `level_frac` below 1, the fraction of a depth's features each
     /// node considers (XGBoost's `colsample_bynode`).
     pub node_frac: f64,
+    /// Whether all nodes of a level split on the same question.
+    pub even: bool,
 }
 
 /// The default [`GrowConfig::hist_budget`]: 64 MiB.
@@ -1250,6 +1252,18 @@ impl<C: Criterion> SearchCtx<'_, C> {
         best: &mut (f64, usize),
         code: usize,
     ) {
+        if let Some(gain) = self.gain(left, right, m) {
+            if gain > best.0 {
+                *best = (gain, code);
+            }
+        }
+    }
+
+    /// What the split sending the rows of statistics `left` left gains, or
+    /// nothing if the node may not be split so. `right` is room for the
+    /// other side's.
+    #[inline]
+    pub fn gain(&self, left: &[f64], right: &mut [f64], m: i8) -> Option<f64> {
         for ((r, s), l) in right.iter_mut().zip(self.sums).zip(left) {
             *r = s - l;
         }
@@ -1259,24 +1273,21 @@ impl<C: Criterion> SearchCtx<'_, C> {
             || !crit.valid(left)
             || !crit.valid(right)
         {
-            return;
+            return None;
         }
         let (lo, hi) = (self.lo, self.hi);
         if m != 0 {
             let wl = crit.weight(left, lo, hi);
             let wr = crit.weight(right, lo, hi);
             if (m > 0 && wl > wr) || (m < 0 && wl < wr) {
-                return;
+                return None;
             }
         }
-        let gain = crit.score(left, lo, hi) + crit.score(right, lo, hi) - self.parent;
-        if gain > best.0 {
-            *best = (gain, code);
-        }
+        Some(crit.score(left, lo, hi) + crit.score(right, lo, hi) - self.parent)
     }
 
     /// The missing values' statistics of feature `f`, if the node has any.
-    fn missing<'h>(&self, bins: &Bins, f: usize, h: &'h [f64]) -> Option<&'h [f64]> {
+    pub fn missing<'h>(&self, bins: &Bins, f: usize, h: &'h [f64]) -> Option<&'h [f64]> {
         let dim = self.crit.dim();
         let at = bins.miss_code(f) * dim;
         bins.kinds.missing[f]
@@ -1357,7 +1368,7 @@ impl<C: Criterion> SearchCtx<'_, C> {
 
 /// The categories of feature `f` with rows in the node, by order `o`'s key
 /// (then by code) into `ord`; returns how many.
-fn cat_order<C: Criterion>(
+pub(super) fn cat_order<C: Criterion>(
     crit: &C,
     bins: &Bins,
     f: usize,
