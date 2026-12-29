@@ -166,6 +166,23 @@ the peak memory.
 | Fashion-MNIST, small | 94.26%, 51 s, 0.7 GB | 94.10%, 111 s, 1.5 GB | 93.97%, 62 s, 1.9 GB |
 | MNIST, small | 99.69%, 43 s, 0.7 GB | 99.73%, 112 s, 1.5 GB | 99.68%, 60 s, 1.9 GB |
 
+On the GPU of the same machine (`device=metal`, and `device=mps` for PyTorch,
+which then moves the pictures about there too and computes with `bfloat16`, its
+fastest): the share right, the seconds to train, the seconds to answer for 10,000
+pictures and the peak memory. Means over three seeds, five for ferrostat's large
+network, on battery.
+
+| pictures, network | ferrostat | PyTorch |
+| :--- | ---: | ---: |
+| CIFAR-10, large | **94.26%**, 13.8 s, 0.76 s, 1.1 GB | 93.97%, 34.6 s, 1.25 s, 4.5 GB |
+| CIFAR-10, small | **91.26%**, 5.9 s, 0.31 s, 0.8 GB | 90.92%, 10.1 s, 0.49 s, 4.4 GB |
+| Fashion-MNIST, small | **94.30%**, 5.2 s, 0.21 s, 0.4 GB | 94.17%, 8.4 s, 0.28 s, 2.2 GB |
+| MNIST, small | 99.72%, 5.2 s, 0.11 s, 0.4 GB | **99.75%**, 8.4 s, 0.14 s, 2.2 GB |
+
+So training is 1.6 to 2.5 times as fast as PyTorch's and answering 1.3 to 1.6
+times, in a fifth to a quarter of the memory. On MNIST PyTorch is right about
+three more pictures of 10,000, which seeds differ by.
+
 ### Classic classifiers
 
 `cargo run --release --example classify -- DIR`, `python classify.py DIR` and

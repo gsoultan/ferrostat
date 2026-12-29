@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased: forecasts by the calendar
+
+- `forecast::Period` cuts days into days, weeks from Monday, months, quarters, half
+  years and years: which step a day is in, the days of a step, how many steps make
+  a season, which period dates are apart by, and `Period::totals`, which adds up
+  daily amounts by step and leaves out steps that the days don't cover whole.
+- `forecast::event_shares` says how much of each step holidays and campaigns fill,
+  as inputs for a `GlobalForecaster`, and `civil_date` the year, month and day of a
+  day's number.
+- `GlobalForecaster` looks back over at most a third of the longest series unless
+  told how far, in place of 14 steps or two seasons whatever there is. On made-up
+  sales of 12 to 16 quarters it is 9% off in place of 14 to 17%, and 12 quarters of
+  one series, which were too few for it, now do.
+- Lines in the leaves of boosted trees no longer tell values apart that differ by
+  rounding alone, such as the sine of half a turn, 1e-16, from 0. Forecasts of
+  quarters and months could end up at 1e10 for that. Features that say what those
+  before them do stay out of the line over all rows, too.
+
+## Unreleased: what a server needs of the models
+
+- `n_classes(k)` tells a classifier how many classes there are where the training
+  rows may lack the last of them: every classifier of `ml`, and `AutoMl`, which
+  tells it to the models it tries. A support vector machine takes classes without
+  rows anywhere among them, and never answers with one.
+- `Map::keep(owner)` reads a file that something else holds in memory, without a
+  copy: `TableModel::from_model(&Model::from_map(Map::keep(bytes))?)`.
+- `FittedLof::k_distances`.
+- The library builds for `wasm32-unknown-unknown`, and CI checks that it does.
+  With `-C target-feature=+simd128` the compiler uses the browser's vectors.
+
 ## Unreleased: networks for pictures learn on a GPU
 
 - `ConvClassifier::device` trains on the GPU of a Mac, or one of NVIDIA or AMD.
@@ -13,6 +43,11 @@
   where a GPU computes with `f32`s.
 - What a GPU trained it answers for too, up to 1,024 pictures at a time, and
   `FittedConvClassifier::to_device` moves a network from one device to another.
+- On an M5 Pro the default network learns CIFAR-10 in 14 s, in place of 232 s on
+  the processor, and is right about 94.26% of the pictures held back; PyTorch
+  takes 35 s on that GPU, for 93.97%. Networks of 32, 64 and 128 channels take 5
+  to 6 s, and PyTorch's 8 to 10 s. Answers are 1.3 to 1.6 times as fast as
+  PyTorch's, and the peak memory is a fifth to a quarter.
 
 ## Unreleased: forests that set themselves, and fits that can be watched
 
