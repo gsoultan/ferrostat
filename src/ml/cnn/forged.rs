@@ -220,7 +220,7 @@ mod tests {
             let want = t.net;
             let takes: Vec<Take> = views.iter().map(|v| seen(v.0, v.1)).collect();
             let plan = lesson.plan(&net, batch, steps);
-            for (name, pupil) in pupils(&plan, &give(&mut net.clone()), lot) {
+            for (name, half, pupil) in pupils(&plan, &give(&mut net.clone()), lot) {
                 let mut pupil = pupil.unwrap();
                 pupil.tell(&takes).unwrap();
                 for step in 0..steps {
@@ -232,7 +232,7 @@ mod tests {
                 assert_eq!(got.mix, want.mix);
                 // Turning a gradient makes most of its least directions, and so
                 // of what numbers of 16 bits leave out.
-                let most = if name.contains("Metal") { 0.2 } else { 1e-4 };
+                let most = if half { 0.2 } else { 1e-4 };
                 let near = |what: &str, a: &[f32], b: &[f32]| {
                     let off = off(a, b);
                     assert!(off < most, "{name}, {size:?}, {what}: {off}");

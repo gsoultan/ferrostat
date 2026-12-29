@@ -1000,8 +1000,10 @@ impl_regressor!(FittedDecisionTreeRegressor);
 
 /// A random forest of classification trees, like scikit-learn's
 /// `RandomForestClassifier`: each tree grows on a bootstrap sample, each
-/// split considers `max_features` features (`√d` by default), and the
-/// forest averages the trees' class probabilities.
+/// split considers some of the features, and the forest averages the trees'
+/// class probabilities. How many features, unless
+/// [`max_features`](Self::max_features) says, the rows that the first trees
+/// leave out tell (see [`MaxFeatures::Auto`]).
 ///
 /// Trees grow in parallel; tree `t` draws from its own random stream, so the
 /// forest is the same on any number of threads.
@@ -1028,7 +1030,8 @@ pub struct RandomForestClassifier {
 }
 
 impl RandomForestClassifier {
-    /// `n_trees` Gini trees on bootstrap samples, `√d` features per split.
+    /// `n_trees` Gini trees on bootstrap samples, with
+    /// [`MaxFeatures::Auto`] features at a split.
     pub const fn new(n_trees: usize) -> Self {
         Self {
             params: TreeParams::new(MaxFeatures::Auto),
@@ -1130,8 +1133,10 @@ impl FittedRandomForestClassifier {
 impl_classifier!(FittedRandomForestClassifier);
 
 /// A random forest of regression trees, like scikit-learn's
-/// `RandomForestRegressor`: bootstrap samples, every feature at each split
-/// by default, and the mean of the trees' predictions.
+/// `RandomForestRegressor`: bootstrap samples, some of the features at each
+/// split, and the mean of the trees' predictions. How many features, unless
+/// [`max_features`](Self::max_features) says, the rows that the first trees
+/// leave out tell (see [`MaxFeatures::Auto`]).
 ///
 /// ```
 /// use ferrostat::linalg::Matrix;
@@ -1152,7 +1157,8 @@ pub struct RandomForestRegressor {
 }
 
 impl RandomForestRegressor {
-    /// `n_trees` squared-error trees on bootstrap samples.
+    /// `n_trees` squared-error trees on bootstrap samples, with
+    /// [`MaxFeatures::Auto`] features at a split.
     pub const fn new(n_trees: usize) -> Self {
         Self {
             params: TreeParams::new(MaxFeatures::Auto),

@@ -27,7 +27,8 @@ pub(super) enum Ty {
     Bf,
     Half,
     Byte,
-    /// Numbers of the kernels' own type `real`, which takes no conversion.
+    /// Numbers of the kernels' own type `real`, which takes no conversion:
+    /// of 16 bits or 32, as [`Dialect::half`] says.
     Real,
 }
 
@@ -88,6 +89,9 @@ pub(super) struct Dialect {
     /// How many threads run in lockstep and pass values by shuffles, or 0
     /// if kernels may not use them.
     pub(super) wave: usize,
+    /// Whether [`Ty::Real`] is of 16 bits, not 32: where the products of all
+    /// the kinds in use take them.
+    pub(super) half: bool,
 }
 
 const METAL: &str = "#include <metal_stdlib>

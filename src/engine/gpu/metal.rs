@@ -695,6 +695,9 @@ impl Driver for Metal {
         Dialect {
             lang: Lang::Metal,
             wave: 0,
+            // The shaders don't take two operands of 16 bits for a result of
+            // 32.
+            half: self.tensors,
         }
     }
 
@@ -761,10 +764,13 @@ impl Driver for Metal {
 
     fn library(&self, g: &Gemm) -> bool {
         // The shaders read the matrices of a batch one right after another,
-        // whatever stride they are told.
+        // whatever stride they are told, and end the program if they don't
+        // take the kinds of numbers together.
         let packed = |m: &Matrix| g.batch == 1 || m.stride == m.rows * m.ld;
+        let known = matches!(g.half, [false, false, _] | [true, true, true]);
+        let shaders = self.shaders && known && packed(&g.a) && packed(&g.b);
         self.tensors && g.work() >= TENSORS && self.tensor(g).is_some()
-            || self.shaders && g.work() >= SHADERS && packed(&g.a) && packed(&g.b)
+            || shaders && g.work() >= SHADERS
     }
 
     unsafe fn product(&self, g: &Gemm, bufs: [u64; 3]) -> Result<()> {

@@ -135,8 +135,10 @@ pub(crate) struct Take {
     pub right: isize,
 }
 
-const NUMBERS_METAL: &str = "typedef half real;\n";
-const NUMBERS: &str = "typedef float real;\n";
+/// The numbers of a result and its operands in the products: of 32 bits; of a
+/// map at the points with the weights there; and of two maps, into numbers of
+/// 32 bits.
+const KINDS: [[Ty; 3]; 3] = [[Ty::F; 3], [Ty::Real; 3], [Ty::F, Ty::Real, Ty::Real]];
 
 /// The transforms between tiles and their points, of six numbers `s` apart, and
 /// the activation.
@@ -608,7 +610,11 @@ fn source(d: Dialect, consts: &str, t: &Text<'_>) -> String {
     for (i, n) in names {
         body = body.replace(&format!("@{n}"), &d.param(i));
     }
-    let numbers = if metal { NUMBERS_METAL } else { NUMBERS };
+    let numbers = if d.half {
+        "typedef half real;\n"
+    } else {
+        "typedef float real;\n"
+    };
     let help = HELP.replace("THREAD ", if metal { "thread " } else { "" });
     let consts = format!(
         "#define GROUP {GROUP}\n#define SHARD {SHARD}\n#define CHANNELS {CHANNELS}\n\
@@ -643,8 +649,7 @@ struct Kernels {
     poly: u64,
     turn: u64,
     sum: u64,
-    /// Products of numbers of 32 bits; of a map at the points with the weights
-    /// there; and of two maps, into numbers of 32 bits.
+    /// Products of [`KINDS`].
     times: [u64; 3],
 }
 
@@ -683,12 +688,12 @@ impl Kernels {
         };
         let map = ["lot", "h", "w", "out", "ghost", "tiles", "each", "across"];
         let sums = ["lot", "size", "out", "ghost"];
-        let times = |out: Ty, ins: [Ty; 2]| {
+        let times = |[out, a, b]: [Ty; 3]| {
             let output = if out == R { "real" } else { "float" };
             make(
                 &format!("#define OUTPUT {output}\n"),
                 &[out],
-                &ins,
+                &[a, b],
                 &["m", "n", "k", "as", "ar", "ac", "bs", "br", "bc", "add"],
                 TIMES,
             )
@@ -740,7 +745,7 @@ impl Kernels {
             poly: make("", &[F], &[F, F], &["k", "start"], POLY)?,
             turn: make("", &[F, R, F], &[F, F], &["n", "out", "rate"], TURN)?,
             sum: make("", &[F], &[F], &["n"], SUM)?,
-            times: [times(F, [F, F])?, times(R, [R, R])?, times(F, [R, R])?],
+            times: [times(KINDS[0])?, times(KINDS[1])?, times(KINDS[2])?],
         })
     }
 }
@@ -1001,7 +1006,7 @@ impl Pupil {
 
     /// The words of so many numbers of a map.
     fn words(dev: &dyn Driver, n: usize) -> usize {
-        if dev.dialect().lang == Lang::Metal {
+        if dev.dialect().half {
             n.div_ceil(2)
         } else {
             n
@@ -1033,7 +1038,7 @@ impl Pupil {
     }
 
     /// `batch` products of `a` and `b`, or adds them to what is there. `kind`
-    /// is that of [`Kernels::times`].
+    /// is one of [`KINDS`].
     fn times(
         &self,
         kind: usize,
@@ -1050,11 +1055,8 @@ impl Pupil {
             }
         };
         let ((m, k), (_, n)) = (sides(&a), sides(&b));
-        let half = if self.dev.dialect().lang == Lang::Metal {
-            [[false; 3], [true; 3], [true, true, false]][kind.min(2)]
-        } else {
-            [false; 3]
-        };
+        let short = self.dev.dialect().half;
+        let half = KINDS[kind.min(2)].map(|t| short && t == Ty::Real);
         let g = Gemm {
             a,
             b,
@@ -1477,8 +1479,9 @@ pub(crate) fn pupils(
     plan: &Plan<'_>,
     start: &Weights,
     lot: usize,
-) -> Vec<(&'static str, Result<Pupil>)> {
+) -> Vec<(&'static str, bool, Result<Pupil>)> {
     let all = super::tests::devices().iter();
-    all.map(|(name, dev)| (*name, Pupil::over(dev, plan, start, lot)))
+    let over = |dev| Pupil::over(dev, plan, start, lot);
+    all.map(|(name, dev)| (*name, dev.dialect().half, over(dev)))
         .collect()
 }

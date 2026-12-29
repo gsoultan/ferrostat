@@ -229,6 +229,7 @@ impl Cu {
         let dialect = Dialect {
             lang: Lang::Cuda,
             wave: 32,
+            half: false,
         };
         let blas = Library::open("FERROSTAT_CUBLAS", &[c"libcublas.so.12", c"libcublas.so"]);
         Self::with(rt, rtc, enter, stream, blas, &options, dialect)
@@ -275,6 +276,7 @@ impl Cu {
         let dialect = Dialect {
             lang: Lang::Hip,
             wave: usize::try_from(wave).unwrap_or(0),
+            half: false,
         };
         if !matches!(dialect.wave, 32 | 64) {
             return Err(missing("the ROCm device has unknown wavefronts"));
@@ -323,10 +325,15 @@ impl Cu {
         })
     }
 
-    /// The same device, told that it takes Metal's language.
+    /// The same device, told that it takes Metal's language, with numbers of
+    /// 16 bits or without.
     #[cfg(test)]
-    pub(super) fn in_metal(mut self) -> Self {
-        (self.dialect.lang, self.dialect.wave) = (Lang::Metal, 0);
+    pub(super) fn in_metal(mut self, half: bool) -> Self {
+        self.dialect = Dialect {
+            lang: Lang::Metal,
+            wave: 0,
+            half,
+        };
         self.blas = None;
         self
     }

@@ -6,8 +6,9 @@
   A whole step runs there, from moving the pictures about to moving the weights;
   the processor only says which pictures come next. Its convolutions are products
   of matrices at the 36 points of Winograd's F(4 × 4, 3 × 3), which the vendors'
-  libraries compute, on a Mac with numbers of 16 bits. The points lie at 0, ±√½,
-  ±√2 and infinity: rounding costs half as much there as at the usual ones.
+  libraries compute, with numbers of 16 bits on a Mac whose GPU multiplies
+  tensors (M5 and later). The points lie at 0, ±√½, ±√2 and infinity: rounding
+  costs half as much there as at the usual ones.
 - After three steps every weight is within a part in 10,000 of the processor's
   where a GPU computes with `f32`s.
 
