@@ -108,6 +108,20 @@ impl Mem {
         Ok(self.written())
     }
 
+    /// Reads the first elements into `to`, once the kernels queued so far have
+    /// run, and keeps no copy.
+    pub(super) fn peek(&self, to: &mut [f32]) -> Result<()> {
+        if to.len() > self.words {
+            return Err(SHORT);
+        }
+        let ptr = self.device()?;
+        if to.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `ptr` has room for `words` words, no fewer than `to`.
+        unsafe { self.dev.download(to, ptr) }
+    }
+
     /// The first word, which kernels may have written, and clears it.
     pub(super) fn look(&self) -> Result<u32> {
         let mut w = [0.0f32];

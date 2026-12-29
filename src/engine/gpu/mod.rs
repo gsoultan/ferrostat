@@ -40,7 +40,7 @@ pub(crate) use pictures::{
     Layer as PictureLayer, Pixels, Plan as PicturePlan, Pupil, Rates as PictureRates, Seer, Take,
     Weights as PictureWeights, SHARD as PICTURE_SHARD,
 };
-pub(crate) use trees::{Forge, Grad, Grown, Plan as TreePlan, BATCH, MAX_DEPTH};
+pub(crate) use trees::{Forge, Grad, Grown, LeafSums, Plan as TreePlan, BATCH, MAX_DEPTH};
 
 use super::backend::{Arg, Back, Backend, Buf, Cpu, Kernel, KernelOp};
 use super::eval::{EOp, Src, MAX_OUTS};
@@ -103,6 +103,10 @@ trait Driver: Send + Sync {
     fn library(&self, g: &Gemm) -> bool;
     /// Computes `g` into the first of `bufs`.
     unsafe fn product(&self, g: &Gemm, bufs: [u64; 3]) -> Result<()>;
+    /// Where its time went since this was last asked, if it has a clock.
+    fn clock(&self) -> Option<String> {
+        None
+    }
 }
 
 const SHORT: StatError = StatError::InvalidParameter("kernel input missing");
@@ -148,6 +152,25 @@ pub fn set_default_device(device: Device) -> Result<Device> {
 pub fn default_device() -> Device {
     let now = DEFAULT.read().unwrap_or_else(PoisonError::into_inner);
     now.as_ref().map_or(Device::Cpu, |d| d.0)
+}
+
+/// Where the time of `device` went since this was last asked, kernel by kernel,
+/// to find out what to make faster: how long each took, how often it ran, and the
+/// first words of its body. Only CUDA and ROCm devices tell, and only if the
+/// environment had the variable `FERROSTAT_CLOCK` when the device was first used,
+/// for keeping the times costs some.
+///
+/// ```no_run
+/// use ferrostat::engine::{device_clock, Device};
+///
+/// if let Some(times) = device_clock(Device::Cuda(0)) {
+///     eprintln!("{times}");
+/// }
+/// ```
+#[must_use]
+pub fn device_clock(device: Device) -> Option<String> {
+    let all = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+    all.iter().find(|d| d.0 == device)?.1.clock()
 }
 
 /// The backend for the default device.

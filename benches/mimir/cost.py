@@ -21,7 +21,7 @@ import numpy as np
 
 import libraries
 
-TREES = ("xgboost", "lightgbm", "lightgbm_linear", "ydf")
+TREES = ("xgboost", "lightgbm", "lightgbm_linear", "catboost", "catboost_own", "ydf")
 
 
 def memory(what):
@@ -35,7 +35,8 @@ def main():
         kind, x, test, y, truth = libraries.read(path)
         fit = lambda: getattr(libraries, library)(kind, x, y)
         # Imports aren't part of the fit.
-        __import__({"pytorch_muon": "torch", "pytorch": "torch", "lightgbm_linear": "lightgbm"}.get(library, library))
+        own = {"pytorch_muon": "torch", "pytorch": "torch", "lightgbm_linear": "lightgbm", "catboost_own": "catboost"}
+        __import__(own.get(library, library))
     else:
         import classify
 

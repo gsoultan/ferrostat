@@ -1,15 +1,19 @@
 """Trains other libraries on the tables of `examples/against_mimir.rs`.
 
-    pip install numpy xgboost lightgbm ydf torch tensorflow-cpu
+    pip install numpy xgboost lightgbm catboost ydf torch tensorflow-cpu
     python libraries.py DIR [REPEATS] [LIBRARY ...]
 
 The boosted trees have the settings of the other programs: 100 rounds, depth
-6, learning rate 0.1, an L2 penalty of 1, 256 bins. YDF is the library behind
-TensorFlow's decision forests. PyTorch and TensorFlow train a neural network,
-PyTorch on a GPU if DEVICE is `mps` or `cuda`. Every line is the library, the
-table, the model, the fastest fit's seconds, the error, and that fit's seconds of processor time over all
-cores. The error is the mean squared distance from the truth, on rows no
-library has seen.
+6, learning rate 0.1, an L2 penalty of 1, 256 bins. `catboost_own` has CatBoost's
+own settings instead, 1,000 rounds above all. YDF is the library behind
+TensorFlow's decision forests. PyTorch and TensorFlow train a neural network.
+
+With `DEVICE=cuda`, or `mps` for PyTorch, those that can train on a GPU do, after
+a fit that isn't counted, for the first of a process takes longer. Every line is
+the library, the table, the model, the fastest fit's seconds, the error, a fit's
+seconds of processor time over all cores, and when each fit started and ended, for
+`watch.py`. The error is the mean squared distance from the truth, on rows no library
+has seen.
 """
 
 import os
@@ -24,6 +28,8 @@ TABLES = [
 ]
 ROUNDS, DEPTH, RATE = 100, 6, 0.1
 NETWORKS = ("pytorch", "pytorch_muon", "tensorflow")
+DEVICE = os.environ.get("DEVICE", "cpu")
+CUDA = DEVICE == "cuda"
 
 
 def read(path):
@@ -42,6 +48,8 @@ def xgboost(kind, x, y):
     p["objective"] = {0: "reg:squarederror", 1: "count:poisson", 2: "binary:logistic"}.get(kind, "multi:softprob")
     if kind > 2:
         p["num_class"] = kind
+    if CUDA:
+        p["device"] = "cuda"
     m = xgb.train(p, xgb.QuantileDMatrix(x, y, max_bin=256), ROUNDS)
     return lambda t: m.predict(xgb.DMatrix(t))
 
@@ -63,6 +71,24 @@ def lightgbm(kind, x, y, **more):
 
 def lightgbm_linear(kind, x, y):
     return lightgbm(kind, x, y, linear_tree=True)
+
+
+def catboost(kind, x, y, **own):
+    import catboost as cb
+
+    p = own or {"iterations": ROUNDS, "depth": DEPTH, "learning_rate": RATE, "l2_leaf_reg": 1, "border_count": 254}
+    p["loss_function"] = {0: "RMSE", 1: "Poisson", 2: "Logloss"}.get(kind, "MultiClass")
+    if CUDA:
+        p |= {"task_type": "GPU", "devices": "0"}
+    p |= {"verbose": False, "allow_writing_files": False, "random_seed": 1}
+    if kind > 1:
+        return cb.CatBoostClassifier(**p).fit(x, y.astype(np.int64)).predict_proba
+    m = cb.CatBoostRegressor(**p).fit(x, y)
+    return lambda t: m.predict(t, prediction_type="Exponent" if kind == 1 else "RawFormulaVal")
+
+
+def catboost_own(kind, x, y):
+    return catboost(kind, x, y, iterations=1000)
 
 
 def ydf(kind, x, y):
@@ -87,7 +113,10 @@ def pytorch(kind, x, y, muon=False):
     from torch import nn
 
     torch.manual_seed(1)
-    device = os.environ.get("DEVICE", "cpu")
+    device = DEVICE
+    if CUDA:
+        # What PyTorch's own advice for speed on such a GPU says.
+        torch.set_float32_matmul_precision("high")
     x, t = torch.from_numpy(x.copy()).to(device), torch.from_numpy(y.copy()).to(device)
     mean, std = (t.mean(), t.std()) if kind == 0 else (0.0, 1.0)
     t = (t - mean) / std if kind < 2 else t.float() if kind == 2 else t.long()
@@ -101,7 +130,7 @@ def pytorch(kind, x, y, muon=False):
     steps = passes * -(-len(x) // batch)
     hidden = [m.weight for m in net if isinstance(m, nn.Linear)][:-1] if muon else []
     rest = [p for p in net.parameters() if all(p is not h for h in hidden)]
-    opts = [torch.optim.AdamW(rest, weight_decay=1e-4)]
+    opts = [torch.optim.AdamW(rest, weight_decay=1e-4, fused=True if CUDA else None)]
     rates = [torch.optim.lr_scheduler.OneCycleLR(opts[0], 8e-3 if muon else 4e-3, total_steps=steps)]
     if muon:
         opts.append(torch.optim.Muon(hidden, lr=0.01, weight_decay=1e-4))
@@ -189,23 +218,29 @@ def tensorflow(kind, x, y):
 
 def main():
     folder, repeats = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 3
-    every = {f.__name__: f for f in (xgboost, lightgbm, lightgbm_linear, ydf, pytorch, pytorch_muon, tensorflow)}
+    every = (xgboost, lightgbm, lightgbm_linear, catboost, catboost_own, ydf, pytorch, pytorch_muon, tensorflow)
+    every = {f.__name__: f for f in every}
+    warm = set()
     for table in TABLES:
         kind, x, test, y, truth = read(f"{folder}/{table}.bin")
         for name in sys.argv[3:] or every:
-            best, cpu = float("inf"), 0.0
-            for _ in range(1 if name in NETWORKS else repeats):
-                start, used = time.perf_counter(), time.process_time()
+            if DEVICE != "cpu" and name not in warm:
+                every[name](kind, x, y)
+                warm.add(name)
+            fits = 1 if name in NETWORKS and DEVICE == "cpu" else repeats
+            best, used, when = float("inf"), time.process_time(), []
+            for _ in range(fits):
+                began, start = time.time(), time.perf_counter()
                 predict = every[name](kind, x, y)
-                secs = time.perf_counter() - start
-                if secs < best:
-                    best, cpu = secs, time.process_time() - used
+                best = min(best, time.perf_counter() - start)
+                when.append(f"{began:.3f}-{time.time():.3f}")
+            cpu, when = (time.process_time() - used) / fits, ",".join(when)
             p = np.asarray(predict(test), np.float64)
             if kind == 2 and p.ndim == 1:
                 p = np.stack([1 - p, p], 1)
             error = np.mean((p.ravel() - truth) ** 2)
             model = "neural_net" if name in NETWORKS else "boosted_trees"
-            print(f"{name}\t{table}\t{model}\t{best:.3f}\t{error:.6f}\t{cpu:.2f}", flush=True)
+            print(f"{name}\t{table}\t{model}\t{best:.3f}\t{error:.6f}\t{cpu:.2f}\t{when}", flush=True)
 
 
 if __name__ == "__main__":

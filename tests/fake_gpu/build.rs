@@ -7,7 +7,10 @@ pub fn build(dir: &Path) -> Option<PathBuf> {
     let lib = dir.join(format!("device.{}.so", std::process::id()));
     let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_gpu/device.cpp");
     let status = std::process::Command::new("c++")
-        .args(["-O2", "-shared", "-fPIC", "-U_FORTIFY_SOURCE", "-o"])
+        .args(["-O2", "-shared", "-fPIC", "-U_FORTIFY_SOURCE"])
+        // Its functions call each other even where the driver that they stand
+        // in for is loaded too.
+        .args(["-Wl,-Bsymbolic", "-o"])
         .args([&lib, Path::new(source)])
         .status()
         .ok()?;

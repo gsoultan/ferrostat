@@ -1,8 +1,8 @@
 //! Every kernel on every kind of device against the CPU.
 //!
-//! On Linux the devices are those of `tests/fake_gpu/device.cpp`, which
-//! compiles the kernels with the system's C++ compiler and runs them on
-//! the CPU, and a real one if there is one. On a Mac it is its GPU.
+//! The device is the system's GPU. On Linux without one, those of
+//! `tests/fake_gpu/device.cpp` stand in for it, which compiles the kernels with
+//! the system's C++ compiler and runs them on the CPU.
 #![allow(
     clippy::unwrap_used,
     clippy::panic,
@@ -43,7 +43,9 @@ pub(super) fn devices() -> &'static Devices {
             }
         }
         #[cfg(target_os = "linux")]
-        fake(&mut all);
+        if all.is_empty() {
+            fake(&mut all);
+        }
         if all.is_empty() {
             eprintln!("no device to test, and no C++ compiler to make one");
         }

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased: boosted trees grow wholly on a GPU
+
+- The first trees of a boosted model, which have lines in their leaves, now grow on
+  the GPU as well, where the processor grew them before. The GPU adds up what the
+  lines are fitted to, and moves the rows' predictions along them. On nine made-up
+  tables the errors are about those of models trained on the processor.
+- A program that waits for an NVIDIA or AMD GPU looks for 50 µs whether it is done
+  and then sleeps, in place of keeping a core busy.
+- `engine::device_clock` tells how long each kernel took on an NVIDIA or AMD GPU, and
+  how long the processor waited for it, if `FERROSTAT_CLOCK` is in the environment.
+
 ## Unreleased: pictures in files
 
 - `ConvClassifier::fit_files` learns from `PictureFiles`, files that hold the bytes

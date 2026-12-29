@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ferrostat::engine::{default_device, set_default_device, Device, Engine};
+use ferrostat::engine::{default_device, device_clock, set_default_device, Device, Engine};
 use ferrostat::linalg::Matrix;
 use ferrostat::llm::Pretrained;
 use ferrostat::ml::{
@@ -68,7 +68,7 @@ fn boosters(d: Device) {
         assert!(got < want * 1.05 + 0.002, "{d:?} {what}: {got}, not {want}");
     };
 
-    // A device's trees have no lines.
+    // Without lines in the leaves.
     let m = GradientBoostingRegressor::new(30).linear_leaves(false);
     let cpu = m.clone().fit(&x, &y, &mut rng()).unwrap();
     let on = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
@@ -81,14 +81,21 @@ fn boosters(d: Device) {
         assert!((a - b).abs() < 0.03, "importance {a}, not {b}");
     }
 
-    // As it comes, the CPU gives the first trees lines and the device goes on.
-    let first = GradientBoostingRegressor::new(30).device(d);
-    let on = first.clone().fit(&x, &y, &mut rng()).unwrap();
-    assert_eq!(on, first.clone().fit(&x, &y, &mut rng()).unwrap());
-    assert!(rmse(&on) < rmse(&cpu), "{} {}", rmse(&on), rmse(&cpu));
-    assert_eq!(on.n_rounds(), 30);
-    let all = GradientBoostingRegressor::new(30).fit(&x, &y, &mut rng());
-    near(rmse(&on), rmse(&all.unwrap()), "after lines");
+    // As it comes, the first trees have lines, and with `true` all have.
+    for m in [
+        GradientBoostingRegressor::new(40),
+        GradientBoostingRegressor::new(40).linear_leaves(true),
+    ] {
+        let lined = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
+        assert_eq!(lined, m.clone().device(d).fit(&x, &y, &mut rng()).unwrap());
+        assert_eq!(lined.n_rounds(), 40);
+        assert!(rmse(&lined) < rmse(&on), "{}, {}", rmse(&lined), rmse(&on));
+        near(
+            rmse(&lined),
+            rmse(&m.fit(&x, &y, &mut rng()).unwrap()),
+            "lines",
+        );
+    }
 
     let up: Vec<f64> = y.iter().map(|v| v.abs() + 0.1).collect();
     let up_t: Vec<f64> = yt.iter().map(|v| v.abs() + 0.1).collect();
@@ -124,7 +131,7 @@ fn boosters(d: Device) {
         near(
             fit(m.clone().device(d)),
             fit(m),
-            &format!("{k} classes after lines"),
+            &format!("{k} classes with lines"),
         );
     }
 
@@ -230,7 +237,23 @@ fn a_device_is_chosen() {
         return;
     };
     for d in [Device::Cuda(0), Device::Rocm(1)] {
+        // One of them measures what its kernels take.
+        let timed = d == Device::Cuda(0);
+        if timed {
+            std::env::set_var("FERROSTAT_CLOCK", "1");
+        }
         boosters(d);
+        std::env::remove_var("FERROSTAT_CLOCK");
+        let times = device_clock(d);
+        assert_eq!(times.is_some(), timed);
+        if let Some(times) = times {
+            let launches = |t: &str| t.lines().count() - 1;
+            assert!(
+                launches(&times) > 10 && times.contains("compiled"),
+                "{times}"
+            );
+            assert_eq!(launches(&device_clock(d).unwrap()), 0);
+        }
         pictures(d);
         assert!(matches!(
             Engine::on(Device::Rocm(9)),

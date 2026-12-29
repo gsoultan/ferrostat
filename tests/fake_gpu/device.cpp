@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -79,6 +80,7 @@ inline float sinpif(float x) { return sinpi_(x); }
 inline unsigned __umulhi(unsigned a, unsigned b) { return (unsigned long long)a * b >> 32; }
 inline void atomicOr(unsigned *p, unsigned b) { *p |= b; }
 inline int atomicAdd(int *p, int v) { int old = *p; *p = (int)((unsigned)old + (unsigned)v); return old; }
+inline int atomicMin(int *p, int v) { int old = *p; *p = old < v ? old : v; return old; }
 inline float __shfl_down(float v, unsigned d, int w) { return sys_->down(v, d, w, __LINE__); }
 inline int __shfl_down(int v, unsigned d, int w) { return bits_<int>(sys_->down(bits_<float>(v), d, w, __LINE__)); }
 template <class... A, int... I> void call_(void (*f)(A...), void **a, Seq_<I...>) { f(*(A *)a[I]...); }
@@ -106,6 +108,7 @@ struct atomic_int { int v; };
 enum { memory_order_relaxed };
 inline void atomic_fetch_or_explicit(atomic_uint *p, unsigned b, int) { p->v |= b; }
 inline int atomic_fetch_add_explicit(atomic_int *p, int b, int) { int old = p->v; p->v = (int)((unsigned)old + (unsigned)b); return old; }
+inline int atomic_fetch_min_explicit(atomic_int *p, int b, int) { int old = p->v; p->v = old < b ? old : b; return old; }
 template <class T, class F> inline T as_type(F f) { return bits_<T>(f); }
 inline float cospi(float x) { return cospi_(x); }
 inline float sinpi(float x) { return sinpi_(x); }
@@ -388,6 +391,46 @@ int load(void **module, const void *image) {
 	return 0;
 }
 
+// What a stream does when it gets there, and when it did.
+struct Event {
+	unsigned flags;
+	int asked, open;
+	double at;
+};
+
+int record(void *event) {
+	std::lock_guard<std::mutex> g(lock);
+	Event *e = (Event *)event;
+	e->asked = 0;
+	e->open++;
+	queue.push_back([=] {
+		timespec t;
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		e->at = t.tv_sec * 1e3 + t.tv_nsec / 1e6;
+		e->open--;
+	});
+	return 0;
+}
+
+// Whether the stream was there. It gets there while it is asked, or sleeps for.
+int query(void *event, bool sleep) {
+	std::lock_guard<std::mutex> g(lock);
+	Event *e = (Event *)event;
+	if (sleep && !(e->flags & 1)) die("an event that keeps the processor busy");
+	if (!sleep && e->open && e->asked++ < 2) return 600;
+	drain();
+	return 0;
+}
+
+int elapsed(float *ms, void *a, void *b) {
+	std::lock_guard<std::mutex> g(lock);
+	Event *x = (Event *)a, *y = (Event *)b;
+	if ((x->flags | y->flags) & 2) die("events without times");
+	if (x->open || y->open) return 600;
+	*ms = (float)(y->at - x->at);
+	return 0;
+}
+
 int gemm(int m, int n, int k, uint64_t a, int lda, int64_t sa, bool ta, uint64_t b, int ldb, int64_t sb, bool tb,
 	float keep, uint64_t c, int ldc, int64_t sc, int batch) {
 	std::lock_guard<std::mutex> g(lock);
@@ -443,6 +486,17 @@ int cuStreamSynchronize(void *) {
 	return 0;
 }
 int hipStreamSynchronize(void *s) { return cuStreamSynchronize(s); }
+
+int cuEventCreate(void **e, unsigned flags) { return *e = new Event{flags, 0, 0, 0}, 0; }
+int hipEventCreateWithFlags(void **e, unsigned flags) { return cuEventCreate(e, flags); }
+int cuEventRecord(void *e, void *) { return record(e); }
+int hipEventRecord(void *e, void *) { return record(e); }
+int cuEventQuery(void *e) { return query(e, false); }
+int hipEventQuery(void *e) { return query(e, false); }
+int cuEventSynchronize(void *e) { return query(e, true); }
+int hipEventSynchronize(void *e) { return query(e, true); }
+int cuEventElapsedTime(float *ms, void *a, void *b) { return elapsed(ms, a, b); }
+int hipEventElapsedTime(float *ms, void *a, void *b) { return elapsed(ms, a, b); }
 
 int cuModuleLoadData(void **m, const void *image) { return load(m, image); }
 int hipModuleLoadData(void **m, const void *image) { return load(m, image); }

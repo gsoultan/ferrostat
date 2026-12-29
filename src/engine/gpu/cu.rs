@@ -18,6 +18,10 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+mod clock;
+use clock::Clock;
 
 type Handle = *mut c_void;
 
@@ -131,6 +135,16 @@ table! {
          *const f32, u64, c_int, i64, c_int);
 }
 
+table! {
+    /// Events: marks in the queue, which tell that the device got there, and when.
+    Events:
+    create, c"cuEventCreate", c"hipEventCreateWithFlags", (*mut Handle, c_uint);
+    record, c"cuEventRecord", c"hipEventRecord", (Handle, Handle);
+    query, c"cuEventQuery", c"hipEventQuery", (Handle);
+    wait, c"cuEventSynchronize", c"hipEventSynchronize", (Handle);
+    elapsed, c"cuEventElapsedTime", c"hipEventElapsedTime", (*mut f32, Handle, Handle);
+}
+
 /// Makes the device the one that the calling thread's calls are for.
 #[derive(Clone, Copy)]
 enum Enter {
@@ -154,6 +168,10 @@ pub(super) struct Cu {
     kernels: Mutex<HashMap<String, u64>>,
     /// Held for products: a handle of the library is one thread's at a time.
     products: Mutex<()>,
+    /// What waits, without keeping the processor busy.
+    mark: Option<(Events, Handle)>,
+    /// What measures the kernels' times, if it is asked to.
+    clock: Option<Clock>,
 }
 
 // SAFETY: the handles are of the driver, whose functions may be called
@@ -232,7 +250,7 @@ impl Cu {
             half: false,
         };
         let blas = Library::open("FERROSTAT_CUBLAS", &[c"libcublas.so.12", c"libcublas.so"]);
-        Self::with(rt, rtc, enter, stream, blas, &options, dialect)
+        Self::with(rt, rtc, enter, stream, lib, blas, &options, dialect)
     }
 
     pub(super) fn rocm(n: usize) -> Result<Self> {
@@ -289,18 +307,22 @@ impl Cu {
             c"libhipblas.so",
         ];
         let blas = Library::open("FERROSTAT_HIPBLAS", &names);
-        Self::with(rt, rtc, enter, stream, blas, &options, dialect)
+        Self::with(rt, rtc, enter, stream, lib, blas, &options, dialect)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with(
         rt: Runtime,
         rtc: Compiler,
         enter: Enter,
         stream: Handle,
+        lib: Library,
         blas: Option<Library>,
         options: &[String],
         dialect: Dialect,
     ) -> Result<Self> {
+        /// Whoever waits for it sleeps, and it has no time.
+        const SLEEP: c_uint = 1 | 2;
         let mut library = None;
         if let Some(b) = blas.and_then(|l| Blas::load(l, dialect.lang == Lang::Hip)) {
             let mut h = null_mut();
@@ -309,6 +331,11 @@ impl Cu {
             let ok = unsafe { (b.create)(&raw mut h) == 0 && (b.stream)(h, stream) == 0 };
             library = ok.then_some((b, h));
         }
+        let events = Events::load(lib, dialect.lang == Lang::Hip);
+        let mut mark = null_mut();
+        // SAFETY: the device is current, and `mark` is written before it is used.
+        let marks = events.filter(|e| unsafe { (e.create)(&raw mut mark, SLEEP) } == 0);
+        let timed = events.filter(|_| std::env::var_os("FERROSTAT_CLOCK").is_some());
         let options = options.iter().map(|o| CString::new(o.as_str()));
         Ok(Self {
             rt,
@@ -322,6 +349,8 @@ impl Cu {
             dialect,
             kernels: Mutex::default(),
             products: Mutex::default(),
+            mark: marks.map(|e| (e, mark)),
+            clock: timed.map(|e| Clock::new(e, stream)),
         })
     }
 
@@ -338,9 +367,54 @@ impl Cu {
         self
     }
 
+    /// Waits until the device has done everything.
     fn wait(&self) -> Result<()> {
-        // SAFETY: the stream is the device's.
-        check(unsafe { (self.rt.wait)(self.stream) })
+        let wait = || check(self.rest());
+        match &self.clock {
+            Some(c) => c.wait(wait),
+            None => wait(),
+        }
+    }
+
+    /// Most waits are short, so this looks again and again for a while, and only
+    /// then sleeps until the device wakes it, which takes a little longer.
+    fn rest(&self) -> c_int {
+        const LOOK: Duration = Duration::from_micros(50);
+        const NOT_YET: c_int = 600;
+        // SAFETY: the stream and the event are the device's.
+        unsafe {
+            let Some((e, mark)) = self.mark else {
+                return (self.rt.wait)(self.stream);
+            };
+            let r = (e.record)(mark, self.stream);
+            if r != 0 {
+                return r;
+            }
+            let start = Instant::now();
+            loop {
+                match (e.query)(mark) {
+                    NOT_YET if start.elapsed() < LOOK => std::hint::spin_loop(),
+                    NOT_YET => return (e.wait)(mark),
+                    r => return r,
+                }
+            }
+        }
+    }
+
+    /// Launches what is so called, by the clock if there is one.
+    fn queue(
+        &self,
+        kernel: u64,
+        name: impl FnOnce() -> String,
+        launch: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let Some(c) = &self.clock else {
+            return launch();
+        };
+        if c.full() {
+            self.wait()?;
+        }
+        c.launch(kernel, name, launch)
     }
 
     /// The code of `src`, or what the compiler says is wrong with it.
@@ -480,6 +554,8 @@ impl Driver for Cu {
 
     unsafe fn download(&self, to: &mut [f32], from: u64) -> Result<()> {
         self.enter.now()?;
+        // The driver would keep the processor busy until the copy's turn comes.
+        self.wait()?;
         let p = to.as_mut_ptr().cast();
         // SAFETY: the memory holds as much as `to`, which is written
         // before the wait ends.
@@ -493,6 +569,7 @@ impl Driver for Cu {
             return Ok(k);
         }
         self.enter.now()?;
+        let start = Instant::now();
         let code = match self.code(src) {
             Ok(c) => c,
             Err(_why) => {
@@ -513,6 +590,9 @@ impl Driver for Cu {
             return Err(missing("a kernel is too large for the GPU"));
         }
         all.insert(src.into(), f as u64);
+        if let Some(c) = &self.clock {
+            c.made(f as u64, src, start.elapsed());
+        }
         Ok(f as u64)
     }
 
@@ -540,21 +620,28 @@ impl Driver for Cu {
         // SAFETY: the kernel takes the buffers, its parameters, of which it
         // has as many as `params`, and the error word. They are copied
         // before the call returns.
-        check(unsafe {
-            (self.rt.launch)(
-                kernel as Handle,
-                groups,
-                1,
-                1,
-                threads,
-                1,
-                1,
-                0,
-                self.stream,
-                args.as_ptr(),
-                null(),
-            )
-        })
+        let run = || {
+            check(unsafe {
+                (self.rt.launch)(
+                    kernel as Handle,
+                    groups,
+                    1,
+                    1,
+                    threads,
+                    1,
+                    1,
+                    0,
+                    self.stream,
+                    args.as_ptr(),
+                    null(),
+                )
+            })
+        };
+        self.queue(kernel, String::new, run)
+    }
+
+    fn clock(&self) -> Option<String> {
+        self.clock.as_ref().map(Clock::tell)
     }
 
     fn library(&self, g: &Gemm) -> bool {
@@ -579,28 +666,44 @@ impl Driver for Cu {
         let _one = self.products.lock().unwrap_or_else(PoisonError::into_inner);
         // The library's matrices are column by column, which are ours
         // transposed: cᵀ = bᵀ·aᵀ.
+        let (m, n, k, batch) = (int(g.m)?, int(g.n)?, int(g.k)?, int(g.batch)?);
+        let (b, a) = (&g.b, &g.a);
+        let (lb, la) = (int(b.ld)?, int(a.ld)?);
+        let (sb, sa, sc) = (stride(b.stride)?, stride(a.stride)?, stride(g.m * g.n)?);
+        let (pb, pa) = (place(bufs[2], b), place(bufs[1], a));
+        let to = bufs[0] + 4 * g.to as u64;
+        let (alpha, beta) = (&raw const one, &raw const keep);
         // SAFETY: the caller compared the buffers with what `g` reaches.
-        check(unsafe {
-            (blas.gemm)(
-                *h,
-                op(&g.b),
-                op(&g.a),
-                int(g.n)?,
-                int(g.m)?,
-                int(g.k)?,
-                &raw const one,
-                place(bufs[2], &g.b),
-                int(g.b.ld)?,
-                stride(g.b.stride)?,
-                place(bufs[1], &g.a),
-                int(g.a.ld)?,
-                stride(g.a.stride)?,
-                &raw const keep,
-                bufs[0] + 4 * g.to as u64,
-                int(g.n)?,
-                stride(g.m * g.n)?,
-                int(g.batch)?,
-            )
-        })
+        let run = || {
+            check(unsafe {
+                (blas.gemm)(
+                    *h,
+                    op(b),
+                    op(a),
+                    n,
+                    m,
+                    k,
+                    alpha,
+                    pb,
+                    lb,
+                    sb,
+                    pa,
+                    la,
+                    sa,
+                    beta,
+                    to,
+                    n,
+                    sc,
+                    batch,
+                )
+            })
+        };
+        // An odd number, which no kernel's address is.
+        let of = [g.m, g.n, g.k, g.batch, usize::from(b.trans)];
+        let own = of
+            .iter()
+            .fold(0usize, |h, &v| h.wrapping_mul(0x01_0003) ^ v);
+        let name = || format!("product: {m} x {n} by {k}, {batch} of them");
+        self.queue(own as u64 | 1, name, run)
     }
 }

@@ -8,16 +8,21 @@
 //! ```
 //!
 //! `gpu` trains the boosted trees and the networks on the Mac's GPU, or the first
-//! NVIDIA one.
+//! NVIDIA one, after a fit of each that isn't counted, as the kernels are compiled for
+//! it.
+//!
+//! Every line is the library, the table, the model, the fastest fit's seconds, the
+//! error, a fit's seconds of processor time (`?` but on Linux), and when each fit
+//! started and ended, for `benches/mimir/watch.py`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ferrostat::engine::Device;
+use ferrostat::engine::{device_clock, Device};
 use ferrostat::linalg::Matrix;
 use ferrostat::ml::*;
 use ferrostat::random::Rng;
 use std::io::{Read, Write};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const FEATURES: usize = 20;
 const TEST: usize = 100_000;
@@ -213,20 +218,74 @@ fn read(path: &str) -> Loaded {
     }
 }
 
-/// Trains `repeats` times and prints the fastest fit with its error: the
-/// mean squared distance from the truth, which has no noise in it.
+/// Seconds of processor time of this process so far, where Linux tells.
+fn used() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let mut after = stat.rsplit(") ").next()?.split(' ').skip(11);
+    let mut ticks = || after.next()?.parse::<f64>().ok();
+    Some((ticks()? + ticks()?) / 100.0)
+}
+
+/// Seconds since 1970.
+fn now() -> f64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.unwrap().as_secs_f64()
+}
+
+/// What a fit took: seconds, seconds of processor time, and when it was.
+struct Took {
+    secs: f64,
+    cpu: Option<f64>,
+    from: f64,
+    to: f64,
+}
+
+fn timed<T>(fit: impl FnOnce() -> T) -> (Took, T) {
+    let (before, from, start) = (used(), now(), Instant::now());
+    let model = fit();
+    let secs = start.elapsed().as_secs_f64();
+    let cpu = before.zip(used()).map(|(a, b)| b - a);
+    let to = now();
+    (
+        Took {
+            secs,
+            cpu,
+            from,
+            to,
+        },
+        model,
+    )
+}
+
+/// Trains `repeats` times, once more before on a GPU, and prints the fastest fit
+/// with its error: the mean squared distance from the truth, which has no noise in
+/// it. `ONLY` may name parts of the tables' and models' names that are wanted, as
+/// `friedman/boosted`, with commas between. With `FERROSTAT_CLOCK` it also tells
+/// where the GPU's time went.
 fn report(
     table: &str,
     model: &str,
-    repeats: usize,
+    (repeats, device): (usize, Device),
     truth: &[f64],
-    mut run: impl FnMut() -> (f64, Vec<f64>),
+    mut run: impl FnMut() -> (Took, Vec<f64>),
 ) {
+    let (all, only) = (format!("{table}/{model}/"), std::env::var("ONLY"));
+    if only.is_ok_and(|only| !only.split(',').any(|o| all.contains(o))) {
+        return;
+    }
+    if device != Device::Cpu {
+        run();
+        if let Some(times) = device_clock(device) {
+            eprintln!("the first fit and its answers: {times}");
+        }
+    }
     let mut best = f64::INFINITY;
-    let mut error = 0.0;
+    let (mut error, mut cpu, mut when) = (0.0, Some(0.0), Vec::new());
     for _ in 0..repeats {
-        let (secs, p) = run();
-        best = best.min(secs);
+        let (took, p) = run();
+        best = best.min(took.secs);
+        cpu = cpu.zip(took.cpu).map(|(a, b)| a + b / repeats as f64);
+        when.push(format!("{:.3}-{:.3}", took.from, took.to));
         assert_eq!(p.len(), truth.len());
         error = p
             .iter()
@@ -235,24 +294,25 @@ fn report(
             .sum::<f64>()
             / p.len() as f64;
     }
-    println!("ferrostat\t{table}\t{model}\t{best:.3}\t{error:.6}");
+    let cpu = cpu.map_or("?".into(), |v| format!("{v:.2}"));
+    let when = when.join(",");
+    println!("ferrostat\t{table}\t{model}\t{best:.3}\t{error:.6}\t{cpu}\t{when}");
+    if let Some(times) = device_clock(device) {
+        eprintln!("{repeats} fits and their answers: {times}");
+    }
 }
 
 fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
     let gpu = device != Device::Cpu;
+    let nets = if gpu { repeats } else { 1 };
     for (name, _) in tables() {
         let t = read(&format!("{dir}/{name}.bin"));
         let rng = || Rng::seed_from_u64(1);
         if t.kind < 2 {
             let loss = [Loss::SquaredError, Loss::Poisson][t.kind];
             for lines in [false, true] {
-                // The processor alone fits lines.
-                if lines && gpu {
-                    continue;
-                }
                 let model = ["boosted_trees", "boosted_trees_lines"][usize::from(lines)];
-                report(name, model, repeats, &t.truth, || {
-                    let start = Instant::now();
+                report(name, model, (repeats, device), &t.truth, || {
                     let mut m = GradientBoostingRegressor::new(100)
                         .max_depth(6)
                         .learning_rate(0.1)
@@ -264,29 +324,22 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
                     if let Some(rows) = split_rows {
                         m = m.split_rows(rows);
                     }
-                    let m = m.fit(&t.x, &t.y, &mut rng()).unwrap();
-                    (start.elapsed().as_secs_f64(), m.predict(&t.test).unwrap())
+                    let (took, m) = timed(|| m.fit(&t.x, &t.y, &mut rng()).unwrap());
+                    (took, m.predict(&t.test).unwrap())
                 });
             }
             if !gpu && split_rows.is_none() && name == "friedman" {
-                report(name, "random_forest", repeats, &t.truth, || {
-                    let start = Instant::now();
-                    let m = RandomForestRegressor::new(50)
-                        .max_depth(12)
-                        .fit(&t.x, &t.y, &mut rng())
-                        .unwrap();
-                    (start.elapsed().as_secs_f64(), m.predict(&t.test).unwrap())
+                report(name, "random_forest", (repeats, device), &t.truth, || {
+                    let m = RandomForestRegressor::new(50).max_depth(12);
+                    let (took, m) = timed(|| m.fit(&t.x, &t.y, &mut rng()).unwrap());
+                    (took, m.predict(&t.test).unwrap())
                 });
             }
             if split_rows.is_none() {
-                report(name, "neural_net", 1, &t.truth, || {
-                    let start = Instant::now();
-                    let m = MlpRegressor::new()
-                        .counts(t.kind == 1)
-                        .device(device)
-                        .fit(&t.x, &t.y, &mut rng())
-                        .unwrap();
-                    (start.elapsed().as_secs_f64(), m.predict(&t.test).unwrap())
+                report(name, "neural_net", (nets, device), &t.truth, || {
+                    let m = MlpRegressor::new().counts(t.kind == 1).device(device);
+                    let (took, m) = timed(|| m.fit(&t.x, &t.y, &mut rng()).unwrap());
+                    (took, m.predict(&t.test).unwrap())
                 });
             }
             continue;
@@ -297,11 +350,11 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
             ("boosted_trees_lines", true, false),
             ("boosted_trees_vector", false, true),
         ] {
-            if gpu && (lines || together) || together && t.kind == 2 {
+            // The processor alone grows trees of several outputs.
+            if together && (gpu || t.kind == 2) {
                 continue;
             }
-            report(name, model, repeats, &t.truth, || {
-                let start = Instant::now();
+            report(name, model, (repeats, device), &t.truth, || {
                 let mut m = GradientBoostingClassifier::new(100)
                     .max_depth(6)
                     .learning_rate(0.1)
@@ -313,38 +366,29 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
                 if let Some(rows) = split_rows {
                     m = m.split_rows(rows);
                 }
-                let m = m.fit(&t.x, &y, &mut rng()).unwrap();
-                let secs = start.elapsed().as_secs_f64();
-                (secs, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
+                let (took, m) = timed(|| m.fit(&t.x, &y, &mut rng()).unwrap());
+                (took, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
             });
         }
         if split_rows.is_some() {
             continue;
         }
-        report(name, "neural_net", 1, &t.truth, || {
-            let start = Instant::now();
+        report(name, "neural_net", (nets, device), &t.truth, || {
             let m = MlpClassifier::new().device(device);
-            let m = m.fit(&t.x, &y, &mut rng()).unwrap();
-            let secs = start.elapsed().as_secs_f64();
-            (secs, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
+            let (took, m) = timed(|| m.fit(&t.x, &y, &mut rng()).unwrap());
+            (took, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
         });
         if gpu || name == "rare_class" {
             continue;
         }
-        report(name, "random_forest", repeats, &t.truth, || {
-            let start = Instant::now();
-            let m = RandomForestClassifier::new(50)
-                .max_depth(12)
-                .fit(&t.x, &y, &mut rng())
-                .unwrap();
-            let secs = start.elapsed().as_secs_f64();
-            (secs, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
+        report(name, "random_forest", (repeats, device), &t.truth, || {
+            let m = RandomForestClassifier::new(50).max_depth(12);
+            let (took, m) = timed(|| m.fit(&t.x, &y, &mut rng()).unwrap());
+            (took, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
         });
-        report(name, "logistic", repeats, &t.truth, || {
-            let start = Instant::now();
-            let m = LogisticRegression::new().fit(&t.x, &y).unwrap();
-            let secs = start.elapsed().as_secs_f64();
-            (secs, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
+        report(name, "logistic", (repeats, device), &t.truth, || {
+            let (took, m) = timed(|| LogisticRegression::new().fit(&t.x, &y).unwrap());
+            (took, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
         });
     }
 }

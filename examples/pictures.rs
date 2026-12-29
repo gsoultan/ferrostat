@@ -1,10 +1,13 @@
 //! Trains a classifier of pictures on CIFAR-10, Fashion-MNIST or MNIST:
 //!
 //! `cargo run --release --example pictures -- DIR cifar|fashion|mnist [option=value]...`
+//!
+//! `warm=1` trains once more before the fit that is measured. With `FERROSTAT_CLOCK`
+//! in the environment it tells where a GPU's time went.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ferrostat::data::read_idx;
-use ferrostat::engine::Device;
+use ferrostat::engine::{device_clock, Device};
 use ferrostat::ml::{ConvClassifier, Pictures};
 use ferrostat::random::Rng;
 use std::time::Instant;
@@ -66,7 +69,7 @@ fn main() {
     let x = Pictures::new(&x, size).unwrap().planes();
     let tx = Pictures::new(&tx, size).unwrap().planes();
     let mut m = ConvClassifier::new().flips(data != "mnist");
-    let (mut seed, mut answers) = (1, None);
+    let (mut seed, mut answers, mut warm, mut on) = (1, None, false, Device::Cpu);
     for a in &args[2..] {
         let (k, v) = a.split_once('=').unwrap();
         m = match k {
@@ -76,7 +79,14 @@ fn main() {
             "rate" => m.learning_rate(v.parse().unwrap()),
             "smooth" => m.smoothing(v.parse().unwrap()),
             "flips" => m.flips(v == "1"),
-            "device" => m.device(device(v)),
+            "device" => {
+                on = device(v);
+                m.device(on)
+            }
+            "warm" => {
+                warm = v == "1";
+                m
+            }
             "answers" => {
                 answers = Some(device(v));
                 m
@@ -92,9 +102,18 @@ fn main() {
             _ => panic!("no option {k}"),
         };
     }
+    if warm {
+        m.fit(&x, &y, &mut Rng::seed_from_u64(seed)).unwrap();
+        if let Some(times) = device_clock(on) {
+            eprintln!("the fit before: {times}");
+        }
+    }
     let (t, before) = (Instant::now(), cost().0);
     let mut m = m.fit(&x, &y, &mut Rng::seed_from_u64(seed)).unwrap();
     let (took, used) = (t.elapsed().as_secs_f64(), cost().0 - before);
+    if let Some(times) = device_clock(on) {
+        eprintln!("the fit: {times}");
+    }
     if let Some(d) = answers {
         m = m.to_device(d).unwrap();
     }

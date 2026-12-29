@@ -7,9 +7,10 @@ of `ConvClassifier`, to compare with `examples/pictures.rs`.
 DIR holds `cifar-10-batches-bin/`, `fashion/` and `mnist/` as they are
 downloaded. The options are `epochs`, `batch`, `widths` (such as 32,64,128),
 `rate`, `flips`, `seed`, `type` (bfloat16, float16 or float32), `device` (cpu, or
-with PyTorch mps or cuda, which then move the pictures about too) and `inner`
-(whether PyTorch keeps colours innermost, which is faster on a processor, and so
-the default there). The network is airbench94
+with PyTorch mps or cuda, which then move the pictures about too), `inner`
+(whether PyTorch keeps colours innermost, which is faster on a processor and with
+CUDA, and so the default there) and `warm` (whether to train once more before the
+training that is measured, for the first on a GPU takes longer). The network is airbench94
 (https://github.com/KellerJordan/cifar10-airbench), but for a limit on how far a
 step moves the biases and the last weights, without which it doesn't learn
 MNIST. The line written is the accuracy, the seconds and processor seconds of the
@@ -120,18 +121,22 @@ def pytorch(x, y, o, rng):
     import torch
     import torch.nn.functional as F
 
-    device, cpu = torch.device(o.device), o.device == "cpu"
+    device, cpu, cuda = torch.device(o.device), o.device == "cpu", o.device == "cuda"
+    # It tries which of its ways to convolve is the fastest.
+    torch.backends.cudnn.benchmark = cuda
     there = lambda v: torch.as_tensor(v).to(device)
     scale = [there(v).view(1, -1, 1, 1) for v in scales(x)]
     mix, offset, head, layers = weights(x_scaled(x[:5000], *scales(x)), o, rng)
     learn = lambda v: torch.tensor(v, device=device, requires_grad=True)
     mix, offset, head = there(mix), learn(offset), learn(head)
     layers = [(learn(w), learn(b), there(0 * b), there(0 * b + 1)) for w, b in layers]
+    # NVIDIA's library doesn't normalize without a scale.
+    ones = [torch.ones_like(b) if cuda else None for _, b, _, _ in layers]
     kind = getattr(torch, o.type)
 
     def answer(p, training):
         p = (torch.as_tensor(p).float() - scale[0]) * scale[1]
-        if o.inner is True or o.inner is None and cpu:
+        if o.inner is True or o.inner is None and (cpu or cuda):
             p = p.contiguous(memory_format=torch.channels_last)
         with torch.autocast(device.type, kind, enabled=kind != torch.float32):
             v = F.gelu(F.conv2d(p, mix, offset))
@@ -140,7 +145,7 @@ def pytorch(x, y, o, rng):
                 if i % 2 == 0:
                     v = F.max_pool2d(v, 2)
                 # `momentum` is the share of the new.
-                v = F.gelu(F.batch_norm(v, mean, var, None, b, training, 0.6, 1e-5))
+                v = F.gelu(F.batch_norm(v, mean, var, ones[i], b, training, 0.6, 1e-5))
         return v.amax((2, 3)).float() @ head.T / head.shape[1]
 
     def turned(g):
@@ -288,11 +293,11 @@ class Options:
     def __init__(self, data, given):
         self.epochs, self.batch, self.widths, self.rate = 8.0, 1024, [64, 256, 256], 0.17
         self.flips, self.seed, self.type = data != "mnist", 1, "bfloat16"
-        self.device, self.inner = "cpu", None
+        self.device, self.inner, self.warm = "cpu", None, False
         for option in given:
             key, value = option.split("=")
             yes = lambda v: v == "1"
-            of = {"epochs": float, "rate": float, "type": str, "device": str, "flips": yes, "inner": yes}
+            of = {"epochs": float, "rate": float, "type": str, "device": str, "flips": yes, "inner": yes, "warm": yes}
             of = of.get(key, int)
             setattr(self, key, [int(v) for v in value.split(",")] if key == "widths" else of(value))
 
@@ -303,8 +308,11 @@ def main():
     o = Options(data, given)
     # The library's start isn't timed.
     __import__({"pytorch": "torch"}.get(library, library))
+    fit = lambda: globals()[library](x, y, o, np.random.default_rng(o.seed))
+    if o.warm:
+        fit()
     t, c = time.time(), time.process_time()
-    test = globals()[library](x, y, o, np.random.default_rng(o.seed))
+    test = fit()
     t, c = time.time() - t, time.process_time() - c
     start = time.time()
     # As it is and moved to either side, and all of that in a mirror.
