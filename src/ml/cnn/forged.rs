@@ -307,15 +307,15 @@ mod tests {
     fn devices_learn_as_the_cpu_does() {
         let mut rng = Rng::seed_from_u64(5);
         let cases = [
-            ([9, 8, 2], &[12, 20][..], false, false, 64),
-            ([16, 13, 3], &[40], true, true, 128),
-            ([5, 5, 1], &[8], false, true, 1000),
-            // Of 32 and 48 tiles.
-            ([16, 32, 3], &[16], false, true, 150),
-            ([24, 31, 3], &[12, 24], false, true, 128),
+            ([9, 8, 2], &[12, 20][..], false, false, 64, None),
+            ([16, 13, 3], &[40], true, true, 128, None),
+            ([5, 5, 1], &[8], false, true, 1000, None),
+            // Of 32 and 48 tiles, a shard at the points at a time.
+            ([16, 32, 3], &[16], false, true, 150, Some(0)),
+            ([24, 31, 3], &[12, 24], false, true, 128, Some(0)),
         ];
         let mut alike = BTreeMap::new();
-        for (size, widths, planes, bytes, lot) in cases {
+        for (size, widths, planes, bytes, lot, near) in cases {
             let (n, batch, classes) = (170, 150, 5);
             let each: usize = size.iter().product();
             let y: Vec<usize> = (0..n).map(|i| i * 7 % classes).collect();
@@ -376,7 +376,7 @@ mod tests {
             let want = t.net;
             let takes: Vec<Take> = views.iter().map(|v| seen(v.0, v.1)).collect();
             let plan = lesson.plan(&net, batch, steps);
-            for (name, half, pupil) in pupils(&plan, &give(&mut net.clone()), lot) {
+            for (name, half, pupil) in pupils(&plan, &give(&mut net.clone()), lot, near) {
                 let mut pupil = pupil.unwrap();
                 pupil.tell(&takes).unwrap();
                 for step in 0..steps {
@@ -447,7 +447,7 @@ mod tests {
                 offset: [0.0, 0.0076, 0.1],
             };
             for lot in [64, 128, 256, 512, 1024] {
-                for (name, _, pupil) in pupils(&plan, &give(&mut net.clone()), lot) {
+                for (name, _, pupil) in pupils(&plan, &give(&mut net.clone()), lot, None) {
                     let mut pupil = pupil.unwrap();
                     pupil.tell(&takes).unwrap();
                     // The first time is for the device to get going.
@@ -521,8 +521,8 @@ mod tests {
             head: [0.67, 0.0006, 0.5],
             offset: [0.053, 0.0076, 0.1],
         };
-        let all = pupils(&whole, &weights, 64);
-        let [some, more] = [(); 2].map(|()| pupils(&none, &weights, 64));
+        let all = pupils(&whole, &weights, 64, None);
+        let [some, more] = [(); 2].map(|()| pupils(&none, &weights, 64, None));
         for (((name, _, a), (_, _, b)), (_, _, c)) in all.into_iter().zip(some).zip(more) {
             let mut b = b.unwrap();
             assert!(b.bring(60, &pixels[..36 * 40], &y[..40]).is_err());
@@ -713,7 +713,7 @@ mod tests {
         };
         let steps = 2;
         let plan = lesson.plan(&net, n, steps);
-        for (name, _, pupil) in pupils(&plan, &give(&mut net.clone()), n) {
+        for (name, _, pupil) in pupils(&plan, &give(&mut net.clone()), n, None) {
             let mut pupil = pupil.unwrap();
             let all = |_| (0..n).map(|r| seen(r, View::default()));
             let takes: Vec<Take> = (0..steps).flat_map(all).collect();

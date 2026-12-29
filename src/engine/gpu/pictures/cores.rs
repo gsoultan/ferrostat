@@ -10,11 +10,15 @@
 //!
 //! What a pass adds up over a shard is kept as sums over blocks of sixteen tiles,
 //! which whoever needs a shard's adds up itself.
+//!
+//! Points take more room than maps, and their products read them again and again.
+//! So a layer goes over a lot in parts whose points the GPU's cache holds, and on
+//! the way back it works out again those of what goes in.
 
 use super::super::cores::step;
 use super::super::dialect::{Dialect, Ty, GROUP};
 use super::super::text::{bits, int, Text};
-use super::super::Driver;
+use super::super::{Driver, Mem};
 use super::{Layer, Plan, Pupil, Side, POINTS, SHARD};
 use crate::error::Result;
 
@@ -26,6 +30,9 @@ const WAVES: usize = GROUP / 32;
 const ROWS: usize = 16;
 /// The most tiles of a picture: a group puts them together.
 const MOST: usize = 64;
+/// The bytes of points at a time, about: half of what the cache of a GPU that is
+/// small for its kind holds.
+pub(super) const NEAR: usize = 24 << 20;
 
 /// The tiles of a picture with those that are there so that pictures and waves
 /// start together.
@@ -55,6 +62,30 @@ fn blocks(l: &Layer, pictures: usize) -> usize {
 /// The tiles of so many pictures, by whole blocks.
 pub(super) fn rows(l: &Layer, pictures: usize) -> usize {
     ROWS * blocks(l, pictures)
+}
+
+/// How many of a lot's pictures a layer takes at a time so that the points of so
+/// many channels take about `near` bytes.
+fn part(l: &Layer, channels: usize, lot: usize, near: usize) -> usize {
+    let mut n = lot;
+    while n > SHARD && 2 * POINTS * tiles(l) * channels * n > near {
+        n = n.div_ceil(2).next_multiple_of(SHARD);
+    }
+    n
+}
+
+/// The numbers that a lot has at the points at a time, about `near` bytes: of what
+/// comes out of a layer, on the way back, and of what goes in.
+pub(super) fn points(layers: &[Layer], lot: usize, near: usize, learns: bool) -> [usize; 2] {
+    let mut most = [0; 2];
+    for l in layers {
+        let of = |channels, n| POINTS * rows(l, n) * channels;
+        let n = part(l, l.inp + l.out, lot, near);
+        let ahead = of(l.inp, part(l, l.inp, lot, near));
+        let own = [of(l.out, n), of(l.inp, n)].map(|v| if learns { v } else { 0 });
+        most = [most[0].max(own[0]), most[1].max(own[1]).max(ahead)];
+    }
+    most
 }
 
 /// How many numbers there are of the sums by blocks: of maps, and of the slopes
@@ -189,7 +220,7 @@ const ENTER: &str = "
 	Lane t = lane_(int(tid));
 	int many = @inp / 16, wave = int(bid) * WAVES + t.wave, rb = wave / many, ib = wave % many;
 	if (rb >= @blocks) return;
-	int shard = rb * 16 / @tiles / SHARD, c = 16 * ib + 2 * t.l;
+	int block = @start + rb, shard = block * 16 / @tiles / SHARD, c = 16 * ib + 2 * t.l;
 	float* kept = o1 + 2 * uint((@ghost + shard) * @inp + c);
 	float by[4], shift[4], bias[4];
 	FULL EACH(i, 4) bias[i] = i2[c + own_(i)];
@@ -206,7 +237,7 @@ const ENTER: &str = "
 			FULL EACH(i, 4) v[i] = LD4(parts + 4 * (k * @inp + own_(i)));
 			FULL EACH(i, 4) join_(all[i], v[i]);
 		}
-		bool first = rb * 16 % (SHARD * @tiles) == 0 && t.g == 0;
+		bool first = block * 16 % (SHARD * @tiles) == 0 && t.g == 0;
 		FULL EACH(i, 4) {
 			float mean;
 			all[i].n = i == 0 ? all_(all[i].n) : all[0].n;
@@ -228,7 +259,7 @@ const ENTER: &str = "
 	uint* to = (uint*)o0 + uint(rb * many + ib) * (36 * 128) + 2 * t.own;
 	uint one[36];
 	EACH(f, 4) {
-		int row = 16 * rb + t.g + f % 2 * 8, pic = row / @tiles, q = row % @tiles;
+		int row = 16 * block + t.g + f % 2 * 8, pic = row / @tiles, q = row % @tiles;
 		int top = q / @across * 4 - 1, left = q % @across * 4 - 1;
 		bool live = pic < @lot && q < @each, high[6], wide[6];
 		uint down[6], right[6];
@@ -273,6 +304,7 @@ const AHEAD: &str = "
 	int many = @inp / 16, wide = @out / 8, across = (wide + 3) / 4;
 	int rb = int(bid) / across * 2 + t.wave / 4, nb = int(bid) % across * 4 + t.wave % 4;
 	if (rb >= @blocks || nb >= wide) return;
+	int block = @start + rb;
 	float z[36][4];
 	const uint* a = (const uint*)i0 + uint(rb * many) * (36 * 128) + 2 * t.own;
 	products_(a, (const uint*)i1 + uint(nb) * (36 * 64) + 2 * t.own, many, wide * (36 * 64), z);
@@ -307,7 +339,7 @@ const AHEAD: &str = "
 		said[e][q] = half2(v[0], v[1]);
 	}
 #if POOL
-	o1[(rb * wide + nb) * 32 + t.own] = code;
+	o1[(block * wide + nb) * 32 + t.own] = code;
 #endif
 	int c = 8 * nb + 2 * t.l;
 	uint half = uint(@out / 2);
@@ -315,7 +347,7 @@ const AHEAD: &str = "
 	floats2(__shfl_sync(0xffffffffu, said[0][0], t.l), one[0], one[1]);
 	FULL EACH(j, 2) s[j] = ss[j] = 0.0f;
 	FULL EACH(e, 2) {
-		int row = 16 * rb + t.g + 8 * e, pic = row / @tiles, q = row % @tiles;
+		int row = 16 * block + t.g + 8 * e, pic = row / @tiles, q = row % @tiles;
 		int y = q / @across * side, x = q % @across * side;
 		bool live = pic < @lot && q < @each;
 		uint* to = (uint*)o0 + (uint((pic * h + y) * w + x) * half + uint(c / 2));
@@ -339,7 +371,7 @@ const AHEAD: &str = "
 		m.v[1] = one[j];
 		m.v[2] = all_(s[j]);
 		m.v[3] = all_(ss[j]);
-		if (t.g == 0) *(Four*)(o2 + 4 * (rb * @out + c + j)) = m;
+		if (t.g == 0) *(Four*)(o2 + 4 * (block * @out + c + j)) = m;
 	}
 ";
 
@@ -456,7 +488,7 @@ const SPREAD: &str = "
 	Lane t = lane_(int(tid));
 	int many = @out / 16, wave = int(bid) * WAVES + t.wave, rb = wave / many, ob = wave % many;
 	if (rb >= @blocks) return;
-	int shard = rb * 16 / @tiles / SHARD, c = 16 * ob + 2 * t.l;
+	int block = @start + rb, shard = block * 16 / @tiles / SHARD, c = 16 * ob + 2 * t.l;
 #if POOL
 	const int side = 2;
 	int h = @h / 2, w = @w / 2;
@@ -481,7 +513,7 @@ const SPREAD: &str = "
 			along[i] += v[i].v[1];
 		}
 	}
-	bool first = rb * 16 % (SHARD * @tiles) == 0 && t.g == 0;
+	bool first = block * 16 % (SHARD * @tiles) == 0 && t.g == 0;
 	float share = 1.0f / float(least_(SHARD, @lot - shard * SHARD) * h * w);
 	FULL EACH(i, 4) {
 		all[i] = all_(all[i]);
@@ -496,14 +528,14 @@ const SPREAD: &str = "
 	uint* to = (uint*)o0 + uint(rb * many + ob) * (36 * 128) + 2 * t.own;
 	uint one[36];
 	EACH(f, 4) {
-		int row = 16 * rb + t.g + f % 2 * 8, pic = row / @tiles, q = row % @tiles;
+		int row = 16 * block + t.g + f % 2 * 8, pic = row / @tiles, q = row % @tiles;
 		int y = q / @across * side, x = q % @across * side;
 		// Pooling may leave nothing of the last tiles.
 		bool live = pic < @lot && q < @each && y < h && x < w, late = f > 1;
 		uint start = live ? uint((pic * h + y) * w + x) * half : 0u;
 		start += uint(c / 2 + f / 2 * 4);
 #if POOL
-		int code = i5[(rb * many + ob) * 64 + f / 2 * 32 + t.own] >> (f % 2 * 16);
+		int code = i5[(block * many + ob) * 64 + f / 2 * 32 + t.own] >> (f % 2 * 16);
 #endif
 		uint slopes[side * side], maps[side * side];
 		bool on[side * side];
@@ -560,7 +592,7 @@ const GATHER: &str = "
 	SHARED float held[GROUP * 32];
 	Lane t = lane_(int(tid));
 	int many = @inp / 16, wide = @out / 16, down = (many + 1) / 2, across = (wide + 1) / 2;
-	int cell = int(bid) * (WAVES / @parts) + t.wave / @parts, part = t.wave % @parts;
+	int cell = int(bid) * (WAVES / @shares) + t.wave / @shares, part = t.wave % @shares;
 	int u = cell % 36, ib = cell / 36 % down * 2, ob = cell / 36 / down * 2;
 	bool on = cell < 36 * down * across, two = ib + 1 < many, more = ob + 1 < wide;
 	float z[8][4];
@@ -569,7 +601,7 @@ const GATHER: &str = "
 		// Each thread has two channels of a block, and four times two tiles.
 		const int block = 36 * 128;
 		int own = u * 128 + t.g / 4 * 64 + 16 * t.l + t.g % 4 * 2;
-		int begin = @blocks * part / @parts, end = @blocks * (part + 1) / @parts;
+		int begin = @blocks * part / @shares, end = @blocks * (part + 1) / @shares;
 		const uint* from[4];
 		FULL EACH(i, 2) {
 			from[i] = (const uint*)i0 + uint(ib + (two ? i : 0)) * block + own;
@@ -596,11 +628,11 @@ const GATHER: &str = "
 			}
 		}
 	}
-	if (@parts > 1) {
+	if (@shares > 1) {
 		if (on && part > 0) FULL EACH(i, 8) FULL EACH(j, 4) held[tid * 32 + uint(4 * i + j)] = z[i][j];
 		SYNC;
 		if (on && part == 0)
-			for (int k = 1; k < @parts; k++)
+			for (int k = 1; k < @shares; k++)
 				FULL EACH(i, 8) FULL EACH(j, 4) z[i][j] += held[(tid + uint(32 * k)) * 32 + uint(4 * i + j)];
 	}
 	if (!on || part > 0) return;
@@ -630,6 +662,7 @@ const BACK: &str = "
 	Lane t = lane_(int(tid));
 	int many = @out / 16, wide = @inp / 8, across = (wide + @side - 1) / @side;
 	int own = t.wave / @side, rb = int(bid) / across * @high + own, nb = int(bid) % across * @side + t.wave % @side;
+	int block = @start + rb;
 	bool on = own < @high && rb < @blocks && nb < wide;
 	float z[36][4];
 	const uint* a = (const uint*)i0 + uint(on ? rb * many : 0) * (36 * 128) + 2 * t.own;
@@ -643,7 +676,7 @@ const BACK: &str = "
 	int q[2], pic[2], place[2], line = (t.wave % @side * 4 + t.l) * (16 * @high) + 16 * own + t.g;
 	bool live[2];
 	FULL EACH(e, 2) {
-		int row = 16 * rb + t.g + 8 * e;
+		int row = 16 * block + t.g + 8 * e;
 		pic[e] = row / @tiles;
 		q[e] = row % @tiles;
 		live[e] = on && pic[e] < @lot && q[e] < @each;
@@ -690,7 +723,7 @@ const BACK: &str = "
 		}
 	}
 	if (!on) return;
-	int c = 8 * nb + 2 * t.l, shard = rb * 16 / @tiles / SHARD;
+	int c = 8 * nb + 2 * t.l, shard = block * 16 / @tiles / SHARD;
 	uint half = uint(@inp / 2), at[2][16], maps[2][16];
 	bool in[2][16];
 	Two m[2];
@@ -726,7 +759,7 @@ const BACK: &str = "
 	}
 	FULL EACH(j, 2) {
 		float all = all_(s[j]), along = all_(ss[j]);
-		if (t.g == 0) put2(o1 + 2 * (rb * @inp + c + j), all, along);
+		if (t.g == 0) put2(o1 + 2 * (block * @inp + c + j), all, along);
 	}
 ";
 
@@ -792,9 +825,10 @@ pub(super) struct Kernels {
     spread: [u64; 2],
 }
 
-/// What kernels that go by tiles are told of them.
-const MAP: [&str; 8] = [
-    "lot", "h", "w", "ghost", "tiles", "each", "across", "blocks",
+/// What kernels that go by tiles are told of them, and which blocks of the lot's
+/// they take.
+const MAP: [&str; 9] = [
+    "lot", "h", "w", "ghost", "tiles", "each", "across", "start", "blocks",
 ];
 
 /// The kernels' sources in the order that [`Kernels::new`] has them in, for how
@@ -854,7 +888,7 @@ fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 11] {
             false,
             &[F],
             &[I, I],
-            &["inp", "out", "blocks", "parts", "add"],
+            &["inp", "out", "blocks", "shares", "add"],
             GATHER,
         ),
         make(
@@ -903,19 +937,71 @@ impl Kernels {
 /// How many blocks of sums a shard has, and the lot, for whoever adds them up.
 type Join = [usize; 2];
 
-/// What kernels are told of a layer's tiles, and then `more`.
-fn map(l: &Layer, lot: usize, ghost: usize, more: &[usize]) -> Vec<i32> {
-    let own = [
-        lot,
-        l.h,
-        l.w,
-        ghost,
-        tiles(l),
-        l.tiles(),
-        l.across(),
-        blocks(l, lot),
-    ];
-    own.iter().chain(more).map(|&v| int(v)).collect()
+/// The lot that goes through the network: which shard of the batch it starts with,
+/// and how many pictures it has.
+#[derive(Clone, Copy)]
+struct Lot {
+    ghost: usize,
+    all: usize,
+}
+
+/// Some of a lot's pictures for a layer: the first of their blocks, and how many.
+#[derive(Clone, Copy)]
+struct Part {
+    start: usize,
+    blocks: usize,
+}
+
+impl Lot {
+    /// The parts, of `n` pictures, that a layer takes one after another.
+    fn parts(self, l: &Layer, n: usize) -> impl Iterator<Item = Part> + '_ {
+        let of = move |from| Part {
+            start: blocks(l, from),
+            blocks: blocks(l, n.min(self.all - from)),
+        };
+        (0..self.all).step_by(n.max(1)).map(of)
+    }
+
+    /// What kernels are told of a layer's tiles, and then `more`.
+    fn map(self, l: &Layer, p: Part, more: &[usize]) -> Vec<i32> {
+        let own = [
+            self.all,
+            l.h,
+            l.w,
+            self.ghost,
+            tiles(l),
+            l.tiles(),
+            l.across(),
+            p.start,
+            p.blocks,
+        ];
+        own.iter().chain(more).map(|&v| int(v)).collect()
+    }
+}
+
+/// Works out the points of what goes into a layer from maps, how these are
+/// normalized, their biases, and sums. If there are blocks of those to `join` for a
+/// shard, it first adds up how.
+fn enter(
+    net: &Pupil,
+    k: &Kernels,
+    l: &Layer,
+    from: [&Mem; 4],
+    (lot, part): (Lot, Part),
+    [each, held]: Join,
+) -> Result<()> {
+    net.go(
+        k.enter,
+        part.blocks * (l.inp / ROWS) * 32,
+        &[
+            net.spare[1].device()?,
+            from[1].device()?,
+            from[0].device()?,
+            from[3].device()?,
+            from[2].device()?,
+        ],
+        &lot.map(l, part, &[l.inp, each, held]),
+    )
 }
 
 /// Takes `lot` pictures, the `first`th told and on, through the network, and if
@@ -942,38 +1028,31 @@ pub(super) fn ahead(
         ],
         &[lot, h, w, first, h * w * colours, down, across, deep].map(int),
     )?;
-    let sums = net.parts[0].device()?;
-    let mut from = [&net.first, &net.still, &net.zero];
+    let whole = Lot { ghost, all: lot };
+    // The sums of the layer before, and those of this one.
+    let [mut sums, mut next] = [&net.parts[0], &net.parts[1]];
+    let mut from = [&net.first, &net.still, &net.zero, sums];
     // Nothing is to add up for the first filters, nor for one that answers.
     let mut join: Join = [0; 2];
     for s in &net.layers {
         let l = &s.at;
-        let [each, held] = join;
-        net.go(
-            k.enter,
-            blocks(l, lot) * (l.inp / ROWS) * 32,
-            &[
-                s.points.device()?,
-                from[1].device()?,
-                from[0].device()?,
-                sums,
-                from[2].device()?,
-            ],
-            &map(l, lot, ghost, &[l.inp, each, held]),
-        )?;
-        net.go(
-            k.ahead[usize::from(l.pool)],
-            blocks(l, lot).div_ceil(2) * (l.out / 8).div_ceil(WAVES / 2) * GROUP,
-            &[
-                s.map.device()?,
-                s.places.device()?,
-                sums,
-                s.points.device()?,
-                s.ww.device()?,
-            ],
-            &map(l, lot, ghost, &[l.inp, l.out]),
-        )?;
-        from = [&s.map, &s.moments, &s.bias];
+        for p in whole.parts(l, part(l, l.inp, lot, net.near)) {
+            enter(net, k, l, from, (whole, p), join)?;
+            net.go(
+                k.ahead[usize::from(l.pool)],
+                p.blocks.div_ceil(2) * (l.out / 8).div_ceil(WAVES / 2) * GROUP,
+                &[
+                    s.map.device()?,
+                    s.places.device()?,
+                    next.device()?,
+                    net.spare[1].device()?,
+                    s.ww.device()?,
+                ],
+                &whole.map(l, p, &[l.inp, l.out]),
+            )?;
+        }
+        std::mem::swap(&mut sums, &mut next);
+        from = [&s.map, &s.moments, &s.bias, sums];
         if net.learns {
             join = [blocks(l, SHARD), blocks(l, lot)];
         }
@@ -1003,9 +1082,9 @@ pub(super) fn ahead(
             net.answers.device()?,
             net.delta[0].device()?,
             last.moments.device()?,
-            net.parts[1].device()?,
+            net.parts[2].device()?,
             last.map.device()?,
-            sums,
+            sums.device()?,
             last.bias.device()?,
             net.takes.device()?,
             net.labels.device()?,
@@ -1036,69 +1115,83 @@ pub(super) fn back(
     first: bool,
     offsets: bool,
 ) -> Result<()> {
-    let sums = net.parts[1].device()?;
-    let points = net.spare[0].device()?;
-    let [mut d, mut next] = [&net.delta[0], &net.delta[1]];
+    let whole = Lot { ghost, all: lot };
+    let [points, inputs] = [net.spare[0].device()?, net.spare[1].device()?];
+    // The slopes by this layer's maps with their sums, and by those before it.
+    let mut own = [&net.delta[0], &net.parts[2]];
+    let mut next = [&net.delta[1], &net.parts[3]];
     // The sums of the last maps' slopes lie by pictures.
     let mut join: Join = [SHARD, lot];
     for (i, s) in net.layers.iter().enumerate().rev() {
         let l = &s.at;
-        let n = blocks(l, lot);
-        net.go(
-            k.spread[usize::from(l.pool)],
-            n * (l.out / ROWS) * 32,
-            &[
-                points,
-                s.sums.device()?,
-                d.device()?,
-                s.map.device()?,
-                s.moments.device()?,
-                s.bias.device()?,
-                sums,
-                s.places.device()?,
-            ],
-            &map(l, lot, ghost, &[l.out, join[0], join[1]]),
-        )?;
-        let cells = POINTS * l.inp.div_ceil(2 * ROWS) * l.out.div_ceil(2 * ROWS);
-        let parts = parts(cells, n);
-        net.go(
-            k.gather,
-            cells.div_ceil(WAVES / parts) * GROUP,
-            &[s.gw.device()?, s.points.device()?, points],
-            &[l.inp, l.out, n, parts, usize::from(!first)].map(int),
-        )?;
-        if i == 0 && !offsets {
-            return Ok(());
-        }
         let from = match i.checked_sub(1).and_then(|i| net.layers.get(i)) {
             Some(s) => [&s.map, &s.moments, &s.bias],
             None => [&net.first, &net.still, &net.zero],
         };
-        // Pictures lie in a group as a whole.
-        let high = (tiles(l) / ROWS).max(2);
-        let side = WAVES / high;
-        net.go(
-            k.back,
-            n.div_ceil(high) * (l.inp / 8).div_ceil(side) * GROUP,
-            &[
-                next.device()?,
-                sums,
-                points,
-                s.wt.device()?,
-                from[0].device()?,
-                from[1].device()?,
-                from[2].device()?,
-            ],
-            &map(l, lot, ghost, &[l.inp, l.out, high, side]),
-        )?;
-        join = [blocks(l, SHARD), n];
-        std::mem::swap(&mut d, &mut next);
+        let n = part(l, l.inp + l.out, lot, net.near);
+        for (j, p) in whole.parts(l, n).enumerate() {
+            net.go(
+                k.spread[usize::from(l.pool)],
+                p.blocks * (l.out / ROWS) * 32,
+                &[
+                    points,
+                    s.sums.device()?,
+                    own[0].device()?,
+                    s.map.device()?,
+                    s.moments.device()?,
+                    s.bias.device()?,
+                    own[1].device()?,
+                    s.places.device()?,
+                ],
+                &whole.map(l, p, &[l.out, join[0], join[1]]),
+            )?;
+            // Those of the last layer are still there from the way ahead.
+            if i + 1 < net.layers.len() || p.blocks < blocks(l, lot) {
+                let [maps, moments, biases] = from;
+                let from = [maps, moments, biases, &net.parts[0]];
+                enter(net, k, l, from, (whole, p), [0; 2])?;
+            }
+            let cells = POINTS * l.inp.div_ceil(2 * ROWS) * l.out.div_ceil(2 * ROWS);
+            let shares = shares(cells, p.blocks);
+            let add = usize::from(!first || j > 0);
+            net.go(
+                k.gather,
+                cells.div_ceil(WAVES / shares) * GROUP,
+                &[s.gw.device()?, inputs, points],
+                &[l.inp, l.out, p.blocks, shares, add].map(int),
+            )?;
+            if i == 0 && !offsets {
+                continue;
+            }
+            // Pictures lie in a group as a whole.
+            let high = (tiles(l) / ROWS).max(2);
+            let side = WAVES / high;
+            net.go(
+                k.back,
+                p.blocks.div_ceil(high) * (l.inp / 8).div_ceil(side) * GROUP,
+                &[
+                    next[0].device()?,
+                    next[1].device()?,
+                    points,
+                    s.wt.device()?,
+                    from[0].device()?,
+                    from[1].device()?,
+                    from[2].device()?,
+                ],
+                &whole.map(l, p, &[l.inp, l.out, high, side]),
+            )?;
+        }
+        join = [blocks(l, SHARD), blocks(l, lot)];
+        std::mem::swap(&mut own, &mut next);
+    }
+    if !offsets {
+        return Ok(());
     }
     let deep = net.zero.words();
     net.go(
         k.join,
         lot.div_ceil(SHARD) * deep,
-        &[net.sums.device()?, sums],
+        &[net.sums.device()?, own[1].device()?],
         &[ghost, deep, join[0], join[1]].map(int),
     )
 }
@@ -1121,13 +1214,13 @@ pub(super) fn turn(net: &Pupil, k: &Kernels, s: &Side, rate: f32) -> Result<()> 
     )
 }
 
-/// Into how many parts the `blocks` are cut that so many waves would add up a
+/// Among how many waves the `blocks` are shared out that so many would add up a
 /// gradient over: enough for a GPU of a few hundred tensor cores to have work.
-fn parts(waves: usize, blocks: usize) -> usize {
+fn shares(waves: usize, blocks: usize) -> usize {
     const ENOUGH: usize = 512;
-    let mut parts = 1;
-    while parts < WAVES && waves * parts < ENOUGH && 2 * parts <= blocks {
-        parts *= 2;
+    let mut n = 1;
+    while n < WAVES && waves * n < ENOUGH && 2 * n <= blocks {
+        n *= 2;
     }
-    parts
+    n
 }

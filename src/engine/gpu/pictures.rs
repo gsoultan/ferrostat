@@ -854,7 +854,10 @@ pub(crate) struct Pupil {
     apart: [usize; 3],
     classes: usize,
     batch: usize,
+    /// How many pictures go through at a time, and for tensor cores about how many
+    /// bytes of their points.
     lot: usize,
+    near: usize,
     /// Whether it learns, or only answers.
     learns: bool,
     smooth: f32,
@@ -894,9 +897,9 @@ pub(crate) struct Pupil {
     /// turned.
     push: Mem,
     turned: [Mem; 2],
-    /// Sums over parts of a lot's channels: for tensor cores of maps, and of the
-    /// slopes by them.
-    parts: [Mem; 2],
+    /// Sums over parts of a lot's channels. For tensor cores two of maps, which
+    /// take turns, and two of the slopes by them.
+    parts: [Mem; 4],
     gram: [Mem; 3],
     errors: Mem,
 }
@@ -905,25 +908,17 @@ impl Pupil {
     /// Brings pictures and a network to a device.
     pub fn new(device: Device, plan: &Plan<'_>, start: &Weights) -> Result<Self> {
         let dev = opened(device)?;
-        Self::over(&dev, plan, start, lot_for(&*dev, plan))
+        let lot = lot_for(&*dev, plan);
+        Self::with(&dev, plan, start, [lot, cores::NEAR], true)
     }
 
-    /// The same, with about `lot` pictures at a time.
-    pub(super) fn over(
-        dev: &Arc<dyn Driver>,
-        plan: &Plan<'_>,
-        start: &Weights,
-        lot: usize,
-    ) -> Result<Self> {
-        Self::with(dev, plan, start, lot, true)
-    }
-
-    /// The same, or one that only answers.
+    /// The same, or one that only answers, with about `lot` pictures at a time and
+    /// `near` bytes of their points.
     fn with(
         dev: &Arc<dyn Driver>,
         plan: &Plan<'_>,
         start: &Weights,
-        lot: usize,
+        [lot, near]: [usize; 2],
         learns: bool,
     ) -> Result<Self> {
         let bad = |what| Err(StatError::InvalidParameter(what));
@@ -1032,7 +1027,7 @@ impl Pupil {
                 slow: zeros(own(at.out))?,
                 mean: with(&mean)?,
                 var: with(&var)?,
-                points: real(points(&at, at.inp))?,
+                points: real(if cores { 0 } else { points(&at, at.inp) })?,
                 map: real(lot * at.after() * at.out)?,
                 places: new((rows(&at) * at.out).div_ceil(4))?,
                 moments,
@@ -1046,19 +1041,20 @@ impl Pupil {
         let most = widest(&|l| l.out).max(deep);
         // Maps at the points that only one kernel after another needs.
         let spare = if cores {
-            [real(own(widest(&|l| points(l, l.out))))?, real(0)?]
+            let [slopes, inputs] = cores::points(&all, lot, near, learns);
+            [real(slopes)?, real(inputs)?]
         } else {
             let n = widest(&|l| points(l, l.inp.max(l.out)));
             [real(n)?, real(own(n))?]
         };
         let parts = if cores {
             let [maps, slopes] = cores::sums(&all, lot);
-            [new(maps)?, new(own(slopes))?]
+            [new(maps)?, new(maps)?, new(own(slopes))?, new(own(slopes))?]
         } else {
             let of =
                 |size: usize, c: usize| 2 * lot.div_ceil(SHARD) * (SHARD * size).div_ceil(PART) * c;
             let n = widest(&|l| of(l.after(), l.out)).max(of(h * w, patch));
-            [new(own(n))?, new(0)?]
+            [new(own(n))?, new(0)?, new(0)?, new(0)?]
         };
         let mut pixels = match plan.pixels {
             Pixels::Bytes(_) => new(held.div_ceil(4))?,
@@ -1086,6 +1082,7 @@ impl Pupil {
             classes: plan.classes,
             batch: plan.batch,
             lot,
+            near,
             learns,
             smooth: plan.smooth,
             pixels,
@@ -1633,7 +1630,7 @@ impl Seer {
             ..plan.clone()
         };
         Ok(Self {
-            net: Pupil::with(dev, &plan, start, lot, false)?,
+            net: Pupil::with(dev, &plan, start, [lot, cores::NEAR], false)?,
             ways,
             held: Mem::new(dev, ROOM * plan.classes)?,
             takes: Vec::new(),
@@ -1759,15 +1756,18 @@ pub(crate) fn seers(
         .collect()
 }
 
-/// The network on every device there is to test, with `lot` pictures at a time.
+/// The network on every device there is to test, with `lot` pictures at a time and
+/// about `near` bytes of their points, or as many as usual.
 #[cfg(test)]
 pub(crate) fn pupils(
     plan: &Plan<'_>,
     start: &Weights,
     lot: usize,
+    near: Option<usize>,
 ) -> Vec<(&'static str, bool, Result<Pupil>)> {
     let all = super::tests::devices().iter();
-    let over = |dev| Pupil::over(dev, plan, start, lot);
+    let near = near.unwrap_or(cores::NEAR);
+    let over = |dev| Pupil::with(dev, plan, start, [lot, near], true);
     all.map(|(name, dev)| (*name, over(dev)))
         .map(|(name, net)| (name, net.as_ref().is_ok_and(Pupil::short), net))
         .collect()
