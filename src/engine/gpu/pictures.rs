@@ -1002,6 +1002,8 @@ impl Pupil {
         };
         let zeros = |n: usize| with(&try_zeros(n)?);
         let ghosts = plan.batch.div_ceil(SHARD);
+        // Products on tensor cores may read on after the last block.
+        let more = if cores { cores::ROOM } else { 0 };
         let mut layers = Vec::with_capacity(all.len());
         for ((&at, l), w) in all.iter().zip(&plan.layers).zip(&start.layers) {
             let pairs = at.inp * at.out;
@@ -1018,8 +1020,8 @@ impl Pupil {
                 real: [l.inp, l.out],
                 w: with(&fit(&w[0], [l.inp, l.out], [at.inp, at.out])?)?,
                 first: zeros(own(TAPS * pairs))?,
-                ww: real(POINTS * pairs)?,
-                wt: real(if cores { POINTS * pairs } else { 0 })?,
+                ww: real(POINTS * pairs + more)?,
+                wt: real(if cores { POINTS * pairs + more } else { 0 })?,
                 gw: new(own(POINTS * pairs))?,
                 parts: new(pairs.div_ceil(GROUP))?,
                 long: zeros(1)?,
@@ -1041,8 +1043,8 @@ impl Pupil {
         let most = widest(&|l| l.out).max(deep);
         // Maps at the points that only one kernel after another needs.
         let spare = if cores {
-            let [slopes, inputs] = cores::points(&all, lot, near, learns);
-            [real(slopes)?, real(inputs)?]
+            let [outputs, inputs] = cores::points(&all, lot, near);
+            [real(outputs + more)?, real(inputs + more)?]
         } else {
             let n = widest(&|l| points(l, l.inp.max(l.out)));
             [real(n)?, real(own(n))?]

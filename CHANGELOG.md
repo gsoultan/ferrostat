@@ -14,9 +14,8 @@
 ## Unreleased: networks for pictures learn on tensor cores
 
 - NVIDIA's GPUs since Ampere take pictures through a network and back with products of
-  16-bit numbers on their tensor cores. A kernel has sixteen tiles whole, so that it
-  multiplies them at all points and turns them back into pixels before anything goes
-  to memory.
+  16-bit numbers on their tensor cores, as many pictures at a time as the GPU's cache
+  holds at the points of a layer.
 - With `FERROSTAT_CLOCK=each`, `engine::device_clock` also tells of the last launches
   one by one.
 

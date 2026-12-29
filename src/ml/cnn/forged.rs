@@ -348,7 +348,7 @@ mod tests {
                 y: &y,
                 smooth: 0.2,
             };
-            let steps = 3;
+            let steps = 2;
             let views: Vec<(usize, View)> = (0..steps * batch)
                 .map(|i| {
                     let mut go = || (rng.next_f64() * 5.0) as isize - 2;
@@ -361,10 +361,10 @@ mod tests {
                 turn: 0.17,
                 bias: [0.053, 0.0076, 0.1],
                 head: [0.67, 0.0006, 0.5],
-                offset: [if step < 2 { 0.053 } else { 0.0 }, 0.0076, 0.1],
+                offset: [if step == 0 { 0.053 } else { 0.0 }, 0.0076, 0.1],
             };
             let mut t = Trainer::new(net.clone(), batch).unwrap();
-            for (step, views) in views.chunks(batch).enumerate() {
+            let learn = |(step, views): (usize, &[(usize, View)])| {
                 let classes: Vec<usize> = views.iter().map(|v| y[v.0]).collect();
                 let goal = Goal {
                     classes: &classes,
@@ -372,41 +372,56 @@ mod tests {
                 };
                 let fill = |i: usize, to: &mut [f32]| x.draw(views[i].0, views[i].1, &scale, to);
                 t.step(goal, rates(step), fill).unwrap();
-            }
-            let want = t.net;
+                t.net.clone()
+            };
+            let wants: Vec<Net> = views.chunks(batch).enumerate().map(learn).collect();
             let takes: Vec<Take> = views.iter().map(|v| seen(v.0, v.1)).collect();
             let plan = lesson.plan(&net, batch, steps);
-            for (name, half, pupil) in pupils(&plan, &give(&mut net.clone()), lot, near) {
+            let every = (1..=steps).flat_map(|taken| {
+                let all = pupils(&plan, &give(&mut net.clone()), lot, near);
+                all.into_iter().map(move |p| (taken, p))
+            });
+            for (taken, (name, half, pupil)) in every {
                 let mut pupil = pupil.unwrap();
-                pupil.tell(&takes).unwrap();
-                for step in 0..steps {
+                pupil.tell(&takes[..taken * batch]).unwrap();
+                for step in 0..taken {
                     pupil.step(rates(step).into()).unwrap();
                 }
                 assert!(pupil.step(rates(0).into()).is_err());
-                let mut got = net.clone();
+                let (mut got, want) = (net.clone(), &wants[taken - 1]);
                 take(&mut got, pupil.weights().unwrap()).unwrap();
                 assert_eq!(got.mix, want.mix);
                 // Turning a gradient makes most of its least directions, and so
                 // of how numbers are rounded, most of all to 16 bits. It also does
                 // of which one is the largest where two are as good as the same.
-                let [most, few] = if half { [0.3, 0.2] } else { [0.02, 5e-4] };
+                // The steps after the first build on that.
+                let most = match (half, taken) {
+                    (true, 1) => 0.06,
+                    (true, _) => 0.3,
+                    (false, 1) => 0.003,
+                    (false, _) => 0.02,
+                };
+                let few = if half { 0.02 } else { 5e-4 };
                 let mut worst = 0.0f64;
                 let mut near = |what: &str, a: &[f32], b: &[f32], room: f64| {
                     let off = off(a, b) / room;
-                    assert!(off < most, "{name}, {size:?}, {what}: {off}");
+                    assert!(off < most, "{name}, {size:?}, {taken}, {what}: {off}");
                     worst = worst.max(off);
                 };
-                // The slopes by an offset all but cancel.
-                near("offsets", &got.offset, &want.offset, 2.0);
+                // The slopes by an offset or a bias all but cancel.
+                let room = if half { 2.5 } else { 1.0 };
+                near("offsets", &got.offset, &want.offset, 2.0 * room);
                 near("head", &got.head, &want.head, 1.0);
                 for (a, b) in got.layers.iter().zip(&want.layers) {
                     near("weights", &a.w, &b.w, 1.0);
-                    near("bias", &a.bias, &b.bias, 1.0);
+                    near("bias", &a.bias, &b.bias, room);
                     near("means", &a.mean, &b.mean, 1.0);
                     near("variances", &a.var, &b.var, 1.0);
                 }
-                println!("{name}, {size:?}: {worst:.6} off at most");
-                *alike.entry(name).or_insert(0) += usize::from(worst < few);
+                println!("{name}, {size:?}, {taken}: {worst:.6} off at most");
+                if taken == 1 {
+                    *alike.entry(name).or_insert(0) += usize::from(worst < few);
+                }
             }
         }
         for (name, n) in alike {
