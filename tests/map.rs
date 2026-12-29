@@ -11,13 +11,14 @@ fn file(name: &str, b: &[u8]) -> std::path::PathBuf {
     p
 }
 
-fn both(name: &str, b: &[u8]) -> [Map; 3] {
+fn both(name: &str, b: &[u8]) -> [Map; 4] {
     let p = file(name, b);
     // SAFETY: nobody writes to the file, which only this test knows.
     let m = [
         unsafe { Map::open(&p) }.unwrap(),
         Map::read(&p).unwrap(),
         Map::from_bytes(b).unwrap(),
+        Map::keep(b.to_vec()),
     ];
     // Unlinked, the pages stay.
     #[cfg(unix)]
@@ -127,4 +128,32 @@ fn a_released_mapping_is_unmapped() {
         g.release(k).unwrap();
     }
     assert_eq!(g.plans_made(), 1);
+}
+
+#[test]
+fn what_is_kept_is_neither_copied_nor_dropped_too_soon() {
+    let owner: std::sync::Arc<[u8]> = vec![7u8; 100].into();
+    let m = Map::keep(std::sync::Arc::clone(&owner));
+    let other = m.clone();
+    drop(m);
+    assert_eq!(other.bytes().as_ptr(), owner.as_ptr());
+    assert_eq!(std::sync::Arc::strong_count(&owner), 2);
+    drop(other);
+    assert_eq!(std::sync::Arc::strong_count(&owner), 1);
+
+    // Weights that don't start where floats may are copied.
+    struct Later(Vec<u8>);
+    impl AsRef<[u8]> for Later {
+        fn as_ref(&self) -> &[u8] {
+            &self.0[1..]
+        }
+    }
+    let v: Vec<f32> = (0..50u16).map(f32::from).collect();
+    let mut b = vec![0u8];
+    b.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+    let mut g = Engine::new();
+    let x = g
+        .mapped(&Map::keep(Later(b)), 0, DType::F32, &[50])
+        .unwrap();
+    assert_eq!(g.read(x).unwrap(), v);
 }

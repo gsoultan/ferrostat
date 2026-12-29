@@ -298,13 +298,13 @@ impl Bins {
 }
 
 /// Values binned side by side.
-const SIDE: usize = 32;
+pub(super) const SIDE: usize = 32;
 
 /// The bins of some values: for each the number of cuts below it, in a table
 /// filled up with +∞, by eight halvings without a branch to guess, each of
 /// them taken for all the values at once.
 #[inline(always)]
-fn place(cuts: &[f64; 256], v: &[f64; SIDE]) -> [u32; SIDE] {
+pub(super) fn place(cuts: &[f64; 256], v: &[f64; SIDE]) -> [u32; SIDE] {
     let mut at = [0u32; SIDE];
     for half in [128u32, 64, 32, 16, 8, 4, 2, 1] {
         for (at, v) in at.iter_mut().zip(v) {
@@ -355,6 +355,25 @@ fn feature_cuts(x: &Matrix, f: usize, max_bins: usize) -> Vec<f64> {
         }
     }
     cuts
+}
+
+/// The cuts between the `sorted` values for at most `most` bins of as many
+/// values each, or one bin a value, in a table filled up with +∞.
+pub(super) fn cuts_of(sorted: &mut [f64], most: usize) -> [f64; 256] {
+    let mut table = [f64::INFINITY; 256];
+    let mut many = 0;
+    for i in 0..sorted.len() {
+        if many == 0 || sorted[many - 1] != sorted[i] {
+            sorted[many] = sorted[i];
+            many += 1;
+        }
+    }
+    let bins = many.min(most).min(256);
+    for (q, cut) in table.iter_mut().enumerate().take(bins.max(1) - 1) {
+        let at = (q + 1) * many / bins;
+        *cut = midpoint(sorted[at - 1], sorted[at]);
+    }
+    table
 }
 
 /// [`feature_cuts`], each cut moved to where the targets `y` jump.

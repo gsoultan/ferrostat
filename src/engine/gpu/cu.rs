@@ -229,6 +229,7 @@ impl Cu {
         let dialect = Dialect {
             lang: Lang::Cuda,
             wave: 32,
+            half: false,
         };
         let blas = Library::open("FERROSTAT_CUBLAS", &[c"libcublas.so.12", c"libcublas.so"]);
         Self::with(rt, rtc, enter, stream, blas, &options, dialect)
@@ -275,6 +276,7 @@ impl Cu {
         let dialect = Dialect {
             lang: Lang::Hip,
             wave: usize::try_from(wave).unwrap_or(0),
+            half: false,
         };
         if !matches!(dialect.wave, 32 | 64) {
             return Err(missing("the ROCm device has unknown wavefronts"));
@@ -323,10 +325,15 @@ impl Cu {
         })
     }
 
-    /// The same device, told that it takes Metal's language.
+    /// The same device, told that it takes Metal's language, with numbers of
+    /// 16 bits or without.
     #[cfg(test)]
-    pub(super) fn in_metal(mut self) -> Self {
-        (self.dialect.lang, self.dialect.wave) = (Lang::Metal, 0);
+    pub(super) fn in_metal(mut self, half: bool) -> Self {
+        self.dialect = Dialect {
+            lang: Lang::Metal,
+            wave: 0,
+            half,
+        };
         self.blas = None;
         self
     }
@@ -550,8 +557,8 @@ impl Driver for Cu {
         })
     }
 
-    fn library(&self, _: &Gemm) -> bool {
-        self.blas.is_some()
+    fn library(&self, g: &Gemm) -> bool {
+        self.blas.is_some() && g.half == [false; 3]
     }
 
     unsafe fn product(&self, g: &Gemm, bufs: [u64; 3]) -> Result<()> {
@@ -568,7 +575,7 @@ impl Driver for Cu {
         };
         let place = |b: u64, m: &Matrix| b + 4 * m.offset as u64;
         let stride = |v: usize| i64::try_from(v).map_err(|_| FAILED);
-        let (one, zero) = (1.0f32, 0.0f32);
+        let (one, keep) = (1.0f32, f32::from(u8::from(g.add)));
         let _one = self.products.lock().unwrap_or_else(PoisonError::into_inner);
         // The library's matrices are column by column, which are ours
         // transposed: cᵀ = bᵀ·aᵀ.
@@ -588,7 +595,7 @@ impl Driver for Cu {
                 place(bufs[1], &g.a),
                 int(g.a.ld)?,
                 stride(g.a.stride)?,
-                &raw const zero,
+                &raw const keep,
                 bufs[0],
                 int(g.n)?,
                 stride(g.m * g.n)?,

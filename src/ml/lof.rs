@@ -163,6 +163,11 @@ impl FittedLof {
         self.nof.iter().map(|&v| v < self.offset).collect()
     }
 
+    /// How far each training row is from the farthest of its neighbours.
+    pub fn k_distances(&self) -> &[f64] {
+        &self.kdist
+    }
+
     /// The local reachability density of each training row.
     pub fn local_reachability_density(&self) -> &[f64] {
         &self.lrd

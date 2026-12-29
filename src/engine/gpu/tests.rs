@@ -66,7 +66,11 @@ fn fake(all: &mut Devices) {
     }
     all.push(("CUDA without cuBLAS", Arc::new(Cu::cuda(1).unwrap())));
     all.push(("ROCm, waves of 32", Arc::new(Cu::rocm(1).unwrap())));
-    all.push(("Metal", Arc::new(Cu::cuda(0).unwrap().in_metal())));
+    all.push(("Metal", Arc::new(Cu::cuda(0).unwrap().in_metal(true))));
+    all.push((
+        "Metal without tensors",
+        Arc::new(Cu::cuda(0).unwrap().in_metal(false)),
+    ));
     std::fs::remove_file(lib).unwrap();
 }
 

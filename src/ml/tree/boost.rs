@@ -13,10 +13,11 @@ use crate::engine::Device;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{
-    argmax, check_finite, check_len, check_out, count_classes, par, softmax_in_place, try_vec,
+    argmax, check_finite, check_len, check_out, classes_of, par, softmax_in_place, try_vec,
     Predict, PredictProba,
 };
 use crate::random::Rng;
+use crate::watch::{Here, Steps};
 use looma::prelude::*;
 
 /// The loss a [`GradientBoostingRegressor`] minimizes.
@@ -628,7 +629,10 @@ macro_rules! boost_setters {
             self
         }
 
-        /// The least total Hessian a child may have (default 1).
+        /// The least total Hessian a child may have (default 1). That of a
+        /// row is 1 for squared error, so 5 leaves no leaf fewer than 5 rows;
+        /// for classes it is a quarter at most, so 1 leaves none fewer than 4
+        /// and 1.25 none fewer than 5.
         pub fn min_child_weight(mut self, w: f64) -> Self {
             self.params.min_child_weight = w;
             self
@@ -1506,11 +1510,12 @@ fn try_out(
             .map(|(f, &y)| obj.loss(f, y))
             .sum())
     };
+    let here = Here::now();
     let mut parts: [Result<f64>; 8] = [const { Ok(0.0) }; 8];
     parts[..plans.len() * ways]
         .par_iter_mut()
         .enumerate()
-        .for_each(|(i, part)| *part = loss(plans[i / ways], i % ways));
+        .for_each(|(i, part)| *part = here.run(|| loss(plans[i / ways], i % ways)));
     let mut losses = [0.0; 4];
     for (i, part) in parts.into_iter().take(plans.len() * ways).enumerate() {
         // Half of the rows may be too few, or all of one class.
@@ -1523,6 +1528,22 @@ fn try_out(
 type Validation<'a> = Option<(&'a Matrix, &'a [f64])>;
 
 fn boost(
+    params: &BoostParams,
+    obj: Obj,
+    x: &Matrix,
+    y: &[f64],
+    val: Validation<'_>,
+    rng: &mut Rng,
+    shared: Shared<'_>,
+) -> Result<Booster> {
+    let steps = Steps::new(params.n_rounds);
+    boost_in(&steps, params, obj, x, y, val, rng, shared)
+}
+
+/// [`boost`], each round a step of `steps`.
+#[allow(clippy::too_many_arguments)]
+fn boost_in(
+    steps: &Steps,
     params: &BoostParams,
     obj: Obj,
     x: &Matrix,
@@ -1821,6 +1842,7 @@ fn boost(
         }
     }
     for round in 0..params.n_rounds {
+        steps.agree(shared)?;
         if round == handed {
             let start = match &rounds {
                 Some(r) => r.scores(device.from)?,
@@ -1839,9 +1861,12 @@ fn boost(
                 params.n_rounds - round,
                 watch.is_some(),
                 &mut importance,
-                |later, trees| match &mut watch {
-                    Some(w) => w.stops(round + later, trees, false, obj, shared),
-                    None => Ok(false),
+                |later, trees| {
+                    steps.reach(round + later + 1)?;
+                    match &mut watch {
+                        Some(w) => w.stops(round + later, trees, false, obj, shared),
+                        None => Ok(false),
+                    }
                 },
             )?;
             let Some(mut grown) = grown else {
@@ -1850,7 +1875,7 @@ fn boost(
                     device: Device::Cpu,
                     ..params.clone()
                 };
-                return boost(&params, obj, x, y, given, rng, shared);
+                return boost_in(steps, &params, obj, x, y, given, rng, shared);
             };
             trees
                 .try_reserve(grown.len())
@@ -2122,6 +2147,7 @@ fn boost(
             .try_reserve(round_trees.len())
             .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
         trees.append(&mut round_trees);
+        steps.tell(round + 1);
         if stop {
             break;
         }
@@ -2432,18 +2458,7 @@ impl GradientBoostingClassifier {
     }
 
     fn prepare(&self, y: &[usize]) -> Result<(Obj, Vec<f64>)> {
-        let k = match self.n_classes {
-            Some(k) => {
-                let top = y.iter().copied().max().ok_or(StatError::EmptyInput)?;
-                if k < 2 || top >= k {
-                    return Err(StatError::InvalidParameter(
-                        "n_classes must be at least 2 and above every label",
-                    ));
-                }
-                k
-            }
-            None => count_classes(y)?,
-        };
+        let k = classes_of(y, self.n_classes)?;
         self.prepare_k(k, y)
     }
 

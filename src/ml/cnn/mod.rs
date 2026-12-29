@@ -1,6 +1,7 @@
 //! Convolutional networks for pictures: [`ConvClassifier`].
 
 mod direct;
+mod forged;
 mod net;
 mod saved;
 mod tiled;
@@ -9,8 +10,11 @@ mod wino;
 use std::sync::Mutex;
 
 use super::{check_len, try_vec};
+use crate::engine::Device;
 use crate::error::{Result, StatError};
 use crate::random::Rng;
+use crate::watch::Steps;
+use forged::{Away, Lesson};
 use looma::prelude::*;
 use net::{with_work, Goal, Net, Plan, Rates, Trainer, Work, SHARD};
 
@@ -86,17 +90,22 @@ impl<'a> Pictures<'a> {
         self.len() == 0
     }
 
+    /// The distances between rows, columns and colours.
+    fn apart(&self) -> [usize; 3] {
+        let [h, w, c] = self.size;
+        if self.planes {
+            [w, 1, h * w]
+        } else {
+            [w * c, c, 1]
+        }
+    }
+
     /// Writes picture `i`, `[row, column, colour]`, as seen by `view`, its
     /// colours scaled.
     fn draw(&self, i: usize, view: View, scale: &[[f32; 2]], to: &mut [f32]) {
         let [h, w, c] = self.size;
         let base = i * h * w * c;
-        // The distances between rows, columns and colours.
-        let [down, across, deep] = if self.planes {
-            [w, 1, h * w]
-        } else {
-            [w * c, c, 1]
-        };
+        let [down, across, deep] = self.apart();
         let rows = to.chunks_exact_mut(w * c).enumerate();
         for (r, to) in rows {
             let r = mirrored(r.cast_signed() + view.down, h);
@@ -220,6 +229,8 @@ pub struct ConvClassifier {
     moves: bool,
     rate: f64,
     smooth: f64,
+    device: Device,
+    classes: Option<usize>,
 }
 
 impl Default for ConvClassifier {
@@ -240,6 +251,8 @@ impl ConvClassifier {
             moves: true,
             rate: 0.17,
             smooth: 0.2,
+            device: Device::Cpu,
+            classes: None,
         }
     }
 
@@ -313,6 +326,27 @@ impl ConvClassifier {
         self
     }
 
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.classes = Some(k);
+        self
+    }
+
+    /// Where the network learns (default [`Device::Cpu`]).
+    ///
+    /// A GPU takes pictures of up to 64 pixels a side, which must fit in its
+    /// memory. The network is not the same as the processor's, for a GPU rounds
+    /// differently, and that of a Mac computes with numbers of 16 bits; it errs
+    /// about as often. The GPU works out the trained network's answers too,
+    /// unless [told otherwise](FittedConvClassifier::to_device). A GPU that the
+    /// system does not have is an error.
+    pub fn device(mut self, device: Device) -> Self {
+        self.device = device;
+        self
+    }
+
     /// The widths for pictures whose shorter side is `side`, if the settings
     /// make sense.
     fn check(&self, side: usize) -> Result<Vec<usize>> {
@@ -351,6 +385,8 @@ impl ConvClassifier {
     ///
     /// [`StatError::InvalidParameter`] for settings out of their range, pixels
     /// that are no numbers, or pictures too small for the blocks;
+    /// [`StatError::Unsupported`] for a [`device`](Self::device) that isn't there
+    /// or doesn't take the pictures;
     /// [`StatError::DimensionMismatch`] if `y` is not as long as `x`;
     /// [`StatError::EmptyInput`] without pictures.
     pub fn fit(
@@ -364,10 +400,11 @@ impl ConvClassifier {
         if n == 0 {
             return Err(StatError::EmptyInput);
         }
-        let classes = super::count_classes(y)?;
+        let classes = super::classes_of(y, self.classes)?;
         let [h, w, _] = x.size;
         let side = h.min(w);
         let widths = self.check(side)?;
+        self.device.check()?;
         let shift = self.shift.unwrap_or(2).min(side - 1).cast_signed();
         let scale = x.scale()?;
         let lots = (n / (16 * SHARD)).clamp(1, 16);
@@ -378,7 +415,7 @@ impl ConvClassifier {
         let steps = n / batch;
         let total = (epochs * steps as f64).ceil() as usize;
         let early = (epochs.min(3.0) * steps as f64).ceil() as usize;
-        let mut order = rng.permutation(n);
+        let order = rng.permutation(n);
         let plan = Plan::new(x.size, &widths, classes);
         let seed = rng.next_u64();
         let net = Net::new(
@@ -387,45 +424,64 @@ impl ConvClassifier {
             |i, to| x.draw(order[i], View::default(), &scale, to),
             rng,
         )?;
-        let mut t = Trainer::new(net, batch)?;
-        let mut goals = try_vec(batch, 0usize)?;
         let decay = DECAY * batch as f64;
-        for step in 0..total {
-            let (epoch, at) = (step / steps, step % steps);
-            if at == 0 {
-                rng.shuffle(&mut order);
-            }
-            let rows = &order[at * batch..(at + 1) * batch];
-            goals.iter_mut().zip(rows).for_each(|(g, &r)| *g = y[r]);
+        let rates = |step: usize| {
             let left = 1.0 - step as f64 / total as f64;
             let first = (1.0 - step as f64 / early as f64).max(0.0);
             let of = |[rate, most]: [f64; 2], left: f64| {
                 [rate * left, decay / rate, most].map(|v| v as f32)
             };
-            let rates = Rates {
+            Rates {
                 turn: (self.rate * left) as f32,
                 bias: of(BIAS, left),
                 head: of(HEAD, left),
                 offset: of(BIAS, first),
-            };
-            let goal = Goal {
-                classes: &goals,
-                smooth: self.smooth as f32,
-            };
-            t.step(goal, rates, |i, to| {
-                let r = rows[i];
-                let own = Rng::stream(seed, r as u64).next_u64();
-                let mut now = Rng::stream(seed ^ (epoch as u64 + 1) << 32, r as u64);
-                let mut go = || now.next_u64() as usize % (2 * shift.unsigned_abs() + 1);
-                let view = View {
-                    flip: self.flips && (own & 1 == 1) != (epoch % 2 == 1),
-                    down: go().cast_signed() - shift,
-                    right: go().cast_signed() - shift,
+            }
+        };
+        let seen = |step: usize, r: usize| {
+            let epoch = step / steps;
+            let own = Rng::stream(seed, r as u64).next_u64();
+            let mut now = Rng::stream(seed ^ (epoch as u64 + 1) << 32, r as u64);
+            let mut go = || now.next_u64() as usize % (2 * shift.unsigned_abs() + 1);
+            View {
+                flip: self.flips && (own & 1 == 1) != (epoch % 2 == 1),
+                down: go().cast_signed() - shift,
+                right: go().cast_signed() - shift,
+            }
+        };
+        let mut course = Course { order, batch };
+        let watched = Steps::new(total);
+        let smooth = self.smooth as f32;
+        let mut net = if self.device == Device::Cpu {
+            let mut t = Trainer::new(net, batch)?;
+            let mut goals = try_vec(batch, 0usize)?;
+            for step in 0..total {
+                let rows = course.rows(step, rng);
+                goals.iter_mut().zip(rows).for_each(|(g, &r)| *g = y[r]);
+                let goal = Goal {
+                    classes: &goals,
+                    smooth,
                 };
-                x.draw(r, view, &scale, to);
-            })?;
-        }
-        let mut net = t.net;
+                let draw = |i: usize, to: &mut [f32]| {
+                    x.draw(rows[i], seen(step, rows[i]), &scale, to);
+                };
+                t.step(goal, rates(step), draw)?;
+                watched.add(1)?;
+            }
+            t.net
+        } else {
+            let lesson = Lesson {
+                x,
+                scale: &scale,
+                y,
+                smooth,
+            };
+            lesson.learn(self.device, net, batch, total, &watched, |step, takes| {
+                let rows = course.rows(step, rng);
+                takes.extend(rows.iter().map(|&r| forged::seen(r, seen(step, r))));
+                rates(step)
+            })?
+        };
         net.settle()?;
         let works = (0..looma::current_num_threads())
             .map(|_| Work::new(&net.plan, false))
@@ -435,8 +491,27 @@ impl ConvClassifier {
             scale,
             flips: self.flips,
             moves: self.moves && shift > 0,
+            device: self.device,
+            away: Mutex::default(),
             works: Mutex::new(works),
         })
+    }
+}
+
+/// The order in which pictures are seen, new for each epoch.
+struct Course {
+    order: Vec<usize>,
+    batch: usize,
+}
+
+impl Course {
+    /// The pictures of a step, which must be asked for one after another.
+    fn rows(&mut self, step: usize, rng: &mut Rng) -> &[usize] {
+        let at = step % (self.order.len() / self.batch);
+        if at == 0 {
+            rng.shuffle(&mut self.order);
+        }
+        &self.order[at * self.batch..(at + 1) * self.batch]
     }
 }
 
@@ -449,6 +524,9 @@ pub struct FittedConvClassifier {
     scale: Vec<[f32; 2]>,
     flips: bool,
     moves: bool,
+    device: Device,
+    /// The network where `device` is a GPU, once it was asked.
+    away: Mutex<Option<Away>>,
     works: Mutex<Vec<Work>>,
 }
 
@@ -457,6 +535,7 @@ impl Clone for FittedConvClassifier {
         Self {
             net: self.net.clone(),
             scale: self.scale.clone(),
+            away: Mutex::default(),
             works: Mutex::new(Vec::new()),
             ..*self
         }
@@ -493,6 +572,24 @@ impl FittedConvClassifier {
         layers.sum::<usize>() + n.offset.len() + n.head.len()
     }
 
+    /// The same network, but its answers are worked out by `device`: at first
+    /// that which trained it, and the processor once it was read from a file.
+    ///
+    /// A GPU has more to give the more pictures it is asked for at a time; it
+    /// keeps the network in its memory from the first answer on, and has one
+    /// thread wait for the other. Its answers differ from the processor's by
+    /// what is rounded.
+    ///
+    /// # Errors
+    ///
+    /// [`StatError::Unsupported`] for a GPU that the system doesn't have.
+    pub fn to_device(mut self, device: Device) -> Result<Self> {
+        device.check()?;
+        self.device = device;
+        self.away = Mutex::default();
+        Ok(self)
+    }
+
     /// Writes the probability of each class for each picture, picture by
     /// picture.
     ///
@@ -500,13 +597,19 @@ impl FittedConvClassifier {
     ///
     /// [`StatError::InvalidParameter`] if the pictures are of another size than
     /// those it was trained on, and [`StatError::DimensionMismatch`] if `out`
-    /// doesn't have a place for each class of each picture.
+    /// doesn't have a place for each class of each picture. A GPU may also be
+    /// out of memory, and takes no pictures of more than 64 pixels a side.
     pub fn predict_proba_into(&self, x: &Pictures<'_>, out: &mut [f32]) -> Result<()> {
         let (p, k) = (&self.net.plan, self.n_classes());
         if x.size != [p.h, p.w, p.channels] {
             return Err(StatError::InvalidParameter("pictures of another size"));
         }
         check_len(x.len() * k, out.len())?;
+        if self.device != Device::Cpu {
+            self.answer_afar(x, out)?;
+            out.par_chunks_exact_mut(k).for_each(softmax);
+            return Ok(());
+        }
         let done = Mutex::new(Ok(()));
         out.par_chunks_mut(SHARD * k)
             .enumerate()

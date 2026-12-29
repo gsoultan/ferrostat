@@ -27,6 +27,8 @@ pub struct Map(Arc<Kind>);
 enum Kind {
     /// The bytes in memory order, padded to whole words, and their number.
     Own(Vec<f32>, usize),
+    /// Bytes that something else keeps.
+    Kept(Box<dyn AsRef<[u8]> + Send + Sync>),
     #[cfg(any(unix, windows))]
     Pages(sys::Pages),
 }
@@ -128,6 +130,24 @@ impl Map {
         Ok(Self(Arc::new(Kind::Own(v, b.len()))))
     }
 
+    /// The bytes that `owner` keeps, such as an `Arc<Vec<u8>>` or a mapping
+    /// of the caller's own, without a copy. `owner` lives as long as the map
+    /// and its clones. Weights are read where they lie if the bytes start at
+    /// a multiple of 4, as those of a mapping do.
+    ///
+    /// ```
+    /// use ferrostat::map::Map;
+    /// use std::sync::Arc;
+    ///
+    /// let file: Arc<[u8]> = Arc::from(*b"a file");
+    /// let m = Map::keep(file.clone());
+    /// assert_eq!(m.bytes().as_ptr(), file.as_ptr());
+    /// ```
+    #[must_use]
+    pub fn keep(owner: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(Kind::Kept(Box::new(owner))))
+    }
+
     /// The bytes of `v`, as they lie in memory.
     pub(crate) fn from_words(v: Vec<f32>) -> Self {
         let n = v.len() * 4;
@@ -139,6 +159,7 @@ impl Map {
     pub fn len(&self) -> usize {
         match &*self.0 {
             Kind::Own(_, n) => *n,
+            Kind::Kept(b) => (**b).as_ref().len(),
             #[cfg(any(unix, windows))]
             Kind::Pages(p) => p.bytes().len(),
         }
@@ -158,6 +179,7 @@ impl Map {
                 let b = bytes_of(v);
                 &b[..(*n).min(b.len())]
             }
+            Kind::Kept(b) => (**b).as_ref(),
             #[cfg(any(unix, windows))]
             Kind::Pages(p) => p.bytes(),
         }

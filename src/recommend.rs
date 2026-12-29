@@ -24,6 +24,7 @@ use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{par, try_vec};
 use crate::random::Rng;
+use crate::watch::Steps;
 
 /// Alternating least squares matrix factorization.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -134,9 +135,13 @@ impl Als {
         item_f.as_mut_slice().iter_mut().for_each(|v| *v *= 0.01);
         user_f.as_mut_slice().iter_mut().for_each(|v| *v *= 0.01);
         let mut gram = try_vec(k * k, 0.0)?;
+        let steps = Steps::new(self.iterations);
+        steps.check()?;
         for _ in 0..self.iterations {
             self.solve(&mut user_f, &item_f, &by_user, mean, &mut gram)?;
+            steps.check()?;
             self.solve(&mut item_f, &user_f, &by_item, mean, &mut gram)?;
+            steps.add(1)?;
         }
         Ok(FittedAls {
             user_f,

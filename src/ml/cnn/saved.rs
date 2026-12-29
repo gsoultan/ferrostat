@@ -2,6 +2,7 @@
 
 use super::net::{Layer, Net, Plan, EPS, SIDE, STEEP};
 use super::{mirrored, FittedConvClassifier, View};
+use crate::engine::Device;
 use crate::error::Result;
 use crate::ml::saved::{int, Builder, Describe, Restore, Tables, DAMAGED, OTHER, ROWS, V};
 use crate::model::Model;
@@ -233,6 +234,8 @@ impl Restore for FittedConvClassifier {
             scale: shift.into_iter().zip(by).map(|(s, b)| [s, b]).collect(),
             flips: t.is("Flips"),
             moves: t.is("Moves"),
+            device: Device::Cpu,
+            away: Mutex::default(),
             works: Mutex::new(Vec::new()),
         })
     }

@@ -1,5 +1,86 @@
 # Changelog
 
+## Unreleased: forecasts by the calendar
+
+- `forecast::Period` cuts days into days, weeks from Monday, months, quarters, half
+  years and years: which step a day is in, the days of a step, how many steps make
+  a season, which period dates are apart by, and `Period::totals`, which adds up
+  daily amounts by step and leaves out steps that the days don't cover whole.
+- `forecast::event_shares` says how much of each step holidays and campaigns fill,
+  as inputs for a `GlobalForecaster`, and `civil_date` the year, month and day of a
+  day's number.
+- `GlobalForecaster` looks back over at most a third of the longest series unless
+  told how far, in place of 14 steps or two seasons whatever there is. On made-up
+  sales of 12 to 16 quarters it is 9% off in place of 14 to 17%, and 12 quarters of
+  one series, which were too few for it, now do.
+- Lines in the leaves of boosted trees no longer tell values apart that differ by
+  rounding alone, such as the sine of half a turn, 1e-16, from 0. Forecasts of
+  quarters and months could end up at 1e10 for that. Features that say what those
+  before them do stay out of the line over all rows, too.
+
+## Unreleased: boosted trees with several one-hot runs
+
+- Boosted trees told two runs of one-hot columns (`Category::one_hot`), or one
+  and a column of codes, for one another where neighbouring nodes sent the same
+  codes left: the model answered wrongly and its file was refused. Other models
+  aren't affected.
+
+## Unreleased: what a server needs of the models
+
+- `n_classes(k)` tells a classifier how many classes there are where the training
+  rows may lack the last of them: every classifier of `ml`, and `AutoMl`, which
+  tells it to the models it tries. A support vector machine takes classes without
+  rows anywhere among them, and never answers with one.
+- `Map::keep(owner)` reads a file that something else holds in memory, without a
+  copy: `TableModel::from_model(&Model::from_map(Map::keep(bytes))?)`.
+- `FittedLof::k_distances`.
+- The library builds for `wasm32-unknown-unknown`, and CI checks that it does.
+  With `-C target-feature=+simd128` the compiler uses the browser's vectors.
+
+## Unreleased: networks for pictures learn on a GPU
+
+- `ConvClassifier::device` trains on the GPU of a Mac, or one of NVIDIA or AMD.
+  A whole step runs there, from moving the pictures about to moving the weights;
+  the processor only says which pictures come next. Its convolutions are products
+  of matrices at the 36 points of Winograd's F(4 × 4, 3 × 3), which the vendors'
+  libraries compute, with numbers of 16 bits on a Mac whose GPU multiplies
+  tensors (M5 and later). The points lie at 0, ±√½, ±√2 and infinity: rounding
+  costs half as much there as at the usual ones.
+- After three steps every weight is within a part in 10,000 of the processor's
+  where a GPU computes with `f32`s.
+- What a GPU trained it answers for too, up to 1,024 pictures at a time, and
+  `FittedConvClassifier::to_device` moves a network from one device to another.
+- On an M5 Pro the default network learns CIFAR-10 in 14 s, in place of 232 s on
+  the processor, and is right about 94.26% of the pictures held back; PyTorch
+  takes 35 s on that GPU, for 93.97%. Networks of 32, 64 and 128 channels take 5
+  to 6 s, and PyTorch's 8 to 10 s. Answers are 1.3 to 1.6 times as fast as
+  PyTorch's, and the peak memory is a fifth to a quarter.
+
+## Unreleased: forests that set themselves, and fits that can be watched
+
+- Random forests choose by the rows that their trees left out how many features
+  a split looks at (`MaxFeatures::Auto`, the new default) and how far the leaves
+  are drawn towards the nodes above them (`shrinkage`, hierarchical shrinkage).
+  `max_features(MaxFeatures::All)`, or `Sqrt` for classes, and `shrinkage(0.0)`
+  give the forests there were.
+- Below 4,096 rows a node's values get bins of their own where the table's are too
+  coarse for them, so that splits far down are nearly as fine as those of exact
+  trees. Features that can't split a node no longer count towards those it looks
+  at. Tables of 116 to about 500 columns grow from packed rows as narrower ones
+  do, five to ten times as fast.
+- On the 59 real tables 100 trees err less than before on 53, by 3.9% on average
+  for amounts and 5.6% of the log loss for classes (4.0% and 4.4% on the 29 by
+  which nothing was set). That is 1.2% and 8.5% less than scikit-learn's forests,
+  which take 228 s for all of them in place of 67 s.
+- With 1,000,000 rows of `two_classes` 50 trees of depth 12 are wrong about 5.2%
+  in place of 7.2% and take 3.3 s in place of 1.2 s, for the trees that settle
+  the rest; scikit-learn's take 68 s and are wrong about 8.1%.
+- `ferrostat::watch::with(watcher, || model.fit(..))` tells a `Watcher` how far a
+  fit is, and ends it with `StatError::Stopped` when the watcher says so: boosted
+  trees, forests, networks for tables and pictures, support vector machines,
+  AutoML, ALS, fitted Q iteration and forecasters. It changes no result, and the
+  members of a group stop together.
+
 ## Unreleased: networks for pictures
 
 - `ConvClassifier` learns what is on a picture: the network of airbench94

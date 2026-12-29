@@ -159,7 +159,8 @@ impl TableModel {
 
     /// The table model of a file, or `None` if it holds something else, or a
     /// model of mimir's that has no counterpart here. [`Model`] still runs
-    /// such a file if it has a graph.
+    /// such a file if it has a graph. The model copies what it needs, so the
+    /// file can go. [`Map::keep`] opens one that is in memory already.
     ///
     /// # Errors
     ///

@@ -4,7 +4,7 @@
 //! with no training rows gets prior probability 0 and is never predicted.
 
 use super::{
-    argmax, check_len, check_out, check_predict, check_train, count_classes, par, softmax_in_place,
+    argmax, check_len, check_out, check_predict, check_train, classes_of, par, softmax_in_place,
     try_vec, with_scratch, Predict, PredictProba,
 };
 use crate::error::{Result, StatError};
@@ -187,6 +187,7 @@ macro_rules! impl_predict {
 pub struct GaussianNb {
     var_smoothing: Option<f64>,
     priors: Option<Vec<f64>>,
+    n_classes: Option<usize>,
 }
 
 impl GaussianNb {
@@ -208,6 +209,14 @@ impl GaussianNb {
         self
     }
 
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
+
     /// Fits the model in one pass (Welford's updates per class).
     pub fn fit(&self, x: &Matrix, y: &[usize]) -> Result<FittedGaussianNb> {
         let smoothing = self.var_smoothing.unwrap_or(1e-9);
@@ -218,7 +227,7 @@ impl GaussianNb {
         }
         check_train(x)?;
         check_len(x.rows(), y.len())?;
-        let k = count_classes(y)?;
+        let k = classes_of(y, self.n_classes)?;
         let d = x.cols();
         let (counts, log_prior) = class_counts(y, k, self.priors.as_deref())?;
         let mut means = Matrix::try_zeros(k, d)?;
@@ -341,6 +350,7 @@ impl_predict!(FittedGaussianNb);
 pub struct MultinomialNb {
     alpha: Option<f64>,
     priors: Option<Vec<f64>>,
+    n_classes: Option<usize>,
 }
 
 impl MultinomialNb {
@@ -361,6 +371,14 @@ impl MultinomialNb {
         self
     }
 
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
+
     /// Fits the model in one pass.
     pub fn fit(&self, x: &Matrix, y: &[usize]) -> Result<FittedMultinomialNb> {
         let alpha = self.alpha.unwrap_or(1.0);
@@ -374,7 +392,7 @@ impl MultinomialNb {
                 "multinomial naive Bayes needs non-negative features",
             ));
         }
-        let k = count_classes(y)?;
+        let k = classes_of(y, self.n_classes)?;
         let d = x.cols();
         let (counts, log_prior) = class_counts(y, k, self.priors.as_deref())?;
         let mut log_prob = Matrix::try_zeros(k, d)?;
@@ -449,6 +467,7 @@ pub struct BernoulliNb {
     alpha: Option<f64>,
     binarize: Option<Option<f64>>,
     priors: Option<Vec<f64>>,
+    n_classes: Option<usize>,
 }
 
 impl BernoulliNb {
@@ -476,6 +495,14 @@ impl BernoulliNb {
         self
     }
 
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
+
     /// Fits the model in one pass.
     pub fn fit(&self, x: &Matrix, y: &[usize]) -> Result<FittedBernoulliNb> {
         let alpha = self.alpha.unwrap_or(1.0);
@@ -490,7 +517,7 @@ impl BernoulliNb {
         }
         check_train(x)?;
         check_len(x.rows(), y.len())?;
-        let k = count_classes(y)?;
+        let k = classes_of(y, self.n_classes)?;
         let d = x.cols();
         let (counts, log_prior) = class_counts(y, k, self.priors.as_deref())?;
         let mut ones = Matrix::try_zeros(k, d)?;

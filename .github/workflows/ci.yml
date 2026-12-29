@@ -17,12 +17,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
       - name: Only approved crates (ferrostat, looma and mim)
         run: |
           deps=$(cargo tree -e all --prefix none --edges normal,build,dev | sort -u | grep -v -E '^(ferrostat|looma|mim) ' || true)
           if [ -n "$deps" ]; then echo "Unapproved crates found:"; echo "$deps"; exit 1; fi
       - run: cargo fmt --check
       - run: cargo clippy --all-targets
+      # A browser runs the models too.
+      - run: cargo check --target wasm32-unknown-unknown
       - run: cargo test
       - run: cargo test --benches
       - run: cargo doc --no-deps
@@ -35,4 +38,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --release --lib engine::gpu -- --nocapture
+      - run: cargo test --release --lib -- engine::gpu cnn::forged --nocapture

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use super::dense::{silu, Dense, Goal};
 use super::tree::{Group, Shared};
 use super::{
-    check_len, check_out, check_predict, check_train, count_classes, softmax_in_place, try_vec,
+    check_len, check_out, check_predict, check_train, classes_of, softmax_in_place, try_vec,
     Predict, PredictProba,
 };
 use crate::error::{Result, StatError};
@@ -17,6 +17,7 @@ use crate::model::Model;
 use crate::nn::optim::schedule;
 use crate::random::Rng;
 use crate::tensor::gemm::{gemm, Mat};
+use crate::watch::Steps;
 use looma::prelude::*;
 use mim::Opcode;
 
@@ -222,6 +223,7 @@ macro_rules! setters {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MlpClassifier {
     config: Config,
+    n_classes: Option<usize>,
 }
 
 /// A multilayer perceptron regressor (scikit-learn's `MLPRegressor`):
@@ -242,6 +244,14 @@ impl MlpClassifier {
     /// 64 for fewer than 50,000 rows of 3 columns or fewer.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
     }
 
     /// Trains on the rows of `x` with labels `y` in `0..k`.
@@ -294,15 +304,10 @@ impl MlpClassifier {
         check_len(x.rows(), y.len())?;
         let k = if shared.on() {
             let most = y.iter().copied().max().unwrap_or(0);
-            shared.max(most)?.saturating_add(1)
+            classes_of(&[shared.max(most)?], self.n_classes)?
         } else {
-            count_classes(y)?
+            classes_of(y, self.n_classes)?
         };
-        if k < 2 {
-            return Err(StatError::InvalidParameter(
-                "classification needs at least two classes",
-            ));
-        }
         let nets = train(&self.config, x, Target::Classes(y), k, rng, shared)?;
         Ok(FittedMlpClassifier { nets, k })
     }
@@ -995,7 +1000,9 @@ fn train(
     if let Some(seed) = seeds.pop() {
         Rng::seed_from_u64(seed ^ stream(shared.rank())).shuffle(&mut order);
     }
+    let steps = Steps::new(networks.saturating_mul(epochs));
     let task = Task {
+        steps: &steps,
         order: &order,
         xs: &xs,
         target,
@@ -1058,6 +1065,8 @@ fn better(now: &[f64], then: &[f64], last: bool) -> bool {
 
 /// What all networks of a model train on, and how.
 struct Task<'a> {
+    /// The epochs of all networks.
+    steps: &'a Steps,
     /// The rows, those held back first.
     order: &'a [u32],
     xs: &'a [f32],
@@ -1134,14 +1143,15 @@ impl Task<'_> {
         }
     }
 
-    /// Trains `net` on `rows`, batch by batch, from step `at` of `steps`.
+    /// Trains `net` on `rows`, batch by batch, from step `at` of `steps`. The
+    /// members of a group stop together, those `alone` at any batch.
     fn learn(
         &self,
         net: &mut Dense,
         rows: &[u32],
         batch: &mut Batch,
-        at: usize,
-        steps: usize,
+        [at, steps]: [usize; 2],
+        alone: bool,
     ) -> Result<()> {
         let d = self.widths[0];
         for (k, rows) in rows.chunks(self.batch).enumerate() {
@@ -1150,6 +1160,9 @@ impl Task<'_> {
             net.grads(rows.len(), self.goal(rows, batch), fill)?;
             let rate = schedule::one_cycle(self.rate, steps, 0.3, at + k);
             net.step(rows.len(), rate, self.decay)?;
+            if alone {
+                self.steps.check()?;
+            }
         }
         Ok(())
     }
@@ -1201,11 +1214,12 @@ impl Task<'_> {
         for epoch in 1..=self.epochs {
             rng.shuffle(fit);
             let at = (epoch - 1) * each;
-            self.learn(&mut net, fit, &mut batch, at, self.epochs * each)?;
+            self.learn(&mut net, fit, &mut batch, [at, self.epochs * each], true)?;
             self.test(&mut net, held, part, &mut batch, &mut now)?;
             if !best.keep(&net, epoch, self.epochs, &now, &mut then) {
                 break;
             }
+            self.steps.add(1)?;
         }
         if best.kept == 0 {
             return Err(AWAY);
@@ -1266,6 +1280,7 @@ impl Task<'_> {
         let mut losses = try_vec(guests.len() * tests, 0.0)?;
         for epoch in 1..=self.epochs {
             for turn in 0..size {
+                self.steps.agree(shared)?;
                 guests
                     .par_iter_mut()
                     .zip(moving.par_chunks_mut(len))
@@ -1280,7 +1295,8 @@ impl Task<'_> {
                         let fit = &mut g.order[own..];
                         g.rng.shuffle(fit);
                         let at = (epoch - 1) * each + before;
-                        g.done = self.learn(&mut g.net, fit, &mut g.batch, at, self.epochs * each);
+                        let at = [at, self.epochs * each];
+                        g.done = self.learn(&mut g.net, fit, &mut g.batch, at, false);
                         g.net.save(moving);
                     });
                 for g in &mut guests {
@@ -1314,6 +1330,7 @@ impl Task<'_> {
             if !on {
                 break;
             }
+            self.steps.tell(epoch * guests.len());
         }
         if guests.iter().any(|g| g.best.kept == 0) {
             return Err(AWAY);

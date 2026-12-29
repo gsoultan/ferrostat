@@ -30,6 +30,7 @@ use crate::ml::{
     RandomForestClassifier, RandomForestRegressor, Svc, Svr, Weights,
 };
 use crate::random::Rng;
+use crate::watch::Steps;
 use std::time::{Duration, Instant};
 
 /// Most rows support vector machines are tried on (a kernel machine's
@@ -284,6 +285,7 @@ pub struct AutoMl {
     budget: Option<Duration>,
     families: Option<Vec<Family>>,
     stack: usize,
+    n_classes: Option<usize>,
 }
 
 impl Default for AutoMl {
@@ -303,6 +305,7 @@ impl AutoMl {
             budget: None,
             families: None,
             stack: 0,
+            n_classes: None,
         }
     }
 
@@ -344,11 +347,19 @@ impl AutoMl {
         self
     }
 
+    /// The number of classes, labels `0..k` (at least 2), for when the last
+    /// ones are missing from the training rows. By default one more than the
+    /// largest label.
+    pub fn n_classes(mut self, k: usize) -> Self {
+        self.n_classes = Some(k);
+        self
+    }
+
     /// Searches for the best classifier of labels `y` in `0..k`.
     pub fn search_classifier(&self, x: &Matrix, y: &[usize]) -> Result<AutoMlResult> {
         crate::ml::check_train(x)?;
         crate::ml::check_len(x.rows(), y.len())?;
-        let k = crate::ml::count_classes(y)?;
+        let k = crate::ml::classes_of(y, self.n_classes)?;
         self.search(x, Target::Classes(y, k))
     }
 
@@ -392,6 +403,7 @@ impl AutoMl {
         }
         let start = Instant::now();
         let mut trials = Vec::with_capacity(cands.len());
+        let steps = Steps::new(cands.len() + 1);
         for (i, cand) in cands.into_iter().enumerate() {
             if let Some(b) = self.budget {
                 if i > 0 && start.elapsed() > b {
@@ -415,8 +427,10 @@ impl AutoMl {
                         trial.oof = Some(oof);
                     }
                 }
+                Err(StatError::Stopped) => return Err(StatError::Stopped),
                 Err(e) => trial.error = Some(e),
             }
+            steps.add(1)?;
             trial.millis = t0.elapsed().as_millis();
             trials.push(trial);
         }
@@ -439,6 +453,7 @@ impl AutoMl {
         if self.stack > 1 {
             self.blend(x, target, &mut result)?;
         }
+        steps.tell(usize::MAX);
         result.winner.oof = None;
         for t in &mut result.trials {
             t.oof = None;
@@ -566,6 +581,8 @@ impl AutoMl {
         let xs = take_rows(x, idx)?;
         let (yc, yv) = target.take(idx);
         let classification = matches!(target, Target::Classes(..));
+        // The rows held back may be all those of a class.
+        let k = target.outputs();
         let s = |name: &str| cand.get(name);
         let mut rng = Rng::seed_from_u64(self.seed);
         Ok(match cand.family {
@@ -604,7 +621,10 @@ impl AutoMl {
                     }};
                 }
                 if classification {
-                    Fitted::BoostC(boost!(GradientBoostingClassifier::new(1000), yc))
+                    Fitted::BoostC(boost!(
+                        GradientBoostingClassifier::new(1000).n_classes(k),
+                        yc
+                    ))
                 } else {
                     Fitted::BoostR(boost!(GradientBoostingRegressor::new(1000), yv))
                 }
@@ -614,6 +634,7 @@ impl AutoMl {
                 if classification {
                     Fitted::ForestC(
                         RandomForestClassifier::new(200)
+                            .n_classes(k)
                             .min_samples_leaf(leaf)
                             .fit(&xs, &yc, &mut rng)?,
                     )
@@ -628,7 +649,12 @@ impl AutoMl {
             Family::Linear => {
                 let l2 = s("l2").unwrap_or(1e-4);
                 if classification {
-                    Fitted::Logistic(LogisticRegression::new().l2(l2).fit(&xs, &yc)?)
+                    Fitted::Logistic(
+                        LogisticRegression::new()
+                            .n_classes(k)
+                            .l2(l2)
+                            .fit(&xs, &yc)?,
+                    )
                 } else {
                     Fitted::Linear(LinearRegression::new().l2(l2).fit(&xs, &yv)?)
                 }
@@ -644,6 +670,7 @@ impl AutoMl {
                 if classification {
                     Fitted::SvmC(
                         Svc::new()
+                            .n_classes(k)
                             .c(c)
                             .kernel(kernel)
                             .probability(true)
@@ -654,16 +681,22 @@ impl AutoMl {
                 }
             }
             Family::Knn => {
-                let k = s("k").unwrap_or(5.0) as usize;
+                let near = s("k").unwrap_or(5.0) as usize;
                 let w = if s("distance") == Some(1.0) {
                     Weights::Distance
                 } else {
                     Weights::Uniform
                 };
                 if classification {
-                    Fitted::KnnC(KnnClassifier::new().k(k).weights(w).fit(&xs, &yc)?)
+                    Fitted::KnnC(
+                        KnnClassifier::new()
+                            .n_classes(k)
+                            .k(near)
+                            .weights(w)
+                            .fit(&xs, &yc)?,
+                    )
                 } else {
-                    Fitted::KnnR(KnnRegressor::new().k(k).weights(w).fit(&xs, &yv)?)
+                    Fitted::KnnR(KnnRegressor::new().k(near).weights(w).fit(&xs, &yv)?)
                 }
             }
             Family::Bayes => {
@@ -672,7 +705,7 @@ impl AutoMl {
                         "naive Bayes is for classification",
                     ));
                 }
-                Fitted::Bayes(GaussianNb::new().fit(&xs, &yc)?)
+                Fitted::Bayes(GaussianNb::new().n_classes(k).fit(&xs, &yc)?)
             }
             Family::Stacked => return Err(StatError::InvalidParameter("not a candidate family")),
         })

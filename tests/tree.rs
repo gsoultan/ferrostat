@@ -1393,17 +1393,39 @@ fn trees_of_all_rows_do_not_depend_on_how_levels_are_cut() {
     }
 }
 
+fn average(v: &[f64]) -> f64 {
+    v.iter().sum::<f64>() / v.len() as f64
+}
+
 #[test]
 fn forests_grow_the_trees_a_single_tree_grows() {
     // Without a bootstrap and with every feature at every split, a forest's
-    // trees, grown from packed rows, are the tree grown on its own.
+    // trees, grown from packed rows, are the tree grown on its own as long as
+    // both see every value. With more rows than bins the forest makes its bins
+    // anew further down, and its trees come close.
     let cats = [Category::codes(5)];
     for (n, leaf) in [(300, 1), (4000, 5), (30_000, 40)] {
         let (x, y) = mixed(n, 21);
         let near = |a: &[f64], b: &[f64]| {
             let far = a.iter().zip(b).filter(|(a, b)| (*a - *b).abs() > 1e-9);
             // Splits that gain the same may be told apart by rounding.
-            assert!(far.count() * 100 <= a.len(), "{n} rows");
+            assert!(n > 300 || far.count() * 100 <= a.len(), "{n} rows");
+        };
+        // Mean squared errors of the tree alone and of the forest. A better
+        // split may still leave worse ones further down.
+        let closer = |one: f64, many: f64| {
+            assert!(
+                (many - one).abs() <= 0.1 * one,
+                "{n} rows: {many} for {one}"
+            );
+        };
+        let error = |p: &[f64]| {
+            average(
+                &p.iter()
+                    .zip(&y)
+                    .map(|(p, y)| (p - y).powi(2))
+                    .collect::<Vec<_>>(),
+            )
         };
         let one = DecisionTreeRegressor::new()
             .categorical(&cats)
@@ -1418,7 +1440,9 @@ fn forests_grow_the_trees_a_single_tree_grows() {
             .bootstrap(false)
             .fit(&x, &y, &mut Rng::seed_from_u64(1))
             .unwrap();
-        near(&one.predict(&x).unwrap(), &many.predict(&x).unwrap());
+        let (one, many) = (one.predict(&x).unwrap(), many.predict(&x).unwrap());
+        near(&one, &many);
+        closer(error(&one), error(&many));
         for k in [2, 3, 6, 12] {
             let c: Vec<usize> = y
                 .iter()
@@ -1441,12 +1465,77 @@ fn forests_grow_the_trees_a_single_tree_grows() {
                     .bootstrap(false)
                     .fit(&x, &c, &mut Rng::seed_from_u64(1))
                     .unwrap();
-                near(
-                    one.predict_proba(&x).unwrap().as_slice(),
-                    many.predict_proba(&x).unwrap().as_slice(),
+                let (one, many) = (
+                    one.predict_proba(&x).unwrap(),
+                    many.predict_proba(&x).unwrap(),
                 );
+                near(one.as_slice(), many.as_slice());
+                let error = |p: &Matrix| {
+                    let one = |i: usize| {
+                        (0..p.cols())
+                            .map(|j| (p[(i, j)] - f64::from(u8::from(c[i] == j))).powi(2))
+                            .sum::<f64>()
+                    };
+                    (0..n).map(one).sum::<f64>() / n as f64
+                };
+                closer(error(&one), error(&many));
             }
         }
+    }
+}
+
+#[test]
+fn forests_choose_what_predicts_the_rows_left_out() {
+    // Column 0 tells much, with noise, and the others little: the fewer a
+    // split looks at, the more trees differ, and the worse each is.
+    let (x, y) = mixed(3000, 31);
+    let (xt, yt) = mixed(3000, 32);
+    let c: Vec<usize> = y.iter().map(|&v| usize::from(v > 1.0)).collect();
+    let ct: Vec<usize> = yt.iter().map(|&v| usize::from(v > 1.0)).collect();
+    let fit = |m: RandomForestRegressor| m.fit(&x, &y, &mut Rng::seed_from_u64(6)).unwrap();
+    let auto = fit(RandomForestRegressor::new(40));
+    // What was chosen is one of these, grown the same.
+    let sizes = [6, 4, 2];
+    let strengths = [0.0, 1.0, 3.0, 10.0, 30.0];
+    let mut same = 0;
+    let mut errors = Vec::new();
+    for size in sizes {
+        for strength in strengths {
+            let m = RandomForestRegressor::new(40)
+                .max_features(MaxFeatures::Count(size))
+                .shrinkage(strength);
+            let m = fit(m);
+            same += usize::from(m == auto);
+            errors.push(mse(&m.predict(&xt).unwrap(), &yt));
+        }
+    }
+    assert_eq!(same, 1);
+    let best = errors.iter().fold(f64::INFINITY, |a, e| a.min(*e));
+    let chosen = mse(&auto.predict(&xt).unwrap(), &yt);
+    assert!(chosen < 1.02 * best, "{chosen} {errors:?}");
+    // The same for classes, whose log loss gains most.
+    let fit = |m: RandomForestClassifier| m.fit(&x, &c, &mut Rng::seed_from_u64(6)).unwrap();
+    let loss = |m: &FittedRandomForestClassifier| {
+        let p = m.predict_proba(&xt).unwrap();
+        let one = |(i, &c): (usize, &usize)| -p[(i, c)].max(1e-15).ln();
+        ct.iter().enumerate().map(one).sum::<f64>() / ct.len() as f64
+    };
+    let auto = fit(RandomForestClassifier::new(40));
+    let plain = RandomForestClassifier::new(40)
+        .max_features(MaxFeatures::Sqrt)
+        .shrinkage(0.0);
+    assert!(loss(&auto) < loss(&fit(plain)), "{}", loss(&auto));
+    for threads in [1, 3] {
+        assert!(looma::with_max_threads(threads, || fit(RandomForestClassifier::new(40))) == auto);
+    }
+    // Without rows left out there is nothing to go by.
+    let all = |m: RandomForestRegressor| m.bootstrap(false).max_depth(4);
+    let m = RandomForestRegressor::new(40);
+    let fit = |m: RandomForestRegressor| m.fit(&x, &y, &mut Rng::seed_from_u64(6)).unwrap();
+    assert!(fit(all(m.clone())) == fit(all(m.max_features(MaxFeatures::All).shrinkage(0.0))));
+    for bad in [-1.0, f64::NAN, f64::INFINITY] {
+        let m = RandomForestRegressor::new(4).shrinkage(bad);
+        assert!(m.fit(&x, &y, &mut Rng::seed_from_u64(6)).is_err());
     }
 }
 
@@ -1724,6 +1813,40 @@ fn linear_leaves_take_hard_tables() {
             m.fit(&x, &y, &mut Rng::seed_from_u64(0)),
             Err(StatError::InvalidParameter(_))
         ));
+    }
+}
+
+#[test]
+fn linear_leaves_see_no_lines_in_rounding() {
+    // Quarters as the sine and cosine of a turn, where that of half a turn is
+    // 1e-16, not 0. A line that told the first and third quarter apart by it
+    // would be wild in the second, of which there are rows for small values of
+    // the last column only.
+    let quarter = |t: usize| {
+        let a = 2.0 * std::f64::consts::PI * t as f64 / 4.0;
+        (a.sin(), a.cos())
+    };
+    let truth = |sin: f64, cos: f64, v: f64| 1.0 + v + 0.3 * sin + 0.2 * cos;
+    for seed in 0..10 {
+        let mut r = Rng::seed_from_u64(seed);
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        for t in 0..200 {
+            let (sin, cos) = quarter(t % 4);
+            let v = r.next_f64() * if t % 4 == 1 { 0.4 } else { 1.0 };
+            x.extend([sin, cos, v]);
+            y.push(truth(sin, cos, v) + 0.05 * r.standard_normal());
+        }
+        let x = Matrix::from_vec(200, 3, x).unwrap();
+        let m = GradientBoostingRegressor::new(100)
+            .linear_leaves(true)
+            .fit(&x, &y, &mut Rng::seed_from_u64(seed))
+            .unwrap();
+        for t in 0..400 {
+            let ((sin, cos), v) = (quarter(t % 4), r.next_f64());
+            let p = m.predict_one(&[sin, cos, v]).unwrap();
+            let off = (p - truth(sin, cos, v)).abs();
+            assert!(off < 1.0, "seed {seed}: {off} off");
+        }
     }
 }
 

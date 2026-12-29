@@ -30,13 +30,13 @@ struct Set {
 }
 
 macro_rules! kernel {
-    ($name:ident, $feat:literal, $regs:literal of $lanes:literal, $zero:expr, $load:path,
+    ($name:ident, $([$feat:literal],)? $regs:literal of $lanes:literal, $zero:expr, $load:path,
      $splat:path, $fma:expr, $add:path, $store:path) => {
         /// # Safety
         ///
         /// The CPU must have the features; `a` must hold `R` rows of all
         /// steps, `b` as many steps of a strip, and `c` `R` rows of one.
-        #[target_feature(enable = $feat)]
+        $(#[target_feature(enable = $feat)])?
         #[allow(clippy::too_many_arguments)]
         unsafe fn $name<const R: usize>(
             [runs, far, k]: [usize; 3],
@@ -82,9 +82,9 @@ mod x86 {
     use super::{Kernel, Set};
     use std::arch::x86_64::*;
 
-    kernel!(strip_avx512, "avx512f", 2 of 16, _mm512_setzero_ps(), _mm512_loadu_ps, _mm512_set1_ps,
+    kernel!(strip_avx512, ["avx512f"], 2 of 16, _mm512_setzero_ps(), _mm512_loadu_ps, _mm512_set1_ps,
         |r, x, y| _mm512_fmadd_ps(x, y, r), _mm512_add_ps, _mm512_storeu_ps);
-    kernel!(strip_avx2, "avx2,fma", 2 of 8, _mm256_setzero_ps(), _mm256_loadu_ps, _mm256_set1_ps,
+    kernel!(strip_avx2, ["avx2,fma"], 2 of 8, _mm256_setzero_ps(), _mm256_loadu_ps, _mm256_set1_ps,
         |r, x, y| _mm256_fmadd_ps(x, y, r), _mm256_add_ps, _mm256_storeu_ps);
 
     static WIDE: [Kernel; 14] = [
@@ -126,7 +126,7 @@ mod arm {
     use super::{Kernel, Set};
     use std::arch::aarch64::*;
 
-    kernel!(strip_neon, "neon", 4 of 4, vdupq_n_f32(0.0), vld1q_f32, vdupq_n_f32,
+    kernel!(strip_neon, ["neon"], 4 of 4, vdupq_n_f32(0.0), vld1q_f32, vdupq_n_f32,
         |r, x, y| vfmaq_f32(r, x, y), vaddq_f32, vst1q_f32);
 
     static ROWS: [Kernel; 6] = [
@@ -170,10 +170,7 @@ mod plain {
     fn same(x: f32) -> f32 {
         x
     }
-    #[cfg(target_arch = "x86_64")]
-    kernel!(strip, "sse2", 2 of 4, [0.0f32; 4], load, same, add, sum, store);
-    #[cfg(target_arch = "aarch64")]
-    kernel!(strip, "neon", 2 of 4, [0.0f32; 4], load, same, add, sum, store);
+    kernel!(strip, 2 of 4, [0.0f32; 4], load, same, add, sum, store);
 
     static ROWS: [Kernel; 4] = [strip::<1>, strip::<2>, strip::<3>, strip::<4>];
     pub(super) static PLAIN: Set = Set {

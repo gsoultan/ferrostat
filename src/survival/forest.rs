@@ -5,6 +5,7 @@ use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{check_len, check_out, check_predict, check_train, par, try_vec, Predict};
 use crate::random::Rng;
+use crate::watch::Steps;
 
 /// A random survival forest (Ishwaran, Kogalur, Blackstone and Lauer
 /// 2008, as randomForestSRC grows it): each tree splits a bootstrap
@@ -112,13 +113,17 @@ impl RandomSurvivalForest {
             .try_reserve_exact(self.n_trees)
             .map_err(|_| StatError::InvalidParameter("out of memory"))?;
         slots.resize_with(self.n_trees, || None);
+        let steps = Steps::new(self.n_trees);
         par::rows(
             &mut slots,
             1,
             n.saturating_mul(mtry * self.n_splits * 8),
             |first, block| {
                 for (j, slot) in block.iter_mut().enumerate() {
-                    *slot = Some(ctx.grow(Rng::stream(key, (first + j) as u64)));
+                    let rng = Rng::stream(key, (first + j) as u64);
+                    let tree = steps.check().and_then(|()| ctx.grow(rng));
+                    let on = steps.add(usize::from(tree.is_ok()));
+                    *slot = Some(on.and(tree));
                 }
             },
         );

@@ -37,9 +37,9 @@ impl Default for GlobalForecaster {
 }
 
 impl GlobalForecaster {
-    /// No season, lags of `max(2·season, 14)`, automatic hold-out, and
-    /// mimir's boosting: up to 1000 trees, learning rate 0.05, leaves of
-    /// at least 5 rows' weight, stopping after 50 rounds without gain.
+    /// No season, automatic lags and hold-out, and mimir's boosting: up to
+    /// 1000 trees, learning rate 0.05, leaves of at least 5 rows' weight,
+    /// stopping after 50 rounds without gain.
     pub fn new() -> Self {
         Self {
             lags: 0,
@@ -52,8 +52,10 @@ impl GlobalForecaster {
         }
     }
 
-    /// How many of the latest values each step reads (0: twice the
-    /// season, and at least 14).
+    /// How many of the latest values each step reads. 0 is for twice the
+    /// season, and at least 14, but no more than a third of the longest series,
+    /// so that short ones, such as those of quarters or years, leave steps to
+    /// learn from.
     pub fn lags(mut self, n: usize) -> Self {
         self.lags = n;
         self
@@ -101,7 +103,7 @@ impl GlobalForecaster {
             check_series(s.as_ref())?;
         }
         let lags = if self.lags == 0 {
-            (2 * self.season).max(14)
+            (2 * self.season).max(14).min((longest / 3).max(4))
         } else {
             self.lags
         }

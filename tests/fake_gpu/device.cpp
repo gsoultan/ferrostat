@@ -87,6 +87,7 @@ template <class... A> void call_(void (*f)(A...), void **a) { call_(f, a, typena
 
 const char *const METAL = R"(
 typedef unsigned uint; typedef unsigned short ushort; typedef unsigned char uchar;
+typedef _Float16 half;
 #define kernel extern "C"
 #define thread
 #define device
@@ -382,7 +383,7 @@ int load(void **module, const void *image) {
 }
 
 int gemm(int m, int n, int k, uint64_t a, int lda, int64_t sa, bool ta, uint64_t b, int ldb, int64_t sb, bool tb,
-	uint64_t c, int ldc, int64_t sc, int batch) {
+	float keep, uint64_t c, int ldc, int64_t sc, int batch) {
 	std::lock_guard<std::mutex> g(lock);
 	queue.push_back([=] {
 		for (int t = 0; t < batch; t++) {
@@ -390,7 +391,8 @@ int gemm(int m, int n, int k, uint64_t a, int lda, int64_t sa, bool ta, uint64_t
 			float *z = (float *)c + t * sc;
 			for (int j = 0; j < n; j++)
 				for (int i = 0; i < m; i++) {
-					double s = 0;
+					// A result that is not kept may be of no numbers.
+					double s = keep == 0 ? 0 : (double)keep * z[j * (int64_t)ldc + i];
 					for (int l = 0; l < k; l++)
 						s += (double)x[ta ? i * (int64_t)lda + l : l * (int64_t)lda + i] *
 							y[tb ? l * (int64_t)ldb + j : j * (int64_t)ldb + l];
@@ -545,13 +547,13 @@ int hipblasCreate(void **h) { return *h = (void *)3, 0; }
 int cublasSetStream_v2(void *, void *) { return 0; }
 int hipblasSetStream(void *, void *) { return 0; }
 int cublasSgemmStridedBatched(void *, int ta, int tb, int m, int n, int k, const float *, uint64_t a, int lda,
-	int64_t sa, uint64_t b, int ldb, int64_t sb, const float *, uint64_t c, int ldc, int64_t sc, int batch) {
+	int64_t sa, uint64_t b, int ldb, int64_t sb, const float *keep, uint64_t c, int ldc, int64_t sc, int batch) {
 	if ((ta | tb) & ~1) die("not an operation of cuBLAS");
-	return gemm(m, n, k, a, lda, sa, ta, b, ldb, sb, tb, c, ldc, sc, batch);
+	return gemm(m, n, k, a, lda, sa, ta, b, ldb, sb, tb, *keep, c, ldc, sc, batch);
 }
 int hipblasSgemmStridedBatched(void *, int ta, int tb, int m, int n, int k, const float *, uint64_t a, int lda,
-	int64_t sa, uint64_t b, int ldb, int64_t sb, const float *, uint64_t c, int ldc, int64_t sc, int batch) {
+	int64_t sa, uint64_t b, int ldb, int64_t sb, const float *keep, uint64_t c, int ldc, int64_t sc, int batch) {
 	if (ta < 111 || ta > 112 || tb < 111 || tb > 112) die("not an operation of hipBLAS");
-	return gemm(m, n, k, a, lda, sa, ta == 112, b, ldb, sb, tb == 112, c, ldc, sc, batch);
+	return gemm(m, n, k, a, lda, sa, ta == 112, b, ldb, sb, tb == 112, *keep, c, ldc, sc, batch);
 }
 }

@@ -105,6 +105,7 @@ pub use svm::{
 };
 pub use table::{Answers, TableModel};
 pub use tcp::TcpGroup;
+pub(crate) use tree::Shared;
 pub use tree::{
     load_xgboost, xgboost_params, Category, ClassCriterion, DecisionTreeClassifier,
     DecisionTreeRegressor, FittedDecisionTreeClassifier, FittedDecisionTreeRegressor,
@@ -255,6 +256,20 @@ pub(crate) fn count_classes(y: &[usize]) -> Result<usize> {
     }
     max.checked_add(1)
         .ok_or(StatError::InvalidParameter("class label too large"))
+}
+
+/// The `given` number of classes, which must take in every label, or that of `y`.
+pub(crate) fn classes_of(y: &[usize], given: Option<usize>) -> Result<usize> {
+    let Some(k) = given else {
+        return count_classes(y);
+    };
+    let top = y.iter().copied().max().ok_or(StatError::EmptyInput)?;
+    if k < 2 || top >= k {
+        return Err(StatError::InvalidParameter(
+            "n_classes must be at least 2 and above every label",
+        ));
+    }
+    Ok(k)
 }
 
 /// The index of the largest value; the first one on ties.

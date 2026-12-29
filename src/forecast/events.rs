@@ -21,6 +21,20 @@ pub fn civil_day(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// The year, month and day of the month of a [`civil_day`].
+pub fn civil_date(day: i64) -> (i64, u32, u32) {
+    // Howard Hinnant's civil_from_days.
+    let z = day.saturating_add(719_468);
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month as u32, (doy - (153 * mp + 2) / 5 + 1) as u32)
+}
+
 /// Days that move a series, such as a holiday or a sale, whose effect
 /// starts `before` days ahead of the nearest date and lasts `after` days
 /// past it.
