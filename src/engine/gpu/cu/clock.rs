@@ -8,7 +8,7 @@
 //! `unsafe` is used to call the driver.
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 use std::ptr::null_mut;
 use std::sync::{Mutex, PoisonError};
@@ -34,14 +34,19 @@ impl Part {
 
 /// Launches whose times are not read yet, at most.
 pub(super) const MOST: usize = 1 << 13;
+/// The last launches that are told one after another.
+const LAST: usize = 256;
 
 #[derive(Default)]
 struct State {
     /// What each kernel is, by its handle.
     names: HashMap<u64, String>,
-    /// Launches whose times are not read yet: which kernel, and the events.
-    open: Vec<(u64, [Handle; 2])>,
+    /// Launches whose times are not read yet: which kernel, for how many groups,
+    /// and the events.
+    open: Vec<(u64, u32, [Handle; 2])>,
     spare: Vec<Handle>,
+    /// The last launches one after another, with milliseconds, if asked for.
+    each: VecDeque<(u64, u32, f64)>,
     /// Milliseconds and launches by kernel.
     sums: HashMap<u64, (f64, usize)>,
     /// What the processor spent waiting.
@@ -60,6 +65,8 @@ struct State {
 pub(super) struct Clock {
     events: Events,
     stream: Handle,
+    /// Whether it tells of one launch after another as well.
+    each: bool,
     state: Mutex<State>,
 }
 
@@ -70,10 +77,11 @@ unsafe impl Send for Clock {}
 unsafe impl Sync for Clock {}
 
 impl Clock {
-    pub(super) fn new(events: Events, stream: Handle) -> Self {
+    pub(super) fn new(events: Events, stream: Handle, each: bool) -> Self {
         Self {
             events,
             stream,
+            each,
             state: Mutex::default(),
         }
     }
@@ -121,11 +129,12 @@ impl Clock {
         e
     }
 
-    /// Runs `launch`, which launches that kernel, or the library's product of
-    /// that `name`. The kernels of products have odd numbers of their own.
+    /// Runs `launch`, which launches so many groups of a kernel, or the library's
+    /// product of that `name`. The kernels of products have odd numbers of their
+    /// own.
     pub(super) fn launch<T>(
         &self,
-        kernel: u64,
+        (kernel, groups): (u64, u32),
         name: impl FnOnce() -> String,
         launch: impl FnOnce() -> T,
     ) -> T {
@@ -135,7 +144,7 @@ impl Clock {
         let a = self.mark(&mut s);
         let out = launch();
         let b = self.mark(&mut s);
-        s.open.push((kernel, [a, b]));
+        s.open.push((kernel, groups, [a, b]));
         out
     }
 
@@ -153,15 +162,22 @@ impl Clock {
         s.waited += start.elapsed();
         s.waits += 1;
         s.last = Some(Instant::now());
-        for (kernel, [a, b]) in std::mem::take(&mut s.open) {
+        for (kernel, groups, [a, b]) in std::mem::take(&mut s.open) {
             let mut ms = 0.0;
             // SAFETY: `ms` lives through the call, and both events were recorded.
             let ok = !a.is_null()
                 && !b.is_null()
                 && unsafe { (self.events.elapsed)(&raw mut ms, a, b) } == 0;
+            let ms = if ok { f64::from(ms) } else { 0.0 };
             let sum = s.sums.entry(kernel).or_default();
-            sum.0 += if ok { f64::from(ms) } else { 0.0 };
+            sum.0 += ms;
             sum.1 += 1;
+            if self.each {
+                if s.each.len() == LAST {
+                    s.each.pop_front();
+                }
+                s.each.push_back((kernel, groups, ms));
+            }
             s.spare.extend([a, b].into_iter().filter(|e| !e.is_null()));
         }
         out
@@ -190,6 +206,14 @@ impl Clock {
                 out,
                 "{sum:9.2} ms {n:7} x {:8.2} us  {name}",
                 sum * 1e3 / n as f64
+            );
+        }
+        for (kernel, groups, ms) in std::mem::take(&mut s.each) {
+            let name = s.names.get(&kernel).map_or("", String::as_str);
+            let _ = writeln!(
+                out,
+                "then {:8.2} us for {groups:5} groups  {name}",
+                ms * 1e3
             );
         }
         // From the end of the last fit to the start of this one's first call is

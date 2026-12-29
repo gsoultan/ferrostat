@@ -11,6 +11,15 @@
 - `engine::device_clock` tells how long each kernel took on an NVIDIA or AMD GPU, and
   how long the processor waited for it, if `FERROSTAT_CLOCK` is in the environment.
 
+## Unreleased: networks for pictures learn on tensor cores
+
+- NVIDIA's GPUs since Ampere take pictures through a network and back with products of
+  16-bit numbers on their tensor cores. A kernel has sixteen tiles whole, so that it
+  multiplies them at all points and turns them back into pixels before anything goes
+  to memory.
+- With `FERROSTAT_CLOCK=each`, `engine::device_clock` also tells of the last launches
+  one by one.
+
 ## Unreleased: networks for tables take their steps on tensor cores
 
 - NVIDIA's GPUs since Ampere take networks whose layers have 32 to 64 outputs, as

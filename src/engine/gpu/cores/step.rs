@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 /// `mma8` adds to `c` a block of 16 rows and 8 columns of the product of 8
 /// numbers for each, of 19 bits: no more of a factor counts. `mma16` does it for
 /// 16 numbers of 16 bits. All threads of a wave call them together.
-pub(super) const HELP: &str = "
+pub(in crate::engine::gpu) const HELP: &str = "
 struct __align__(16) Four { float v[4]; };
 struct __align__(16) Words { uint v[4]; };
 struct __align__(8) Two { float v[2]; };

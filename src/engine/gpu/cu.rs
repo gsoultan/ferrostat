@@ -343,7 +343,10 @@ impl Cu {
         let mut mark = null_mut();
         // SAFETY: the device is current, and `mark` is written before it is used.
         let marks = events.filter(|e| unsafe { (e.create)(&raw mut mark, SLEEP) } == 0);
-        let timed = events.filter(|_| std::env::var_os("FERROSTAT_CLOCK").is_some());
+        // Asked for `each`, it also tells of one launch after another.
+        let asked = std::env::var_os("FERROSTAT_CLOCK");
+        let each = asked.as_ref().is_some_and(|v| v == "each");
+        let timed = events.filter(|_| asked.is_some());
         let options = options.iter().map(|o| CString::new(o.as_str()));
         Ok(Self {
             rt,
@@ -359,7 +362,7 @@ impl Cu {
             kernels: Mutex::default(),
             products: Mutex::default(),
             mark: marks.map(|e| (e, mark)),
-            clock: timed.map(|e| Clock::new(e, stream)),
+            clock: timed.map(|e| Clock::new(e, stream, each)),
         })
     }
 
@@ -419,10 +422,11 @@ impl Cu {
         }
     }
 
-    /// Launches what is so called, by the clock if there is one.
+    /// Launches so many groups of what is so called, by the clock if there is one.
     fn queue(
         &self,
         kernel: u64,
+        groups: u32,
         name: impl FnOnce() -> String,
         launch: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
@@ -432,7 +436,7 @@ impl Cu {
         if c.full() {
             self.wait()?;
         }
-        c.launch(kernel, name, launch)
+        c.launch((kernel, groups), name, launch)
     }
 
     /// The code of `src`, or what the compiler says is wrong with it.
@@ -663,7 +667,7 @@ impl Driver for Cu {
                 )
             })
         };
-        self.timed("launch", 0, || self.queue(kernel, String::new, run))
+        self.timed("launch", 0, || self.queue(kernel, groups, String::new, run))
     }
 
     fn clock(&self) -> Option<String> {
@@ -734,6 +738,6 @@ impl Driver for Cu {
             .iter()
             .fold(0usize, |h, &v| h.wrapping_mul(0x01_0003) ^ v);
         let name = || format!("product: {m} x {n} by {k}, {batch} of them");
-        self.timed("launch", 0, || self.queue(own as u64 | 1, name, run))
+        self.timed("launch", 0, || self.queue(own as u64 | 1, 0, name, run))
     }
 }

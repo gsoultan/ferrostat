@@ -12,7 +12,7 @@
 
 mod rows;
 mod shape;
-mod step;
+pub(super) mod step;
 mod turn;
 
 use super::dialect::GROUP;

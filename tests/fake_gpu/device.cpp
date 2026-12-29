@@ -93,6 +93,10 @@ inline int atomicAdd(int *p, int v) { int old = *p; *p = (int)((unsigned)old + (
 inline int atomicMin(int *p, int v) { int old = *p; *p = old < v ? old : v; return old; }
 inline float __shfl_down_sync(unsigned, float v, unsigned d, int w) { return sys_->down(v, d, w, __LINE__); }
 inline int __shfl_down_sync(unsigned m, int v, unsigned d, int w) { return bits_<int>(__shfl_down_sync(m, bits_<float>(v), d, w)); }
+template <class T> inline T __shfl_sync(unsigned, T v, unsigned from, int w = 32) {
+	return bits_<T>(sys_->down(bits_<float>(v), from - sys_->tid % w, w, __LINE__));
+}
+template <class T> inline T __shfl_xor_sync(unsigned m, T v, unsigned by, int w = 32) { return __shfl_sync(m, v, sys_->tid % w ^ by, w); }
 #ifdef HIP_
 template <class T> inline T __shfl_down(T v, unsigned d, int w) { return __shfl_down_sync(~0u, v, d, w); }
 #endif
@@ -105,6 +109,11 @@ inline unsigned half2_(float x, float y) {
 	unsigned r;
 	__builtin_memcpy(&r, v, 4);
 	return r;
+}
+inline void floats2_(unsigned w, float &x, float &y) {
+	_Float16 v[2];
+	__builtin_memcpy(v, &w, 4);
+	x = v[0], y = v[1];
 }
 template <class... A, int... I> void call_(void (*f)(A...), void **a, Seq_<I...>) { f(*(A *)a[I]...); }
 template <class... A> void call_(void (*f)(A...), void **a) { call_(f, a, typename Make_<sizeof...(A)>::T()); }
@@ -191,6 +200,7 @@ void swap(std::string &src) {
 	swap(src, mma + "m16n8k16.row.col.f32.f16.f16.f32 ",
 		"unsigned a_[] = {a0, a1, a2, a3}, b_[] = {b0, b1}; " + call + "16);");
 	swap(src, "asm(\"{ .reg .b16 a, b; cvt.rn.f16.f32 a, %1;", "r = half2_(x, y);");
+	swap(src, "asm(\"{ .reg .b16 a, b; mov.b32 {a, b}, %2;", "floats2_(w, x, y);");
 	swap(src, "asm(\"ex2.approx.ftz.f32 ", "r = exp2(x);");
 	swap(src, "asm(\"rcp.approx.ftz.f32 ", "r = 1.0f / x;");
 	swap(src, "asm(\"rsqrt.approx.ftz.f32 ", "r = 1.0f / sqrtf(x);");
@@ -720,7 +730,7 @@ int nvrtcCompileProgram(void *p, int n, const char *const *options) {
 		words = atoi(q.src.c_str() + q.src.find("struct Params { int v[") + 22);
 	}
 	bool waits = q.src.find(metal ? "threadgroup_barrier(" : "__syncthreads(") != std::string::npos ||
-		q.src.find("__shfl_down") != std::string::npos || q.src.find("mma.sync.") != std::string::npos ||
+		q.src.find("__shfl_") != std::string::npos || q.src.find("mma.sync.") != std::string::npos ||
 		q.src.find("__syncwarp(") != std::string::npos;
 	char about[96];
 	snprintf(about, sizeof about, "\nextern \"C\" { int about_[3] = {%d, %d, %d}; }\n", count, words, (int)waits);

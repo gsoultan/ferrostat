@@ -309,6 +309,9 @@ mod tests {
             ([9, 8, 2], &[12, 20][..], false, false, 64),
             ([16, 13, 3], &[40], true, true, 128),
             ([5, 5, 1], &[8], false, true, 1000),
+            // Of 32 and 48 tiles.
+            ([16, 32, 1], &[16], false, true, 64),
+            ([24, 31, 1], &[8, 24], false, true, 128),
         ] {
             let (n, batch, classes) = (170, 150, 5);
             let each: usize = size.iter().product();
@@ -381,11 +384,13 @@ mod tests {
                 take(&mut got, pupil.weights().unwrap()).unwrap();
                 assert_eq!(got.mix, want.mix);
                 // Turning a gradient makes most of its least directions, and so
-                // of what numbers of 16 bits leave out.
-                let most = if half { 0.2 } else { 1e-4 };
-                let near = |what: &str, a: &[f32], b: &[f32]| {
+                // of how numbers are rounded, most of all to 16 bits.
+                let most = if half { 0.2 } else { 5e-4 };
+                let mut worst = 0.0f64;
+                let mut near = |what: &str, a: &[f32], b: &[f32]| {
                     let off = off(a, b);
                     assert!(off < most, "{name}, {size:?}, {what}: {off}");
+                    worst = worst.max(off);
                 };
                 near("offsets", &got.offset, &want.offset);
                 near("head", &got.head, &want.head);
@@ -394,6 +399,66 @@ mod tests {
                     near("bias", &a.bias, &b.bias);
                     near("means", &a.mean, &b.mean);
                     near("variances", &a.var, &b.var);
+                }
+                println!("{name}, {size:?}: {worst:.6} off at most");
+            }
+        }
+    }
+
+    /// How long a picture takes on every device by how many of them go through at
+    /// a time, and with `FERROSTAT_CLOCK` where that goes.
+    #[test]
+    #[ignore = "measures"]
+    fn devices_by_lots() {
+        let (n, batch, steps, classes, size) = (4096, 1024, 8, 10, [32, 32, 3]);
+        let mut rng = Rng::seed_from_u64(3);
+        let mut below = |n: usize| (rng.next_f64() * n as f64) as usize;
+        let pixels: Vec<u8> = (0..n * 3072).map(|_| below(256) as u8).collect();
+        let y: Vec<usize> = (0..n).map(|_| below(classes)).collect();
+        let x = Pictures::new(&pixels, size).unwrap();
+        let scale = x.scale().unwrap();
+        let takes: Vec<Take> = (0..steps * batch)
+            .map(|i| seen(i % n, View::default()))
+            .collect();
+        for widths in [[32, 64, 128], [64, 256, 256]] {
+            let draw = |i: usize, to: &mut [f32]| x.draw(i, View::default(), &scale, to);
+            let mut rng = Rng::seed_from_u64(4);
+            let net = Net::new(Plan::new(size, &widths, classes), 500, draw, &mut rng).unwrap();
+            let lesson = Lesson {
+                x: &x,
+                scale: &scale,
+                y: &y,
+                smooth: 0.2,
+            };
+            let plan = lesson.plan(&net, batch, steps);
+            let rates = Rates {
+                turn: 0.1,
+                bias: [0.05, 0.0076, 0.1],
+                head: [0.6, 0.0006, 0.5],
+                offset: [0.0, 0.0076, 0.1],
+            };
+            for lot in [64, 128, 256, 512, 1024] {
+                for (name, _, pupil) in pupils(&plan, &give(&mut net.clone()), lot) {
+                    let mut pupil = pupil.unwrap();
+                    pupil.tell(&takes).unwrap();
+                    // The first time is for the device to get going.
+                    let [_, (told, took, clock)] = [0, 1].map(|_| {
+                        let start = std::time::Instant::now();
+                        (0..steps).for_each(|_| pupil.step(rates.into()).unwrap());
+                        let told = start.elapsed();
+                        // This waits for the steps.
+                        pupil.tell(&takes).unwrap();
+                        (told, start.elapsed(), pupil.clock())
+                    });
+                    let each = |t: std::time::Duration| 1e6 * t.as_secs_f64() / takes.len() as f64;
+                    println!(
+                        "{name}, {widths:?}, {lot} at a time: {:.3} us a picture, {:.3} to ask",
+                        each(took),
+                        each(told),
+                    );
+                    if let Some(clock) = clock {
+                        println!("{clock}");
+                    }
                 }
             }
         }

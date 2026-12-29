@@ -167,7 +167,8 @@ pub fn default_device() -> Device {
 /// to find out what to make faster: how long each took, how often it ran, and the
 /// first words of its body. Only CUDA and ROCm devices tell, and only if the
 /// environment had the variable `FERROSTAT_CLOCK` when the device was first used,
-/// for keeping the times costs some.
+/// for keeping the times costs some. If it was `each`, the last launches follow one
+/// by one.
 ///
 /// ```no_run
 /// use ferrostat::engine::{device_clock, Device};

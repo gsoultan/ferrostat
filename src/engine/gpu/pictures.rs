@@ -14,6 +14,11 @@
 //! sums. The points are 0, ±√½, ±√2 and infinity, not the usual 0, ±1, ±2 and
 //! infinity: with those, rounding costs half as much. What a layer puts out is
 //! kept as it is, and normalized, bent and transformed by whoever reads it.
+//!
+//! GPUs with tensor cores have kernels of their own ([`cores`]) for the way
+//! through the network and back.
+
+mod cores;
 
 use super::dialect::{Dialect, Ty, GROUP};
 use super::gemm::Matrix;
@@ -173,24 +178,24 @@ const HELP: &str = "#define RA 0.70710678f
 #define RB 1.41421356f
 DECL void into_(THREAD float* v, int s) {
 	float a = v[0], b = v[s], c = v[2 * s], d = v[3 * s], e = v[4 * s], f = v[5 * s];
-	float p = 2.0f * c - e, q = RA * (2.0f * b - d), r = e - 0.5f * c, t = RB * (d - 0.5f * b);
-	v[0] = a - 2.5f * c + e; v[s] = p + q; v[2 * s] = p - q;
-	v[3 * s] = r + t; v[4 * s] = r - t; v[5 * s] = b - 2.5f * d + f;
+	float p = fma(2.0f, c, -e), q = fma(2.0f, b, -d), r = fma(-0.5f, c, e), t = fma(-0.5f, b, d);
+	v[0] = fma(-2.5f, c, a) + e; v[s] = fma(RA, q, p); v[2 * s] = fma(-RA, q, p);
+	v[3 * s] = fma(RB, t, r); v[4 * s] = fma(-RB, t, r); v[5 * s] = fma(-2.5f, d, b) + f;
 }
 DECL void from_(THREAD float* v, int s) {
 	float a = v[0], f = v[5 * s];
-	float p = v[s] + v[2 * s], q = RA * (v[s] - v[2 * s]), r = v[3 * s] + v[4 * s], t = RB * (v[3 * s] - v[4 * s]);
-	v[s] = 2.0f * q - 0.5f * t + f; v[2 * s] = 2.0f * p - 2.5f * a - 0.5f * r;
-	v[3 * s] = t - q - 2.5f * f; v[4 * s] = a - p + r;
+	float p = v[s] + v[2 * s], q = v[s] - v[2 * s], r = v[3 * s] + v[4 * s], t = v[3 * s] - v[4 * s];
+	v[s] = fma(RB, q, fma(-RA, t, f)); v[2 * s] = fma(2.0f, p, fma(-2.5f, a, -0.5f * r));
+	v[3 * s] = fma(RB, t, fma(-RA, q, -2.5f * f)); v[4 * s] = a - p + r;
 }
 DECL void read_(THREAD float* v, int s) {
-	float p = v[s] + v[2 * s], q = RA * (v[s] - v[2 * s]), r = v[3 * s] + v[4 * s], t = RB * (v[3 * s] - v[4 * s]);
-	v[0] = v[0] + p + r; v[s] = q + t; v[2 * s] = 0.5f * p + 2.0f * r; v[3 * s] = 0.5f * q + 2.0f * t + v[5 * s];
+	float p = v[s] + v[2 * s], q = v[s] - v[2 * s], r = v[3 * s] + v[4 * s], t = v[3 * s] - v[4 * s];
+	v[0] = v[0] + p + r; v[s] = RA * fma(2.0f, t, q); v[2 * s] = fma(0.5f, p, 2.0f * r); v[3 * s] = fma(0.5f * RA, q, fma(2.0f * RB, t, v[5 * s]));
 }
 DECL void spread_(THREAD float* v, int s) {
 	float a = v[0], b = v[s], c = v[2 * s], d = v[3 * s];
-	float p = a + 0.5f * c, q = RA * (b + 0.5f * d), r = a + 2.0f * c, t = RB * (b + 2.0f * d);
-	v[s] = p + q; v[2 * s] = p - q; v[3 * s] = r + t; v[4 * s] = r - t; v[5 * s] = d;
+	float p = fma(0.5f, c, a), q = fma(0.5f, d, b), r = fma(2.0f, c, a), t = fma(2.0f, d, b);
+	v[s] = fma(RA, q, p); v[2 * s] = fma(-RA, q, p); v[3 * s] = fma(RB, t, r); v[4 * s] = fma(-RB, t, r); v[5 * s] = d;
 }
 DECL void weigh_(THREAD float* v, int s) {
 	float a = v[0], b = v[s], c = v[2 * s];
@@ -636,18 +641,38 @@ const SUM: &str = "
 	}
 ";
 
-/// The source of a kernel, with the constants above.
-fn source(d: Dialect, consts: &str, t: &Text<'_>) -> String {
+/// The source of a kernel, with the constants above and what else `helps` it.
+fn source(d: Dialect, consts: &str, helps: &[&str], t: &Text<'_>) -> String {
     let consts = format!(
         "#define SHARD {SHARD}\n#define CHANNELS {CHANNELS}\n#define PART {PART}\n\
          #define UP {UP:?}f\n#define EPS {EPS:?}f\n#define STEEP {STEEP:?}f\n\
          #define FRESH {FRESH:?}f\n#define QUICK {QUICK:?}f\n#define SLOW {SLOW:?}f\n{consts}"
     );
-    text::source(d, &[&consts, HELP], t)
+    text::source(d, &[&[&consts, HELP], helps].concat(), t)
 }
 
 /// The kernels.
 struct Kernels {
+    way: Way,
+    total: u64,
+    push: u64,
+    gather: u64,
+    poly: u64,
+    sum: u64,
+    hold: u64,
+    /// Products of [`KINDS`].
+    times: Times,
+}
+
+/// The kernels that take pictures through the network and back, and lay weights
+/// out at the points.
+enum Way {
+    Plain(Plain),
+    Cores(cores::Kernels),
+}
+
+/// Those that any GPU runs.
+struct Plain {
     look: u64,
     into: u64,
     /// Without pooling, and with it.
@@ -661,45 +686,83 @@ struct Kernels {
     sums: u64,
     spread: [u64; 2],
     back: u64,
-    total: u64,
-    push: u64,
-    gather: u64,
-    poly: u64,
     turn: u64,
-    sum: u64,
-    hold: u64,
-    /// Products of [`KINDS`].
-    times: Times,
 }
 
-/// Kernels, for how many colours and whether of bytes, and their device.
-type Kept = (Arc<dyn Driver>, (usize, bool), Arc<Kernels>);
+/// Kernels, for how many colours, whether of bytes and whether for tensor cores,
+/// and their device.
+type Kept = (Arc<dyn Driver>, (usize, bool, bool), Arc<Kernels>);
 
 /// The kernels compiled so far, which live as long as the program.
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
 impl Kernels {
-    fn kept(dev: &Arc<dyn Driver>, colours: usize, bytes: bool) -> Result<Arc<Self>> {
-        let what = (colours, bytes);
+    fn kept(dev: &Arc<dyn Driver>, colours: usize, bytes: bool, cores: bool) -> Result<Arc<Self>> {
+        let what = (colours, bytes, cores);
         let mut all = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(k) = (all.iter()).find(|k| Arc::ptr_eq(&k.0, dev) && k.1 == what) {
             return Ok(Arc::clone(&k.2));
         }
-        let k = Arc::new(Self::new(&**dev, colours, bytes)?);
+        let way = if cores {
+            Way::Cores(cores::Kernels::new(&**dev, colours, bytes)?)
+        } else {
+            Way::Plain(Plain::new(&**dev, colours, bytes)?)
+        };
+        let k = Arc::new(Self::new(&**dev, way)?);
         all.push((Arc::clone(dev), what, Arc::clone(&k)));
         Ok(k)
     }
 
+    fn new(dev: &dyn Driver, way: Way) -> Result<Self> {
+        use Ty::F;
+        let make = |outs: &[Ty], ins: &[Ty], params: &[&str], body: &str| {
+            compile(dev, "", outs, ins, params, body)
+        };
+        // Nothing else multiplies numbers of a map.
+        let kinds = match way {
+            Way::Plain(_) => &KINDS[..],
+            Way::Cores(_) => &KINDS[..1],
+        };
+        Ok(Self {
+            total: make(
+                &[F, F, F],
+                &[F, F],
+                &["ghosts", "out", "rows", "keep"],
+                TOTAL,
+            )?,
+            push: make(&[F, F], &[F], &["n", "rate", "pull", "most"], PUSH)?,
+            gather: make(&[F, F], &[F], &["n"], GATHER)?,
+            poly: make(&[F], &[F, F], &["k", "start"], POLY)?,
+            sum: make(&[F], &[F], &["n"], SUM)?,
+            hold: make(&[F], &[F], &["n", "from", "by", "add"], HOLD)?,
+            times: Times::new(dev, kinds)?,
+            way,
+        })
+    }
+}
+
+fn compile(
+    dev: &dyn Driver,
+    consts: &str,
+    outs: &[Ty],
+    ins: &[Ty],
+    params: &[&str],
+    body: &str,
+) -> Result<u64> {
+    let t = Text {
+        outs,
+        ins,
+        params,
+        body,
+    };
+    dev.compile(&source(dev.dialect(), consts, &[], &t))
+}
+
+impl Plain {
     fn new(dev: &dyn Driver, colours: usize, bytes: bool) -> Result<Self> {
         use Ty::{Byte as B, Real as R, F, I};
         let make = |consts: &str, outs: &[Ty], ins: &[Ty], params: &[&str], body: &str| {
-            let t = Text {
-                outs,
-                ins,
-                params,
-                body,
-            };
-            dev.compile(&source(dev.dialect(), consts, &t))
+            compile(dev, consts, outs, ins, params, body)
         };
         let pooled = ["#define POOL 0\n", "#define POOL 1\n"];
         let both = |f: &dyn Fn(&str) -> Result<u64>| -> Result<[u64; 2]> {
@@ -746,32 +809,24 @@ impl Kernels {
                 &["lot", "h", "w", "inp", "ghost", "tiles", "each", "across"],
                 BACK,
             )?,
-            total: make(
-                "",
-                &[F, F, F],
-                &[F, F],
-                &["ghosts", "out", "rows", "keep"],
-                TOTAL,
-            )?,
-            push: make("", &[F, F], &[F], &["n", "rate", "pull", "most"], PUSH)?,
-            gather: make("", &[F, F], &[F], &["n"], GATHER)?,
-            poly: make("", &[F], &[F, F], &["k", "start"], POLY)?,
             turn: make("", &[F, R, F], &[F, F], &["n", "out", "rate"], TURN)?,
-            sum: make("", &[F], &[F], &["n"], SUM)?,
-            hold: make("", &[F], &[F], &["n", "from", "by", "add"], HOLD)?,
-            times: Times::new(dev, &KINDS)?,
         })
     }
 }
 
 /// What a convolution learns.
 struct Side {
+    /// The layer, whose channels some kernels have more of than there are, and
+    /// how many inputs and outputs it really has.
     at: Layer,
+    real: [usize; 2],
     /// The weights, and the momentum of what moves them.
     w: Mem,
     first: Mem,
-    /// The weights at the points, and the gradient by them.
+    /// The weights at the points, for tensor cores also as the way back reads
+    /// them, and the gradient by them.
     ww: Mem,
+    wt: Mem,
     gw: Mem,
     /// Sums of the weights' squares, and their sum.
     parts: Mem,
@@ -839,8 +894,9 @@ pub(crate) struct Pupil {
     /// turned.
     push: Mem,
     turned: [Mem; 2],
-    /// Sums over parts of a lot's channels.
-    parts: Mem,
+    /// Sums over parts of a lot's channels: for tensor cores of maps, and of the
+    /// slopes by them.
+    parts: [Mem; 2],
     gram: [Mem; 3],
     errors: Mem,
 }
@@ -848,7 +904,8 @@ pub(crate) struct Pupil {
 impl Pupil {
     /// Brings pictures and a network to a device.
     pub fn new(device: Device, plan: &Plan<'_>, start: &Weights) -> Result<Self> {
-        Self::over(&opened(device)?, plan, start, LOT)
+        let dev = opened(device)?;
+        Self::over(&dev, plan, start, lot_for(&*dev, plan))
     }
 
     /// The same, with about `lot` pictures at a time.
@@ -900,9 +957,35 @@ impl Pupil {
         for l in &plan.layers {
             takes_pictures(l.h, l.w)?;
         }
-        let points = |l: &Layer, c: usize| POINTS * lot * l.tiles() * c;
+        let cores = cores::take(&**dev, plan);
+        let short = cores || dev.dialect().half;
+        // Kernels for tensor cores have channels by the block, the last of them
+        // of zeros.
+        let some = |channels: usize| {
+            if cores {
+                cores::whole(channels)
+            } else {
+                channels
+            }
+        };
+        let wider = |l: &Layer| Layer {
+            inp: some(l.inp),
+            out: some(l.out),
+            ..*l
+        };
+        let all: Vec<Layer> = plan.layers.iter().map(wider).collect();
+        let (deep, wide) = (some(patch), some(width));
+        // Tiles at the points.
+        let rows = |l: &Layer| {
+            if cores {
+                cores::rows(l, lot)
+            } else {
+                lot * l.tiles()
+            }
+        };
+        let points = |l: &Layer, c: usize| POINTS * rows(l) * c;
         let held = count.saturating_add(plan.room.saturating_mul(each));
-        let sizes = plan.layers.iter().flat_map(|l| {
+        let sizes = all.iter().flat_map(|l| {
             [
                 points(l, l.inp.max(l.out)),
                 POINTS * l.inp * l.out,
@@ -913,7 +996,7 @@ impl Pupil {
         if most.is_none_or(|m| m > i32::MAX as usize / 2) {
             return bad("too much for a GPU's numbers");
         }
-        let real = |n: usize| Mem::new(dev, Self::words(&**dev, n));
+        let real = |n: usize| Mem::new(dev, if short { n.div_ceil(2) } else { n });
         let new = |n: usize| Mem::new(dev, n);
         // What only one that learns needs.
         let own = |n: usize| if learns { n } else { 0 };
@@ -924,40 +1007,59 @@ impl Pupil {
         };
         let zeros = |n: usize| with(&try_zeros(n)?);
         let ghosts = plan.batch.div_ceil(SHARD);
-        let mut layers = Vec::with_capacity(plan.layers.len());
-        for (&l, [w, bias, mean, var]) in plan.layers.iter().zip(&start.layers) {
-            let pairs = l.inp * l.out;
-            let mut moments = new(2 * ghosts * l.out)?;
+        let mut layers = Vec::with_capacity(all.len());
+        for ((&at, l), w) in all.iter().zip(&plan.layers).zip(&start.layers) {
+            let pairs = at.inp * at.out;
+            let of = |v: &[f32]| fit(v, [1, l.out], [1, at.out]);
+            let [bias, mean, var] = [of(&w[1])?, of(&w[2])?, of(&w[3])?];
+            let mut moments = new(2 * ghosts * at.out)?;
             if !learns {
                 let of = |(m, v): (&f32, &f32)| [*m, 1.0 / (v + EPS).sqrt()];
-                let kept: Vec<f32> = mean.iter().zip(var).flat_map(of).collect();
+                let kept: Vec<f32> = mean.iter().zip(&var).flat_map(of).collect();
                 moments.write(bytes_of(&kept.repeat(ghosts)))?;
             }
             layers.push(Side {
-                at: l,
-                w: with(w)?,
+                at,
+                real: [l.inp, l.out],
+                w: with(&fit(&w[0], [l.inp, l.out], [at.inp, at.out])?)?,
                 first: zeros(own(TAPS * pairs))?,
                 ww: real(POINTS * pairs)?,
+                wt: real(if cores { POINTS * pairs } else { 0 })?,
                 gw: new(own(POINTS * pairs))?,
                 parts: new(pairs.div_ceil(GROUP))?,
                 long: zeros(1)?,
-                bias: with(bias)?,
-                slow: zeros(own(l.out))?,
-                mean: with(mean)?,
-                var: with(var)?,
-                points: real(points(&l, l.inp))?,
-                map: real(lot * l.after() * l.out)?,
-                places: new((lot * l.tiles() * l.out).div_ceil(4))?,
+                bias: with(&bias)?,
+                slow: zeros(own(at.out))?,
+                mean: with(&mean)?,
+                var: with(&var)?,
+                points: real(points(&at, at.inp))?,
+                map: real(lot * at.after() * at.out)?,
+                places: new((rows(&at) * at.out).div_ceil(4))?,
                 moments,
-                sums: new(own(2 * ghosts * l.out))?,
+                sums: new(own(2 * ghosts * at.out))?,
             });
         }
-        let widest = |f: &dyn Fn(&Layer) -> usize| plan.layers.iter().map(f).max().unwrap_or(0);
-        let before = widest(&|l| l.h * l.w * l.inp).max(ends * width);
-        let across = widest(&|l| points(l, l.inp.max(l.out)));
+        let widest = |f: &dyn Fn(&Layer) -> usize| all.iter().map(f).max().unwrap_or(0);
+        let before = widest(&|l| l.h * l.w * l.inp).max(ends * wide);
         let grams = widest(&|l| (TAPS * l.inp).min(l.out).pow(2));
         let taps = widest(&|l| TAPS * l.inp * l.out);
-        let wide = widest(&|l| l.out).max(patch);
+        let most = widest(&|l| l.out).max(deep);
+        // Maps at the points that only one kernel after another needs.
+        let spare = if cores {
+            [real(own(widest(&|l| points(l, l.out))))?, real(0)?]
+        } else {
+            let n = widest(&|l| points(l, l.inp.max(l.out)));
+            [real(n)?, real(own(n))?]
+        };
+        let parts = if cores {
+            let [maps, slopes] = cores::sums(&all, lot);
+            [new(maps)?, new(own(slopes))?]
+        } else {
+            let of =
+                |size: usize, c: usize| 2 * lot.div_ceil(SHARD) * (SHARD * size).div_ceil(PART) * c;
+            let n = widest(&|l| of(l.after(), l.out)).max(of(h * w, patch));
+            [new(own(n))?, new(0)?]
+        };
         let mut pixels = match plan.pixels {
             Pixels::Bytes(_) => new(held.div_ceil(4))?,
             Pixels::Floats(_) => new(held)?,
@@ -969,18 +1071,16 @@ impl Pupil {
         let mut labels = new(n + plan.room)?;
         let classes: Vec<i32> = plan.labels.iter().map(|&y| int(y)).collect();
         labels.write(bytes(&classes))?;
-        let mut still = new(2 * ghosts * patch)?;
-        still.write(bytes_of(&[0.0f32, 1.0].repeat(ghosts * patch)))?;
+        let mut still = new(2 * ghosts * deep)?;
+        still.write(bytes_of(&[0.0f32, 1.0].repeat(ghosts * deep)))?;
         let mut words = try_vec(own((2 * plan.steps * plan.batch).max(plan.room)), 0)?;
         words.clear();
         let scale: Vec<f32> = plan.scale.iter().flatten().copied().collect();
         let mut errors = new(1)?;
         errors.write(&[0; 4])?;
-        let of =
-            |size: usize, c: usize| 2 * lot.div_ceil(SHARD) * (SHARD * size).div_ceil(PART) * c;
-        let parts = widest(&|l| of(l.after(), l.out)).max(of(h * w, patch));
+        let bytes = matches!(plan.pixels, Pixels::Bytes(_));
         let me = Self {
-            k: Kernels::kept(dev, colours, matches!(plan.pixels, Pixels::Bytes(_)))?,
+            k: Kernels::kept(dev, colours, bytes, cores)?,
             size: plan.size,
             apart: plan.apart,
             classes: plan.classes,
@@ -998,22 +1098,26 @@ impl Pupil {
             mix: with(&start.mix)?,
             offset: with(&start.offset)?,
             pace: zeros(patch)?,
-            first: real(lot * h * w * patch)?,
+            first: real(lot * h * w * deep)?,
             still,
-            zero: zeros(patch)?,
-            sums: new(2 * ghosts * patch)?,
-            head: with(&start.head)?,
-            drift: zeros(own(width * plan.classes))?,
-            grad: new(own(width * plan.classes))?,
-            tops: new(lot * width)?,
-            at: new(lot * width)?,
-            slopes: new(own(lot * width))?,
+            zero: zeros(deep)?,
+            sums: new(2 * ghosts * deep)?,
+            head: with(&fit(
+                &start.head,
+                [width, plan.classes],
+                [wide, plan.classes],
+            )?)?,
+            drift: zeros(own(wide * plan.classes))?,
+            grad: new(own(wide * plan.classes))?,
+            tops: new(lot * wide)?,
+            at: new(lot * wide)?,
+            slopes: new(own(lot * wide))?,
             answers: new(lot * plan.classes)?,
             delta: [real(own(lot * before))?, real(own(lot * before))?],
-            spare: [real(across)?, real(own(across))?],
-            push: new(own(wide))?,
+            spare,
+            push: new(own(most))?,
             turned: [new(own(taps))?, zeros(taps)?],
-            parts: new(own(parts))?,
+            parts,
             gram: [new(own(grams))?, new(own(grams))?, new(own(grams))?],
             layers,
             errors,
@@ -1025,13 +1129,16 @@ impl Pupil {
         Ok(me)
     }
 
-    /// The words of so many numbers of a map.
-    fn words(dev: &dyn Driver, n: usize) -> usize {
-        if dev.dialect().half {
-            n.div_ceil(2)
-        } else {
-            n
-        }
+    /// Whether maps have numbers of 16 bits.
+    #[cfg(test)]
+    fn short(&self) -> bool {
+        self.dev.dialect().half || matches!(self.k.way, Way::Cores(_))
+    }
+
+    /// Where the device's time went, if it has a clock.
+    #[cfg(test)]
+    pub(crate) fn clock(&self) -> Option<String> {
+        self.dev.clock()
     }
 
     /// Says which pictures the next steps take, a batch for each. It waits for
@@ -1118,7 +1225,10 @@ impl Pupil {
 
     /// Takes `lot` pictures, the `first`th told and on, through the network.
     fn ahead(&self, first: usize, ghost: usize, lot: usize) -> Result<()> {
-        let k = &*self.k;
+        let k = match &self.k.way {
+            Way::Plain(k) => k,
+            Way::Cores(k) => return cores::ahead(self, k, first, ghost, lot),
+        };
         let [h, w, colours] = self.size;
         let [down, across, deep] = self.apart;
         self.go(
@@ -1159,7 +1269,7 @@ impl Pupil {
                 &Self::tiles(l, lot, ghost, l.out),
             )?;
             if self.learns {
-                let (parts, map) = (self.parts.device()?, s.map.device()?);
+                let (parts, map) = (self.parts[0].device()?, s.map.device()?);
                 let of = [lot, l.after(), l.out, ghost];
                 self.go(k.moments, Self::slices(of), &[parts, map], &of.map(int))?;
                 let bufs = [s.moments.device()?, parts, map];
@@ -1171,11 +1281,14 @@ impl Pupil {
     }
 
     /// What the network says of the lot that went ahead last, not yet over its
-    /// width.
+    /// width. Tensor cores have said it on the way.
     fn say(&self, last: &Side, ghost: usize, lot: usize) -> Result<()> {
+        let Way::Plain(k) = &self.k.way else {
+            return Ok(());
+        };
         let n = last.at.out;
         self.go(
-            self.k.top,
+            k.top,
             lot * n,
             &[
                 self.tops.device()?,
@@ -1212,11 +1325,11 @@ impl Pupil {
     }
 
     /// Sums up the slopes by a map's normalized numbers.
-    fn lean(&self, of: [usize; 4], sums: &Mem, bufs: [&Mem; 4]) -> Result<()> {
+    fn lean(&self, k: &Plain, of: [usize; 4], sums: &Mem, bufs: [&Mem; 4]) -> Result<()> {
         let [d, map, moments, bias] = bufs;
-        let parts = self.parts.device()?;
+        let parts = self.parts[0].device()?;
         self.go(
-            self.k.lean,
+            k.lean,
             Self::slices(of),
             &[
                 parts,
@@ -1228,13 +1341,12 @@ impl Pupil {
             &of.map(int),
         )?;
         let bufs = [sums.device()?, parts];
-        self.go(self.k.sums, Self::shards(of), &bufs, &of.map(int))
+        self.go(k.sums, Self::shards(of), &bufs, &of.map(int))
     }
 
     /// The gradients of the lot that went ahead last, added to those of the
     /// lots before unless it is the `first`.
     fn back(&self, ghost: usize, lot: usize, first: bool, offsets: bool) -> Result<()> {
-        let k = &*self.k;
         let Some(last) = self.layers.last() else {
             return Ok(());
         };
@@ -1243,23 +1355,25 @@ impl Pupil {
         let ends = [lot, size, n, ghost].map(int);
         let by = 1.0 / n as f32;
         let classes = self.classes;
-        self.say(last, ghost, lot)?;
-        self.go(
-            k.loss,
-            lot,
-            &[
-                self.answers.device()?,
-                self.takes.device()?,
-                self.labels.device()?,
-            ],
-            &[
-                int(lot),
-                int(start),
-                int(classes),
-                bits(by),
-                bits(self.smooth),
-            ],
-        )?;
+        if let Way::Plain(k) = &self.k.way {
+            self.say(last, ghost, lot)?;
+            self.go(
+                k.loss,
+                lot,
+                &[
+                    self.answers.device()?,
+                    self.takes.device()?,
+                    self.labels.device()?,
+                ],
+                &[
+                    int(lot),
+                    int(start),
+                    int(classes),
+                    bits(by),
+                    bits(self.smooth),
+                ],
+            )?;
+        }
         self.times(
             0,
             (matrix(lot, n, true), matrix(lot, classes, false)),
@@ -1271,6 +1385,10 @@ impl Pupil {
                 self.answers.device()?,
             ],
         )?;
+        let k = match &self.k.way {
+            Way::Plain(k) => k,
+            Way::Cores(k) => return cores::back(self, k, ghost, lot, first, offsets),
+        };
         self.times(
             0,
             (matrix(lot, classes, false), matrix(n, classes, true)),
@@ -1293,7 +1411,7 @@ impl Pupil {
             let l = &s.at;
             let rows = lot * l.tiles();
             let of = [lot, l.after(), l.out, ghost];
-            self.lean(of, &s.sums, [d, &s.map, &s.moments, &s.bias])?;
+            self.lean(k, of, &s.sums, [d, &s.map, &s.moments, &s.bias])?;
             self.go(
                 k.spread[usize::from(l.pool)],
                 rows * l.out,
@@ -1332,7 +1450,7 @@ impl Pupil {
         }
         let [h, w, colours] = self.size;
         let bufs = [d, &self.first, &self.still, &self.zero];
-        self.lean([lot, h * w, 8 * colours, ghost], &self.sums, bufs)
+        self.lean(k, [lot, h * w, 8 * colours, ghost], &self.sums, bufs)
     }
 
     /// Moves everything by the gradients of the batch.
@@ -1380,10 +1498,10 @@ impl Pupil {
             rates.head,
         )?;
         if offsets {
-            let n = self.offset.words();
+            let (n, deep) = (self.offset.words(), self.zero.words());
             self.go(
                 k.total,
-                n,
+                deep,
                 &[
                     self.push.device()?,
                     self.zero.device()?,
@@ -1391,7 +1509,7 @@ impl Pupil {
                     self.sums.device()?,
                     self.still.device()?,
                 ],
-                &[ghosts, int(n), rows, 0],
+                &[ghosts, int(deep), rows, 0],
             )?;
             push(&self.offset, &self.pace, &self.push, n, rates.offset)?;
         }
@@ -1439,18 +1557,21 @@ impl Pupil {
     /// Moves a layer's weights, and lays them out at the points.
     fn turn(&self, s: &Side, rate: f32) -> Result<()> {
         let pairs = s.at.inp * s.at.out;
-        self.go(
-            self.k.turn,
-            pairs,
-            &[
-                s.w.device()?,
-                s.ww.device()?,
-                s.parts.device()?,
-                self.turned[1].device()?,
-                s.long.device()?,
-            ],
-            &[int(pairs), int(s.at.out), bits(rate)],
-        )?;
+        match &self.k.way {
+            Way::Plain(k) => self.go(
+                k.turn,
+                pairs,
+                &[
+                    s.w.device()?,
+                    s.ww.device()?,
+                    s.parts.device()?,
+                    self.turned[1].device()?,
+                    s.long.device()?,
+                ],
+                &[int(pairs), int(s.at.out), bits(rate)],
+            )?,
+            Way::Cores(k) => cores::turn(self, k, s, rate)?,
+        }
         self.go(
             self.k.sum,
             GROUP,
@@ -1461,15 +1582,17 @@ impl Pupil {
 
     /// The network as it is now.
     pub fn weights(self) -> Result<Weights> {
-        let of = |m: &Mem| m.host().map(<[f32]>::to_vec);
-        let layers = self.layers.iter();
+        let layer = |s: &Side| {
+            let of = |m: &Mem| fit(m.host()?, [1, s.at.out], [1, s.real[1]]);
+            let w = fit(s.w.host()?, [s.at.inp, s.at.out], s.real)?;
+            Ok([w, of(&s.bias)?, of(&s.mean)?, of(&s.var)?])
+        };
+        let (own, real) = self.layers.last().map_or((1, 1), |s| (s.at.out, s.real[1]));
         Ok(Weights {
-            mix: of(&self.mix)?,
-            offset: of(&self.offset)?,
-            layers: layers
-                .map(|s| Ok([of(&s.w)?, of(&s.bias)?, of(&s.mean)?, of(&s.var)?]))
-                .collect::<Result<_>>()?,
-            head: of(&self.head)?,
+            mix: self.mix.host()?.to_vec(),
+            offset: self.offset.host()?.to_vec(),
+            layers: self.layers.iter().map(layer).collect::<Result<_>>()?,
+            head: fit(self.head.host()?, [own, self.classes], [real, self.classes])?,
         })
     }
 }
@@ -1492,7 +1615,8 @@ impl Seer {
     /// Brings a network to a device, for pictures like those of `plan`, of which
     /// it takes none itself, seen in up to `ways` ways.
     pub fn new(device: Device, plan: &Plan<'_>, start: &Weights, ways: usize) -> Result<Self> {
-        Self::over(&opened(device)?, plan, start, ways, LOT)
+        let dev = opened(device)?;
+        Self::over(&dev, plan, start, ways, lot_for(&*dev, plan))
     }
 
     fn over(
@@ -1567,7 +1691,7 @@ impl Seer {
             return Ok(());
         };
         let held = self.held.written();
-        let by = 1.0 / last.at.out as f32;
+        let by = 1.0 / last.real[1] as f32;
         for (i, (_, share)) in ways.iter().enumerate() {
             for from in (0..n).step_by(net.lot) {
                 let lot = net.lot.min(n - from);
@@ -1596,6 +1720,29 @@ fn try_zeros(n: usize) -> Result<Vec<f32>> {
     try_vec(n, 0.0)
 }
 
+/// About how many pictures go through a network at a time.
+fn lot_for(dev: &dyn Driver, plan: &Plan<'_>) -> usize {
+    if cores::take(dev, plan) {
+        cores::LOT
+    } else {
+        LOT
+    }
+}
+
+/// Matrices of so many rows and columns with others: the last ones are gone, or
+/// those that there weren't are of zeros.
+fn fit(v: &[f32], from: [usize; 2], to: [usize; 2]) -> Result<Vec<f32>> {
+    let ([rows, cols], [down, across]) = (from.map(|n| n.max(1)), to.map(|n| n.max(1)));
+    let mut all = try_zeros(v.len() / (rows * cols) * down * across)?;
+    for (to, v) in all.chunks_mut(down * across).zip(v.chunks(rows * cols)) {
+        for (to, v) in to.chunks_mut(across).zip(v.chunks(cols)) {
+            let n = to.len().min(v.len());
+            to[..n].copy_from_slice(&v[..n]);
+        }
+    }
+    Ok(all)
+}
+
 /// The network as it answers on every device there is to test, with `lot`
 /// pictures at a time.
 #[cfg(test)]
@@ -1607,7 +1754,8 @@ pub(crate) fn seers(
 ) -> Vec<(&'static str, bool, Result<Seer>)> {
     let all = super::tests::devices().iter();
     let over = |dev| Seer::over(dev, plan, start, ways, lot);
-    all.map(|(name, dev)| (*name, dev.dialect().half, over(dev)))
+    all.map(|(name, dev)| (*name, over(dev)))
+        .map(|(name, s)| (name, s.as_ref().is_ok_and(|s| s.net.short()), s))
         .collect()
 }
 
@@ -1620,6 +1768,7 @@ pub(crate) fn pupils(
 ) -> Vec<(&'static str, bool, Result<Pupil>)> {
     let all = super::tests::devices().iter();
     let over = |dev| Pupil::over(dev, plan, start, lot);
-    all.map(|(name, dev)| (*name, dev.dialect().half, over(dev)))
+    all.map(|(name, dev)| (*name, over(dev)))
+        .map(|(name, net)| (name, net.as_ref().is_ok_and(Pupil::short), net))
         .collect()
 }
