@@ -10,9 +10,10 @@
 //! turned into the nearest matrix whose rows are at right angles and equally
 //! long, so that rare directions are learned as fast as common ones. Here that
 //! is done to [`BLOCK`] rows at a time and not to the whole layer: networks
-//! come out as good, and it costs a fraction. The biases and the last layer
-//! move by AdamW.
+//! come out as good, and it costs a fraction. The biases, the last layer and
+//! what bends the first one's lines move by AdamW.
 
+use super::knots::{Basis, Lined};
 use super::tree::simd::fused;
 use super::try_vec;
 use crate::engine::wide;
@@ -21,6 +22,7 @@ use crate::random::Rng;
 use crate::tensor::gemm::{gemm, Mat};
 use looma::prelude::*;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Rows that a thread takes at a time.
 const SHARD: usize = 256;
@@ -30,6 +32,11 @@ const PART: usize = 1 << 12;
 
 /// The most rows of a layer's weights that are turned together.
 const BLOCK: usize = 32;
+
+/// How many times as far as a number in the weights of the first layer's lines
+/// those of its pieces move. Few rows are on each, and what they say is soon
+/// lost among what the others do.
+const BENDS: f64 = 10.0;
 
 /// The share of the momentum that a step keeps.
 const MOMENTUM: f32 = 0.95;
@@ -132,6 +139,70 @@ pub(super) fn silu(z: &mut [f32]) {
     );
 }
 
+/// Adds `bias` to each row of `z`.
+pub(super) fn offset(z: &mut [f32], bias: &[f32]) {
+    wide(
+        #[inline(always)]
+        || {
+            for z in z.chunks_exact_mut(bias.len()) {
+                z.iter_mut().zip(bias).for_each(|(z, b)| *z += b);
+            }
+        },
+    );
+}
+
+/// Calls `lanes` for all of `n` numbers in a row, for 16 at a time and then for
+/// one, with that and the number of the first. Loops over rows of a few vectors
+/// take a fraction of the time where the compiler knows how long they are.
+macro_rules! by_lanes {
+    ($n:expr, $lanes:ident($($a:expr),*)) => {
+        let whole = $n - $n % 16;
+        for at in (0..whole).step_by(16) {
+            $lanes::<16>(at, $($a),*);
+        }
+        for at in whole..$n {
+            $lanes::<1>(at, $($a),*);
+        }
+    };
+}
+pub(super) use by_lanes;
+
+/// The `W` numbers of a row from `at` on.
+#[inline(always)]
+pub(super) fn take<const W: usize>(row: &[f32], at: usize) -> [f32; W] {
+    let lanes = row.get(at..at + W).and_then(|r| r.first_chunk());
+    lanes.copied().unwrap_or([0.0; W])
+}
+
+/// Writes `W` numbers of a row from `at` on.
+#[inline(always)]
+pub(super) fn put<const W: usize>(row: &mut [f32], at: usize, v: [f32; W]) {
+    if let Some(r) = row.get_mut(at..at + W).and_then(|r| r.first_chunk_mut()) {
+        *r = v;
+    }
+}
+
+/// Writes the sum of the rows of `z` to `sum`.
+fn total(z: &[f32], sum: &mut [f32]) {
+    #[inline(always)]
+    fn lanes<const W: usize>(at: usize, z: &[f32], sum: &mut [f32]) {
+        let mut all = [0.0; W];
+        for z in z.chunks_exact(sum.len()) {
+            let z = take::<W>(z, at);
+            for i in 0..W {
+                all[i] += z[i];
+            }
+        }
+        put(sum, at, all);
+    }
+    wide(
+        #[inline(always)]
+        || {
+            by_lanes!(sum.len(), lanes(z, sum));
+        },
+    );
+}
+
 /// Where layer `l`'s weights, `[in, out]`, and then its biases start.
 fn starts(widths: &[usize]) -> Vec<usize> {
     let mut at = 0;
@@ -148,12 +219,14 @@ fn starts(widths: &[usize]) -> Vec<usize> {
 /// What one shard computes with.
 struct Shard {
     /// Each layer's inputs, the first those of the network.
-    inputs: Vec<Vec<f32>>,
-    slopes: Vec<Vec<f32>>,
+    inputs: Vec<Lined>,
+    /// Slopes by the first layer's table.
+    table: Lined,
+    slopes: Vec<Lined>,
     /// The outputs, then the losses' slopes by them.
-    out: Vec<f32>,
+    out: Lined,
     /// Slopes by a layer's outputs, and room for those by its inputs.
-    delta: [Vec<f32>; 2],
+    delta: [Lined; 2],
     grads: Vec<f32>,
     loss: f64,
     done: Result<()>,
@@ -161,6 +234,11 @@ struct Shard {
 
 /// A network and what training it takes.
 pub(super) struct Dense {
+    /// How numbers enter the first layer.
+    basis: Arc<Basis>,
+    /// What it computes with.
+    table: Lined,
+    /// By layer the rows of weights, then the outputs.
     widths: Vec<usize>,
     /// By layer the weights, `[in, out]`, then the biases.
     pub params: Vec<f32>,
@@ -174,8 +252,13 @@ pub(super) struct Dense {
 }
 
 impl Dense {
-    /// A network with random weights, for batches of `batch` rows.
-    pub fn new(widths: &[usize], batch: usize, rng: &mut Rng) -> Result<Self> {
+    /// A network with random weights, for batches of `batch` rows, whose
+    /// layers have so many outputs.
+    pub fn new(basis: &Arc<Basis>, outs: &[usize], batch: usize, rng: &mut Rng) -> Result<Self> {
+        let mut widths = vec![basis.weights()];
+        widths.extend_from_slice(outs);
+        let widths = &widths[..];
+        let table = basis.rows()[0] * widths[1];
         let starts = starts(widths);
         let count = (widths.windows(2)).map(|w| (w[0] + 1) * w[1]).sum();
         let mut params = try_vec(count, 0.0f32)?;
@@ -207,13 +290,13 @@ impl Dense {
         let mut shards = Vec::new();
         for _ in 0..batch.div_ceil(SHARD) {
             let hidden = &widths[1..widths.len() - 1];
-            let room = |w: &usize| try_vec(SHARD * w, 0.0f32);
-            let widest = widths.iter().copied().max().unwrap_or(1);
+            let room = |w: &usize| Lined::new(SHARD * w);
+            let widest = widths[1..].iter().copied().max().unwrap_or(1);
             shards.push(Shard {
-                inputs: widths[..widths.len() - 1]
-                    .iter()
+                inputs: ([basis.columns()].iter().chain(hidden))
                     .map(room)
                     .collect::<Result<_>>()?,
+                table: Lined::new(table)?,
                 slopes: hidden.iter().map(room).collect::<Result<_>>()?,
                 out: room(&widths[widths.len() - 1])?,
                 delta: [room(&widest)?, room(&widest)?],
@@ -222,16 +305,20 @@ impl Dense {
                 done: Ok(()),
             });
         }
-        let mut turns = Vec::new();
-        for w in widths[..widths.len() - 1].windows(2) {
-            let blocks = w[0].div_ceil(BLOCK.min(w[1]));
+        let mut turns: Vec<Vec<Turn>> = Vec::new();
+        for (l, w) in widths[..widths.len() - 1].windows(2).enumerate() {
+            let rows = if l == 0 { basis.columns() } else { w[0] };
+            let most = BLOCK.min(w[1]);
             turns.push(
-                (0..blocks)
-                    .map(|_| Turn::new(w[1]))
+                (0..rows)
+                    .step_by(most)
+                    .map(|i| Turn::new(most.min(rows - i), w[1]))
                     .collect::<Result<_>>()?,
             );
         }
         Ok(Self {
+            basis: Arc::clone(basis),
+            table: Lined::new(table)?,
             widths: widths.to_vec(),
             first: try_vec(count, 0.0)?,
             second: try_vec(count, 0.0)?,
@@ -275,7 +362,16 @@ impl Dense {
         if count > self.shards.len() {
             return Err(StatError::InvalidParameter("a batch larger than its room"));
         }
-        let (net, params) = ((&self.widths[..], &self.starts[..]), &self.params);
+        let out = self.widths[1];
+        self.basis
+            .table(&self.params[..self.widths[0] * out], out, &mut self.table);
+        let net = Shape {
+            basis: &self.basis,
+            table: &self.table,
+            widths: &self.widths,
+            starts: &self.starts,
+        };
+        let (params, d) = (&self.params, self.basis.columns());
         self.shards[..count]
             .par_iter_mut()
             .with_min_len(least(rows * params.len()))
@@ -283,11 +379,12 @@ impl Dense {
             .for_each(|(q, s)| {
                 let from = q * SHARD;
                 let m = SHARD.min(rows - from);
-                for (i, x) in s.inputs[0].chunks_exact_mut(net.0[0]).enumerate().take(m) {
+                for (i, x) in s.inputs[0].chunks_exact_mut(d).enumerate().take(m) {
                     fill(from + i, x);
                 }
+                net.basis.enter(&mut s.inputs[0][..m * d]);
                 s.done = s.forward(net, params, m).and_then(|()| {
-                    let k = net.0[net.0.len() - 1];
+                    let k = net.widths[net.widths.len() - 1];
                     s.loss = slopes(goal, from, &mut s.out[..m * k], k, 1.0 / rows as f32);
                     if back {
                         s.back(net, params, m)
@@ -305,67 +402,60 @@ impl Dense {
     }
 
     /// Moves the parameters by the gradients of the last batch, which had
-    /// `rows` rows: the weights of all layers but the last at rate `lr`, and
-    /// the others at half of it.
+    /// `rows` rows: the weights of all layers but the last at rate `lr`, the
+    /// others at half of it, and what bends the first layer's lines at
+    /// [`BENDS`] times what the lines' weights move by.
     pub fn step(&mut self, rows: usize, lr: f64, decay: f64) -> Result<()> {
         self.steps += 1;
         let (widths, starts) = (&self.widths, &self.starts);
         let shards = &self.shards[..rows.div_ceil(SHARD)];
         for (l, turns) in self.turns.iter_mut().enumerate() {
             let (inp, out) = (widths[l], widths[l + 1]);
-            let at = starts[l]..starts[l] + inp * out;
+            let count = turns.iter().map(|t| t.rows.len()).sum::<usize>();
+            let at = starts[l]..starts[l] + count;
             // Rows of a matrix turned as a whole would be this long.
             let rate = (lr * (out as f64 / inp as f64).sqrt()) as f32;
             let keep = (1.0 - lr * decay) as f32;
-            let piece = BLOCK.min(out) * out;
-            self.params[at.clone()]
-                .par_chunks_mut(piece)
-                .zip(self.first[at.clone()].par_chunks_mut(piece))
-                .zip(self.second[at.clone()].par_chunks_mut(piece))
-                .zip(turns.par_iter_mut())
-                .with_min_len(least(inp * out * BLOCK * 6))
-                .enumerate()
-                .try_for_each(|(q, (((p, m), u), turn))| -> Result<()> {
-                    let from = at.start + q * piece;
-                    wide(
-                        #[inline(always)]
-                        || {
-                            add(u, shards, from);
-                            for (m, u) in m.iter_mut().zip(&mut *u) {
-                                *m = MOMENTUM * *m + *u;
-                                *u += MOMENTUM * *m;
-                            }
-                        },
-                    );
-                    turn.run(u, out)?;
-                    wide(
-                        #[inline(always)]
-                        || {
-                            for (p, u) in p.iter_mut().zip(u) {
-                                *p = *p * keep - rate * *u;
-                            }
-                        },
-                    );
-                    Ok(())
-                })?;
+            let moved = Moved {
+                shards,
+                rate,
+                keep,
+                out,
+                least: least(inp * out * BLOCK * 6),
+            };
+            moved.go(
+                turns,
+                &mut self.params[at.clone()],
+                &mut self.first[at.clone()],
+                &mut self.second[at.clone()],
+                at.start,
+            )?;
         }
         let layers = self.widths.len() - 1;
+        let (inp, out) = (self.widths[0], self.widths[1]);
+        let bends = lr * BENDS / (inp as f64).sqrt();
+        self.adamw(
+            rows,
+            self.basis.columns() * out..inp * out,
+            bends,
+            lr * decay,
+        );
         for l in 0..layers {
             let bias = self.starts[l] + self.widths[l] * self.widths[l + 1];
             if l + 1 == layers {
-                self.adamw(rows, self.starts[l]..bias, lr / 2.0, decay);
+                self.adamw(rows, self.starts[l]..bias, lr / 2.0, lr / 2.0 * decay);
             }
             self.adamw(rows, bias..bias + self.widths[l + 1], lr / 2.0, 0.0);
         }
         Ok(())
     }
 
-    /// Moves the parameters in `at` by AdamW.
-    fn adamw(&mut self, rows: usize, at: Range<usize>, lr: f64, decay: f64) {
+    /// Moves the parameters in `at` by AdamW, less a `share` of them.
+    fn adamw(&mut self, rows: usize, at: Range<usize>, lr: f64, share: f64) {
         let shards = &self.shards[..rows.div_ceil(SHARD)];
         let (b1, b2) = (BETAS[0] as f32, BETAS[1] as f32);
         let [c1, c2] = BETAS.map(|b| 1.0 - b.powi(self.steps));
-        let (rate, keep) = ((lr / c1) as f32, (1.0 - lr * decay) as f32);
+        let (rate, keep) = ((lr / c1) as f32, (1.0 - share) as f32);
         let root = (1.0 / c2) as f32;
         self.params[at.clone()]
             .par_chunks_mut(PART)
@@ -382,7 +472,7 @@ impl Dense {
                         for (((p, m), v), g) in p.iter_mut().zip(m).zip(v).zip(&*g) {
                             *m = b1 * *m + (1.0 - b1) * g;
                             *v = b2 * *v + (1.0 - b2) * g * g;
-                            *p = *p * keep - rate * *m / ((*v * root).sqrt() + 1e-8);
+                            *p = *p * keep - rate * *m * over_root(*v * root + 1e-16);
                         }
                     },
                 );
@@ -424,6 +514,85 @@ impl Dense {
     }
 }
 
+/// What the weights of a layer move by.
+struct Moved<'a> {
+    shards: &'a [Shard],
+    rate: f32,
+    keep: f32,
+    out: usize,
+    /// The least blocks for a thread.
+    least: usize,
+}
+
+impl Moved<'_> {
+    /// Moves the weights `p` of the blocks `turns`, from parameter `from` on,
+    /// whose momenta are `m`.
+    fn go(
+        &self,
+        turns: &mut [Turn],
+        p: &mut [f32],
+        m: &mut [f32],
+        u: &mut [f32],
+        from: usize,
+    ) -> Result<()> {
+        if turns.len() > self.least {
+            let (a, b) = turns.split_at_mut(turns.len() / 2);
+            let at = a.iter().map(|t| t.rows.len()).sum();
+            let ((p, q), (m, n), (u, v)) =
+                (p.split_at_mut(at), m.split_at_mut(at), u.split_at_mut(at));
+            let (a, b) = looma::join(
+                || self.go(a, p, m, u, from),
+                || self.go(b, q, n, v, from + at),
+            );
+            return a.and(b);
+        }
+        let (mut p, mut m, mut u, mut from) = (p, m, u, from);
+        for turn in turns {
+            let at = turn.rows.len();
+            let (now, rest) = std::mem::take(&mut p).split_at_mut(at);
+            p = rest;
+            let (m1, rest) = std::mem::take(&mut m).split_at_mut(at);
+            m = rest;
+            let (u1, rest) = std::mem::take(&mut u).split_at_mut(at);
+            u = rest;
+            wide(
+                #[inline(always)]
+                || {
+                    add(u1, self.shards, from);
+                    for (m, u) in m1.iter_mut().zip(&mut *u1) {
+                        *m = MOMENTUM * *m + *u;
+                        *u += MOMENTUM * *m;
+                    }
+                },
+            );
+            turn.run(u1, self.out)?;
+            wide(
+                #[inline(always)]
+                || {
+                    for (p, u) in now.iter_mut().zip(u1) {
+                        *p = *p * self.keep - self.rate * *u;
+                    }
+                },
+            );
+            from += at;
+        }
+        Ok(())
+    }
+}
+
+/// One over the square root of `v`, which is over 1e-30, to within 5 millionths
+/// of it: processors take many times as long for the exact one.
+#[inline(always)]
+fn over_root(v: f32) -> f32 {
+    // Halving the exponent is a guess to within 4%, which Newton's steps
+    // square twice.
+    let mut r = f32::from_bits(0x5f37_59df_u32.wrapping_sub(v.to_bits() >> 1));
+    for _ in 0..2 {
+        r *= 1.5 - 0.5 * v * r * r;
+    }
+    r
+}
+
 /// Writes the sum of the shards' gradients from parameter `from` on.
 #[inline(always)]
 fn add(to: &mut [f32], shards: &[Shard], from: usize) {
@@ -451,9 +620,8 @@ const TURNS: [[f32; 3]; 3] = [
 ];
 
 impl Turn {
-    /// For blocks of rows of `n`.
-    fn new(n: usize) -> Result<Self> {
-        let k = BLOCK.min(n);
+    /// For `k` rows of `n`.
+    fn new(k: usize, n: usize) -> Result<Self> {
         Ok(Self {
             rows: try_vec(k * n, 0.0)?,
             gram: [try_vec(k * k, 0.0)?, try_vec(k * k, 0.0)?],
@@ -499,43 +667,45 @@ impl Turn {
     }
 }
 
+/// A network but for its weights.
+#[derive(Clone, Copy)]
+struct Shape<'a> {
+    basis: &'a Basis,
+    table: &'a [f32],
+    widths: &'a [usize],
+    starts: &'a [usize],
+}
+
 impl Shard {
     /// Computes the outputs of the first `m` rows.
-    fn forward(
-        &mut self,
-        (widths, starts): (&[usize], &[usize]),
-        params: &[f32],
-        m: usize,
-    ) -> Result<()> {
+    fn forward(&mut self, net: Shape<'_>, params: &[f32], m: usize) -> Result<()> {
+        let Shape { widths, starts, .. } = net;
         let layers = widths.len() - 1;
         for l in 0..layers {
             let (inp, out) = (widths[l], widths[l + 1]);
             let (w, b) = params[starts[l]..starts[l] + (inp + 1) * out].split_at(inp * out);
             let (a, rest) = self.inputs.split_at_mut(l + 1);
-            let y = rest.first_mut().unwrap_or(&mut self.out);
+            let y = rest.first_mut().map_or(&mut self.out[..], |y| y);
             let y = &mut y[..m * out];
-            let x = Mat::rows(&a[l][..m * inp], inp);
-            gemm(x, Mat::rows(w, out), y, out, [m, inp, out], false, true)?;
+            if l == 0 {
+                let x = &a[0][..m * net.basis.columns()];
+                net.basis.forward(x, net.table, out, y)?;
+            } else {
+                let x = Mat::rows(&a[l][..m * inp], inp);
+                gemm(x, Mat::rows(w, out), y, out, [m, inp, out], false, true)?;
+            }
             if let Some(s) = self.slopes.get_mut(l) {
                 silu_and_slope(y, b, &mut s[..m * out]);
             } else {
-                for row in y.chunks_exact_mut(out) {
-                    for (y, b) in row.iter_mut().zip(b) {
-                        *y += b;
-                    }
-                }
+                offset(y, b);
             }
         }
         Ok(())
     }
 
     /// Computes the gradients, from the slopes by the outputs in `out`.
-    fn back(
-        &mut self,
-        (widths, starts): (&[usize], &[usize]),
-        params: &[f32],
-        m: usize,
-    ) -> Result<()> {
+    fn back(&mut self, net: Shape<'_>, params: &[f32], m: usize) -> Result<()> {
+        let Shape { widths, starts, .. } = net;
         let layers = widths.len() - 1;
         let k = widths[layers];
         let [d, next] = &mut self.delta;
@@ -545,19 +715,20 @@ impl Shard {
             let at = starts[l]..starts[l] + (inp + 1) * out;
             let (gw, gb) = self.grads[at.clone()].split_at_mut(inp * out);
             let dy = Mat::rows(&d[..m * out], out);
-            let x = Mat::rows(&self.inputs[l][..m * inp], inp);
-            gemm(x.t(), dy, gw, out, [inp, m, out], false, true)?;
-            gb.fill(0.0);
-            let rows = d[..m * out].chunks_exact(out);
-            wide(
-                #[inline(always)]
-                || rows.for_each(|r| gb.iter_mut().zip(r).for_each(|(g, d)| *g += d)),
-            );
+            if l == 0 {
+                let x = &self.inputs[0][..m * net.basis.columns()];
+                (net.basis).back(x, &d[..m * out], out, &mut self.table)?;
+                net.basis.slopes(&self.table, out, gw);
+            } else {
+                let x = Mat::rows(&self.inputs[l][..m * inp], inp);
+                gemm(x.t(), dy, gw, out, [inp, m, out], false, true)?;
+            }
+            total(&d[..m * out], gb);
             if l > 0 {
                 let w = Mat::rows(&params[at][..inp * out], out);
                 let to = &mut next[..m * inp];
                 gemm(dy, w.t(), to, inp, [m, out, inp], false, true)?;
-                let slopes = &self.slopes[l - 1];
+                let slopes = &self.slopes[l - 1][..];
                 wide(
                     #[inline(always)]
                     || to.iter_mut().zip(slopes).for_each(|(d, s)| *d *= s),
@@ -611,6 +782,7 @@ fn slopes(goal: Goal<'_>, from: usize, out: &mut [f32], k: usize, share: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::Matrix;
     use crate::nn::{loss, Activation, Linear, Module, Sequential};
     use crate::tensor::Tape;
 
@@ -625,10 +797,33 @@ mod tests {
     }
 
     #[test]
+    fn roots_are_close() {
+        for i in -300..300 {
+            let v = 1.25f32.powi(i);
+            let want = 1.0 / f64::from(v).sqrt();
+            if v > 1e-30 && v < 1e30 {
+                assert!((f64::from(over_root(v)) / want - 1.0).abs() < 5e-6, "{v}");
+            }
+        }
+    }
+
+    #[test]
     fn gradients_are_those_of_the_tape() {
         let (n, d) = (600, 5);
         let mut r = Rng::seed_from_u64(1);
-        let x: Vec<f32> = (0..n * d).map(|_| r.standard_normal() as f32).collect();
+        let x: Vec<f64> = (0..n * d).map(|_| r.standard_normal()).collect();
+        let x = Matrix::from_vec(n, d, x).unwrap();
+        let [basis, _] = Basis::new(&x);
+        let mut at = vec![0.0f32; n * d];
+        basis.knots().place(x.as_slice(), &mut at);
+        // What the weights are multiplied by: what comes of a 1 for each.
+        let rows = basis.weights();
+        let mut ones = vec![0.0f32; rows * rows];
+        ones.iter_mut().step_by(rows + 1).for_each(|v| *v = 1.0);
+        let mut table = vec![0.0f32; basis.rows()[0] * rows];
+        basis.table(&ones, rows, &mut table);
+        let mut x = vec![0.0f32; n * rows];
+        basis.forward(&at, &table, rows, &mut x).unwrap();
         let c: Vec<usize> = (0..n).map(|i| i * 7 % 3).collect();
         let y: Vec<f32> = c.iter().map(|&c| (c.min(1)) as f32).collect();
         for (goal, k) in [
@@ -637,10 +832,10 @@ mod tests {
             (Goal::Classes(&c), 3),
         ] {
             {
-                let mut net = Dense::new(&[d, 20, 33, k], n, &mut r).unwrap();
+                let mut net = Dense::new(&basis, &[20, 33, k], n, &mut r).unwrap();
                 let l = net
                     .grads(n, goal, |i, o| {
-                        o.copy_from_slice(&x[i * d..(i + 1) * d]);
+                        o.copy_from_slice(&at[i * d..(i + 1) * d]);
                     })
                     .unwrap();
                 let mut tape = Tape::<f32>::new();
@@ -661,7 +856,7 @@ mod tests {
                         same = same.add(Activation::Silu);
                     }
                 }
-                let xv = tape.input_slice(&[n, d], &x).unwrap();
+                let xv = tape.input_slice(&[n, rows], &x).unwrap();
                 let o = same.forward(&mut tape, xv).unwrap();
                 let yv = tape.input_slice(&[n, 1], &y).unwrap();
                 let lv = match goal {
@@ -689,7 +884,7 @@ mod tests {
         let mut r = Rng::seed_from_u64(2);
         for (k, n) in [(1, 1), (1, 9), (7, 7), (20, 64), (32, 256)] {
             let mut u: Vec<f32> = (0..k * n).map(|_| r.standard_normal() as f32).collect();
-            Turn::new(n).unwrap().run(&mut u, n).unwrap();
+            Turn::new(k, n).unwrap().run(&mut u, n).unwrap();
             for (i, a) in u.chunks(n).enumerate() {
                 for (j, b) in u.chunks(n).enumerate() {
                     let dot: f32 = a.iter().zip(b).map(|(a, b)| a * b).sum();
@@ -701,7 +896,7 @@ mod tests {
         // What has no direction stays put.
         for bad in [0.0, f32::NAN, f32::INFINITY] {
             let mut u = vec![bad; 12];
-            Turn::new(6).unwrap().run(&mut u, 6).unwrap();
+            Turn::new(2, 6).unwrap().run(&mut u, 6).unwrap();
             assert_eq!(u, [0.0; 12]);
         }
     }
