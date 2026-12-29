@@ -1,16 +1,19 @@
 //! Training and answers on a GPU: what they take, and the network as the CPU
 //! keeps it.
 
+use super::files::{Chapter, Row};
 use super::net::{Net, Rates, SHARD};
 use super::{FittedConvClassifier, Pictures, Pixels, View};
 use crate::engine::{
     self, Device, PictureLayer, PicturePlan, PictureWeights, Pupil, Seer, Take, PICTURE_SHARD,
 };
 use crate::error::{Result, StatError};
-use crate::watch::Steps;
 
 /// Steps whose pictures a GPU is told at a time. It runs dry while it is told.
-pub(super) const STEPS: usize = 32;
+const STEPS: usize = 32;
+/// The most bytes of pictures that a GPU has at a time: its kernels count in 32
+/// bits.
+pub(super) const MOST: usize = i32::MAX as usize / 2;
 
 // Both normalize as many pictures together.
 const _: () = assert!(SHARD == PICTURE_SHARD);
@@ -44,40 +47,101 @@ impl<'a> Lesson<'a> {
             batch,
             layers: net.plan.layers.iter().map(layer).collect(),
             smooth: self.smooth,
+            room: 0,
             steps,
         }
     }
 
-    /// `net` once a device has taught it `total` batches of `batch` pictures.
-    /// `next` adds those of a step to the ones before, and returns its rates.
-    pub fn learn(
+    /// `net` on a device, which is to learn for `total` steps of `batch` pictures.
+    /// If those of `x` are none, there is room for twice `room` others.
+    pub fn start(
         &self,
         device: Device,
         mut net: Net,
         batch: usize,
         total: usize,
-        watched: &Steps,
-        mut next: impl FnMut(usize, &mut Vec<Take>) -> Rates,
-    ) -> Result<Net> {
-        let plan = self.plan(&net, batch, STEPS.min(total));
-        let mut pupil = Pupil::new(device, &plan, &give(&mut net))?;
-        let mut takes = Vec::with_capacity(plan.steps * batch);
-        let mut rates = Vec::with_capacity(plan.steps);
-        for from in (0..total).step_by(plan.steps) {
-            let to = total.min(from + plan.steps);
-            takes.clear();
-            rates.clear();
-            rates.extend((from..to).map(|step| next(step, &mut takes)));
-            // This waits for the steps before.
-            pupil.tell(&takes)?;
-            watched.reach(from)?;
-            for r in &rates {
-                pupil.step((*r).into())?;
-            }
+        room: usize,
+    ) -> Result<Taught> {
+        let mut plan = self.plan(&net, batch, STEPS.min(total));
+        plan.room = 2 * room;
+        let pupil = Pupil::new(device, &plan, &give(&mut net))?;
+        Ok(Taught::new(pupil, net, &plan))
+    }
+}
+
+/// A network that learns on a device. It is told of several steps at a time.
+pub(super) struct Taught {
+    pupil: Pupil,
+    /// The network without its numbers.
+    net: Net,
+    /// The pictures and rates of the steps that it has yet to be told, `most` at
+    /// most.
+    takes: Vec<Take>,
+    rates: Vec<Rates>,
+    most: usize,
+    /// The pictures of a chapter at most, and the classes of the last.
+    room: usize,
+    classes: Vec<usize>,
+    /// The steps that it was told of, and those that have been taken.
+    told: usize,
+    done: usize,
+}
+
+impl Taught {
+    /// `net`, whose numbers `pupil` has.
+    fn new(pupil: Pupil, net: Net, plan: &PicturePlan<'_>) -> Self {
+        Self {
+            pupil,
+            net,
+            takes: Vec::with_capacity(plan.steps * plan.batch),
+            rates: Vec::with_capacity(plan.steps),
+            classes: Vec::with_capacity(plan.room / 2),
+            most: plan.steps,
+            room: plan.room / 2,
+            told: 0,
+            done: 0,
         }
-        take(&mut net, pupil.weights()?)?;
-        watched.reach(total)?;
-        Ok(net)
+    }
+
+    /// Brings chapter `c` in place of the one that was in this half.
+    pub fn bring(&mut self, half: usize, c: &Chapter, y: &[usize]) -> Result<()> {
+        // These may learn from those that were there.
+        self.send()?;
+        self.classes.clear();
+        self.classes.extend(c.ids.iter().map(|&i| y[i]));
+        (self.pupil).bring(half * self.room, c.pixels(), &self.classes)
+    }
+
+    /// Takes a step with these pictures, and says how many have been taken.
+    pub fn step(&mut self, rates: Rates, rows: impl Iterator<Item = (Row, View)>) -> Result<usize> {
+        if self.rates.len() == self.most {
+            self.send()?;
+        }
+        let at = |r: Row| r.half * self.room + r.at;
+        self.takes.extend(rows.map(|(r, view)| seen(at(r), view)));
+        self.rates.push(rates);
+        Ok(self.done)
+    }
+
+    fn send(&mut self) -> Result<()> {
+        if self.rates.is_empty() {
+            return Ok(());
+        }
+        // This waits for the steps before.
+        self.pupil.tell(&self.takes)?;
+        self.done = self.told;
+        self.told += self.rates.len();
+        self.takes.clear();
+        self.rates
+            .drain(..)
+            .try_for_each(|r| self.pupil.step(r.into()))
+    }
+
+    /// The network, once all steps are taken.
+    pub fn end(mut self) -> Result<Net> {
+        self.send()?;
+        take(&mut self.net, self.pupil.weights()?)?;
+        Ok(self.net)
     }
 }
 
@@ -325,6 +389,74 @@ mod tests {
                     near("means", &a.mean, &b.mean);
                     near("variances", &a.var, &b.var);
                 }
+            }
+        }
+    }
+
+    /// A device learns the same from pictures that are brought to it, one half in
+    /// place of another, as from those that are there from the start.
+    #[test]
+    fn devices_learn_from_what_is_brought() {
+        let mut rng = Rng::seed_from_u64(6);
+        let (n, batch, classes, size) = (120, 40, 3, [6, 6, 1]);
+        let pixels: Vec<u8> = (0..n * 36)
+            .map(|_| (rng.next_f64() * 256.0) as u8)
+            .collect();
+        let y: Vec<usize> = (0..n).map(|i| i * 7 % classes).collect();
+        let x = Pictures::new(&pixels, size).unwrap();
+        let scale = x.scale().unwrap();
+        let draw = |i: usize, to: &mut [f32]| x.draw(i, View::default(), &scale, to);
+        let net = Net::new(Plan::new(size, &[8], classes), 50, draw, &mut rng).unwrap();
+        let lesson = Lesson {
+            x: &x,
+            scale: &scale,
+            y: &y,
+            smooth: 0.2,
+        };
+        let weights = give(&mut net.clone());
+        let whole = lesson.plan(&net, batch, 2);
+        let none = PicturePlan {
+            pixels: engine::Pixels::Bytes(&[]),
+            labels: &[],
+            room: 80,
+            ..whole.clone()
+        };
+        let rates = Rates {
+            turn: 0.17,
+            bias: [0.053, 0.0076, 0.1],
+            head: [0.67, 0.0006, 0.5],
+            offset: [0.053, 0.0076, 0.1],
+        };
+        let all = pupils(&whole, &weights, 64);
+        for ((name, _, a), (_, _, b)) in all.into_iter().zip(pupils(&none, &weights, 64)) {
+            let mut b = b.unwrap();
+            assert!(b.bring(60, &pixels[..36 * 40], &y[..40]).is_err());
+            assert!(b.bring(0, &pixels[..36 * 40], &y[..39]).is_err());
+            let mut a = Taught::new(a.unwrap(), net.clone(), &whole);
+            let mut b = Taught::new(b, net.clone(), &none);
+            for step in 0..9 {
+                let (first, half) = (step / 3 * batch, step / 3 % 2);
+                if step % 3 == 0 {
+                    let own = &pixels[first * 36..(first + batch) * 36];
+                    let c = Chapter::of(own, (first..first + batch).collect());
+                    b.bring(half, &c, &y).unwrap();
+                }
+                let rows = |half: usize, from: usize| {
+                    let at = (0..batch).map(|i| i * 7 % batch);
+                    at.map(move |i| {
+                        let (at, id) = (from + i, first + i);
+                        (Row { half, at, id }, View::default())
+                    })
+                };
+                assert!(a.step(rates, rows(0, first)).unwrap() <= step);
+                assert!(b.step(rates, rows(half, 0)).unwrap() <= step);
+            }
+            let (a, b) = (a.end().unwrap(), b.end().unwrap());
+            let ends = |n: &Net| [&n.mix, &n.offset, &n.head].map(Clone::clone);
+            assert_eq!(ends(&a), ends(&b), "{name}");
+            for (a, b) in a.layers.iter().zip(&b.layers) {
+                assert_eq!([&a.w, &a.bias, &a.mean], [&b.w, &b.bias, &b.mean], "{name}");
+                assert_eq!(a.var, b.var, "{name}");
             }
         }
     }

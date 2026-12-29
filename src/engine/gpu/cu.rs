@@ -469,12 +469,12 @@ impl Driver for Cu {
         }
     }
 
-    unsafe fn upload(&self, to: u64, from: &[u8]) -> Result<()> {
+    unsafe fn upload(&self, to: u64, at: usize, from: &[u8]) -> Result<()> {
         self.enter.now()?;
         let p = from.as_ptr().cast();
         // SAFETY: the memory has room for `from`, which is read before the
         // wait ends.
-        check(unsafe { (self.rt.up)(to, p, from.len(), self.stream) })?;
+        check(unsafe { (self.rt.up)(to + at as u64, p, from.len(), self.stream) })?;
         self.wait()
     }
 

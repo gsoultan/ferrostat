@@ -750,12 +750,12 @@ impl Driver for Metal {
         unsafe { release(&self.objc, ptr as Id) }
     }
 
-    unsafe fn upload(&self, to: u64, from: &[u8]) -> Result<()> {
+    unsafe fn upload(&self, to: u64, at: usize, from: &[u8]) -> Result<()> {
         self.wait(Some(to))?;
         // SAFETY: the memory is shared with the CPU, has room for `from`,
         // and no kernel uses it now.
         unsafe {
-            let p = self.contents(to)?;
+            let p = self.contents(to)?.add(at);
             p.copy_from_nonoverlapping(from.as_ptr(), from.len());
         }
         Ok(())

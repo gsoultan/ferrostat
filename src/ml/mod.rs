@@ -44,7 +44,7 @@
 //! | [`Svc`], [`Svr`] | kernel SVM (SMO) | `SVC`, `SVR` |
 //! | [`LinearSvc`] | linear SVM (dual coordinate descent) | `LinearSVC` |
 //! | [`MlpClassifier`], [`MlpRegressor`] | neural network for tables | `MLPClassifier`, `MLPRegressor` |
-//! | [`ConvClassifier`] | convolutional network for pictures | none; airbench94 in PyTorch |
+//! | [`ConvClassifier`] | convolutional network for pictures, in memory or in files | none; airbench94 in PyTorch |
 //!
 //! Boosted trees and the networks for tables can train across processes and
 //! machines, linked by a [`TcpGroup`] or any other [`Group`].
@@ -83,7 +83,7 @@ mod tcp;
 mod tree;
 
 pub use agglomerative::{AgglomerativeClustering, FittedAgglomerative, Linkage, Merge};
-pub use cnn::{ConvClassifier, FittedConvClassifier, Pictures};
+pub use cnn::{ConvClassifier, FittedConvClassifier, PictureFiles, Pictures};
 pub use dbscan::{Dbscan, FittedDbscan};
 pub use gmm::{CovarianceType, FittedGaussianMixture, GaussianMixture};
 pub use kmeans::{FittedKMeans, KMeans};

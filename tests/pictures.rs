@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ferrostat::ml::{ConvClassifier, FittedConvClassifier, Pictures};
+use ferrostat::ml::{ConvClassifier, FittedConvClassifier, PictureFiles, Pictures};
 use ferrostat::random::Rng;
 use ferrostat::StatError;
 
@@ -204,4 +204,53 @@ fn settings_and_pictures_are_checked() {
     let other = Pictures::new(&other, [12, 16, 2]).unwrap();
     assert!(m.predict(&other).is_err());
     assert!(m.predict_proba_into(&x, &mut [0.0; 3]).is_err());
+}
+
+/// From files a network learns the same as from memory if all fit there, and as
+/// well if only some do.
+#[test]
+fn pictures_in_files_are_learned() {
+    let folder = std::env::temp_dir().join(format!("ferrostat-photos-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (pixels, y) = bars(1500, 3);
+    let paths = [0, 1, 2].map(|i| folder.join(i.to_string()));
+    for (path, own) in paths.iter().zip(pixels.chunks(700 * 384)) {
+        std::fs::write(path, own).unwrap();
+    }
+    let x = Pictures::new(&pixels, SIZE).unwrap();
+    let files = PictureFiles::open(&paths, SIZE).unwrap();
+    assert_eq!((files.len(), files.is_empty()), (1500, false));
+    let say = |m: &FittedConvClassifier| {
+        let mut p = vec![0.0; 1500 * m.n_classes()];
+        m.predict_proba_into(&x, &mut p).unwrap();
+        p
+    };
+    let of = |files: &PictureFiles| {
+        let mut rng = Rng::seed_from_u64(1);
+        small().fit_files(files, &y, &mut rng)
+    };
+    let mut rng = Rng::seed_from_u64(1);
+    let want = small().fit(&x, &y, &mut rng).unwrap();
+    let got = of(&files).unwrap();
+    assert_eq!(say(&got), say(&want));
+    // Room for 300 pictures and less.
+    for memory in [300 * 384, 0] {
+        let some = files.clone().memory(memory);
+        let got = of(&some).unwrap();
+        let (new, truth) = bars(500, 4);
+        let new = Pictures::new(&new, SIZE).unwrap();
+        let p = got.predict(&new).unwrap();
+        let right = p.iter().zip(&truth).filter(|(p, y)| p == y).count();
+        assert!(right > 480, "{right} of 500");
+        // The files' own sums say the same as those that are given.
+        let sums = [0, 1].map(|c| {
+            let own = pixels.iter().skip(c).step_by(2).map(|&v| f64::from(v));
+            [own.clone().sum(), own.map(|v| v * v).sum()]
+        });
+        let told = of(&some.colour_sums(&sums)).unwrap();
+        assert_eq!(say(&told), say(&got));
+    }
+    std::fs::remove_file(&paths[1]).unwrap();
+    assert!(of(&files).is_err() && of(&files.clone().memory(0)).is_err());
+    std::fs::remove_dir_all(&folder).unwrap();
 }

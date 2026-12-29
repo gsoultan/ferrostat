@@ -96,6 +96,8 @@ pub(crate) struct Plan<'a> {
     pub classes: usize,
     /// Every picture's class.
     pub labels: &'a [usize],
+    /// Room for how many pictures more there is, which [`Pupil::bring`] brings.
+    pub room: usize,
     /// What to take off each colour and multiply it by.
     pub scale: &'a [[f32; 2]],
     pub batch: usize,
@@ -842,18 +844,17 @@ impl Pupil {
         start: &Weights,
         lot: usize,
     ) -> Result<Self> {
-        Self::with(dev, plan, start, lot, None)
+        Self::with(dev, plan, start, lot, true)
     }
 
-    /// The same, or with room for so many pictures one that only answers.
+    /// The same, or one that only answers.
     fn with(
         dev: &Arc<dyn Driver>,
         plan: &Plan<'_>,
         start: &Weights,
         lot: usize,
-        room: Option<usize>,
+        learns: bool,
     ) -> Result<Self> {
-        let learns = room.is_none();
         let bad = |what| Err(StatError::InvalidParameter(what));
         let [h, w, colours] = plan.size;
         let (each, n) = (h * w * colours, plan.labels.len());
@@ -888,6 +889,7 @@ impl Pupil {
             ));
         }
         let points = |l: &Layer, c: usize| POINTS * lot * l.tiles() * c;
+        let held = count.saturating_add(plan.room.saturating_mul(each));
         let sizes = plan.layers.iter().flat_map(|l| {
             [
                 points(l, l.inp.max(l.out)),
@@ -895,7 +897,7 @@ impl Pupil {
                 lot * l.h * l.w * l.out,
             ]
         });
-        let most = sizes.chain([count, 2 * plan.steps * plan.batch]).max();
+        let most = sizes.chain([held, 2 * plan.steps * plan.batch]).max();
         if most.is_none_or(|m| m > i32::MAX as usize / 2) {
             return bad("too much for a GPU's numbers");
         }
@@ -945,14 +947,14 @@ impl Pupil {
         let taps = widest(&|l| TAPS * l.inp * l.out);
         let wide = widest(&|l| l.out).max(patch);
         let mut pixels = match plan.pixels {
-            Pixels::Bytes(p) => new((p.len() + room.unwrap_or(0) * each).div_ceil(4))?,
-            Pixels::Floats(p) => new(p.len() + room.unwrap_or(0) * each)?,
+            Pixels::Bytes(_) => new(held.div_ceil(4))?,
+            Pixels::Floats(_) => new(held)?,
         };
         match plan.pixels {
             Pixels::Bytes(p) => pixels.write(p)?,
             Pixels::Floats(p) => pixels.write(bytes_of(p))?,
         }
-        let mut labels = new(n)?;
+        let mut labels = new(n + plan.room)?;
         let classes: Vec<i32> = plan.labels.iter().map(|&y| int(y)).collect();
         labels.write(bytes(&classes))?;
         let mut still = new(2 * ghosts * patch)?;
@@ -1032,6 +1034,23 @@ impl Pupil {
         self.told = takes.len() / self.batch;
         self.done = 0;
         Ok(())
+    }
+
+    /// Brings pictures of bytes, and their classes, which later steps know by
+    /// the numbers from `at` on.
+    ///
+    /// # Errors
+    ///
+    /// If there is no room for them, or their bytes don't start a word.
+    pub fn bring(&mut self, at: usize, pixels: &[u8], labels: &[usize]) -> Result<()> {
+        let each: usize = self.size.iter().product();
+        if pixels.len() != labels.len() * each || !(at * each).is_multiple_of(4) {
+            return Err(StatError::InvalidParameter("pictures of another shape"));
+        }
+        self.pixels.write_at(at * each / 4, pixels)?;
+        let mut all = crate::ml::try_vec(labels.len(), 0i32)?;
+        all.iter_mut().zip(labels).for_each(|(to, &y)| *to = int(y));
+        self.labels.write_at(at, bytes(&all))
     }
 
     fn go(&self, kernel: u64, threads: usize, bufs: &[u64], params: &[i32]) -> Result<()> {
@@ -1473,10 +1492,11 @@ impl Seer {
         let plan = Plan {
             batch: ROOM,
             steps: ways,
+            room: ROOM,
             ..plan.clone()
         };
         Ok(Self {
-            net: Pupil::with(dev, &plan, start, lot, Some(ROOM))?,
+            net: Pupil::with(dev, &plan, start, lot, false)?,
             ways,
             held: Mem::new(dev, ROOM * plan.classes)?,
             takes: Vec::new(),

@@ -88,7 +88,7 @@ impl Mem {
         if n > 0 {
             let v = self.host.get().and_then(|v| v.get(..n)).ok_or(SHORT)?;
             // SAFETY: `ptr` has room for the `words ≥ n` words of `host`.
-            unsafe { self.dev.upload(self.ptr, bytes_of(v))? };
+            unsafe { self.dev.upload(self.ptr, 0, bytes_of(v))? };
         }
         Ok(self.ptr)
     }
@@ -115,7 +115,7 @@ impl Mem {
         unsafe {
             self.dev.download(&mut w, self.ptr)?;
             if w[0].to_bits() != 0 {
-                self.dev.upload(self.ptr, &[0; 4])?;
+                self.dev.upload(self.ptr, 0, &[0; 4])?;
             }
         }
         Ok(w[0].to_bits())
@@ -123,7 +123,12 @@ impl Mem {
 
     /// Writes `v` to the first bytes, without a copy.
     pub(in crate::engine) fn write(&mut self, v: &[u8]) -> Result<()> {
-        if v.len() > self.words * 4 {
+        self.write_at(0, v)
+    }
+
+    /// Writes `v` from word `at` on, without a copy.
+    pub(super) fn write_at(&mut self, at: usize, v: &[u8]) -> Result<()> {
+        if at > self.words || v.len() > (self.words - at) * 4 {
             return Err(SHORT);
         }
         self.written();
@@ -131,7 +136,7 @@ impl Mem {
             return Ok(());
         }
         // SAFETY: `v` fits, as was checked.
-        unsafe { self.dev.upload(self.ptr, v) }
+        unsafe { self.dev.upload(self.ptr, at * 4, v) }
     }
 }
 

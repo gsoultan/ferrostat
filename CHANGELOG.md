@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased: pictures in files
+
+- `ConvClassifier::fit_files` learns from `PictureFiles`, files that hold the bytes
+  of pictures one after another, and keeps no more of them in memory than
+  `PictureFiles::memory` says. If all fit, the network is the one that `fit` makes.
+  Else a thread reads pieces of 64 pictures from all files in a new order for each
+  epoch and mixes them, while the network learns from those that it read before. A
+  GPU gets them as they come, too.
+
 ## Unreleased: networks for tables learn on a GPU
 
 - `MlpClassifier::device` and `MlpRegressor::device` train on the GPU of a Mac, or

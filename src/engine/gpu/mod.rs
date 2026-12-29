@@ -84,9 +84,9 @@ trait Driver: Send + Sync {
     fn dialect(&self) -> Dialect;
     fn alloc(&self, bytes: usize) -> Result<u64>;
     unsafe fn free(&self, ptr: u64);
-    /// Copies `from`, once no kernel queued so far uses `to`; `from` may be
-    /// gone once this returns.
-    unsafe fn upload(&self, to: u64, from: &[u8]) -> Result<()>;
+    /// Copies `from` to the bytes of `to` from `at`, once no kernel queued so
+    /// far uses `to`; `from` may be gone once this returns.
+    unsafe fn upload(&self, to: u64, at: usize, from: &[u8]) -> Result<()>;
     /// Waits for the kernels queued so far that use `from`, and copies it.
     unsafe fn download(&self, to: &mut [f32], from: u64) -> Result<()>;
     /// The kernel of a source, compiled the first time.
