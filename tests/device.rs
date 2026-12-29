@@ -308,12 +308,14 @@ fn a_device_is_chosen() {
         let times = device_clock(d);
         assert_eq!(times.is_some(), timed);
         if let Some(times) = times {
-            let launches = |t: &str| t.lines().count() - 1;
-            assert!(
-                launches(&times) > 10 && times.contains("compiled"),
-                "{times}"
-            );
-            assert_eq!(launches(&device_clock(d).unwrap()), 0);
+            // A line for each kernel, and one for each thing the processor did.
+            let kernels = |t: &str| {
+                let of = |l: &&str| l.contains(" us  ") && !l.contains(" processor: ");
+                t.lines().filter(of).count()
+            };
+            let compiled = times.contains(" processor: compile");
+            assert!(kernels(&times) > 10 && compiled, "{times}");
+            assert_eq!(kernels(&device_clock(d).unwrap()), 0);
         }
         pictures(d);
         networks(d);
