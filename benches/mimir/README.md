@@ -75,10 +75,11 @@ for PyTorch, and the error times 1000.
 
 So training is 1.5 times as fast as PyTorch's, and takes 0.7 GB where PyTorch takes
 1.7. On the processor PyTorch takes 11.4 to 12.4 s. The first fit of a program takes
-longer, for the GPU's kernels are compiled then: up to 0.4 s for ferrostat, and 0.8 to
-1.5 s for PyTorch, which the table leaves out. Wider networks gain more from a GPU: on friedman, networks of three layers of 256 (`hidden=256,256,256
-batch=2048 epochs=5`) take 2.8 s in place of 8.6 for one and 7 s in place of 49 for
-four, and one of three layers of 1,024 takes 17.5 s in place of 105.
+longer, for the GPU's kernels are compiled then: up to 0.4 s for ferrostat, and 0.8
+to 1.5 s for PyTorch, which the table leaves out. Wider networks gain more from a
+GPU: on friedman, networks of three layers of 256 (`hidden=256,256,256 batch=2048
+epochs=5`) take 2.8 s in place of 8.6 for one and 7 s in place of 49 for four, and
+one of three layers of 1,024 takes 17.5 s in place of 105.
 
 ### Boosted trees
 
