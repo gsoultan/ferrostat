@@ -2,14 +2,16 @@
 //! [`MlpRegressor`]. Each is a few small networks whose answers are averaged,
 //! trained side by side, one to a core.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use super::dense::{silu, Dense, Goal};
+use super::dense::{offset, silu, Dense, Goal};
+use super::knots::{Basis, Knots, Lined, SAMPLE};
 use super::tree::{Group, Shared};
 use super::{
     check_len, check_out, check_predict, check_train, classes_of, softmax_in_place, try_vec,
     Predict, PredictProba,
 };
+use crate::engine::Device;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::saved::{self, Builder, Describe, Restore, Tables, DAMAGED, OTHER, V};
@@ -20,6 +22,8 @@ use crate::tensor::gemm::{gemm, Mat};
 use crate::watch::Steps;
 use looma::prelude::*;
 use mim::Opcode;
+
+mod forged;
 
 /// Rows pushed through a network at once when predicting.
 const CHUNK: usize = 256;
@@ -42,6 +46,7 @@ struct Config {
     batch_size: Option<usize>,
     epochs: Option<usize>,
     validation: Option<f64>,
+    device: Device,
 }
 
 impl Default for Config {
@@ -54,6 +59,7 @@ impl Default for Config {
             batch_size: None,
             epochs: None,
             validation: None,
+            device: Device::Cpu,
         }
     }
 }
@@ -92,7 +98,7 @@ impl Config {
         let (width, networks) = if d <= NARROW && n < MANY {
             (64, 8)
         } else {
-            (32, 15)
+            (32, 12)
         };
         (
             self.hidden.clone().unwrap_or_else(|| vec![width; 4]),
@@ -104,7 +110,8 @@ impl Config {
     fn held(&self, n: usize) -> usize {
         match self.validation {
             Some(v) => (n as f64 * v).round() as usize,
-            None => (n / 10).min(10_000),
+            // Among many rows the two kinds of networks differ by less.
+            None => (n / 10).min(10_000 + n / 50),
         }
     }
 
@@ -136,11 +143,12 @@ macro_rules! setters {
             }
 
             /// How many networks to train, whose answers are averaged (default
-            /// 15, or 8 for fewer than 50,000 rows of 3 columns or fewer).
+            /// 12, or 8 for fewer than 50,000 rows of 3 columns or fewer).
             /// Several small ones err less than a large one that takes as
-            /// long. Those that make the answers for the rows held back worse
-            /// by more than chance, having got stuck in training, are left
-            /// out.
+            /// long. Of an odd number, one more is of the kind that bends its
+            /// columns. Those that make the answers for the rows held back
+            /// worse by more than chance, having got stuck in training, are
+            /// left out.
             pub fn networks(mut self, n: usize) -> Self {
                 self.config.networks = Some(n);
                 self
@@ -177,12 +185,27 @@ macro_rules! setters {
                 self
             }
 
-            /// The share of the rows that each network holds back, other rows
-            /// for each, to choose the epoch it keeps: the last, unless an earlier
-            /// one was better by more than chance. Unset, it is a tenth
-            /// but at most 10,000 rows. With 0 the last epoch is kept.
+            /// The share of the rows that all networks hold back, to choose the
+            /// epoch that each keeps, which is the last unless an earlier one was
+            /// better by more than chance, and how much each network's answers
+            /// count. Unset, it is a tenth
+            /// but at most 10,000 rows and a fiftieth. With 0 the last epoch is
+            /// kept, and both kinds of networks count for as much.
             pub fn validation_fraction(mut self, f: f64) -> Self {
                 self.config.validation = Some(f);
+                self
+            }
+
+            /// Where the networks train (default [`Device::Cpu`]).
+            ///
+            /// A GPU takes every step with all networks at once. Theirs are as
+            /// good as the processor's but not the same, for a GPU rounds
+            /// differently. The table must fit in its memory. Networks without
+            /// hidden layers and those of a group train on the processor as if
+            /// no GPU was set, where all models answer. A GPU that the system
+            /// does not have is an error.
+            pub fn device(mut self, device: Device) -> Self {
+                self.config.device = device;
                 self
             }
         }
@@ -192,13 +215,18 @@ macro_rules! setters {
 /// A multilayer perceptron classifier (scikit-learn's `MLPClassifier`;
 /// the network PyTorch or Keras users build for a table).
 ///
-/// It is a few small [`networks`](Self::networks) whose probabilities are
-/// averaged. Inputs are standardized with the training rows' means and
-/// standard deviations. Each network trains on all but
+/// It is a few small [`networks`](Self::networks) of two kinds whose
+/// probabilities are averaged. In one kind the first layer takes each column
+/// along a line of up to 16 pieces that hold as many of the training rows each,
+/// so that a network finds steps and bends in a column as easily as a tree
+/// does, and values far out matter little. The other has the numbers
+/// themselves, and is better where a column's say is smooth. How much each kind
+/// counts for is found on the rows held back. Columns need no scaling, and a
+/// number beyond all that were trained on counts as the farthest of them. Each network trains on all but
 /// [`validation_fraction`](Self::validation_fraction) of the rows with
-/// softmax cross-entropy, its weights moved by Muon and its last layer by
-/// AdamW, at a rate that rises and then falls to nothing over
-/// [`max_epochs`](Self::max_epochs). The last epoch is kept, unless an
+/// softmax cross-entropy, its weights moved by Muon, and what bends the lines
+/// and its last layer by AdamW, at a rate that rises and then falls to nothing
+/// over [`max_epochs`](Self::max_epochs). The last epoch is kept, unless an
 /// earlier one did better on the rows held back by more than chance.
 ///
 /// ```
@@ -240,7 +268,7 @@ setters!(MlpClassifier);
 setters!(MlpRegressor);
 
 impl MlpClassifier {
-    /// The defaults: 15 networks of four hidden layers of 32, or 8 of four of
+    /// The defaults: 12 networks of four hidden layers of 32, or 8 of four of
     /// 64 for fewer than 50,000 rows of 3 columns or fewer.
     pub fn new() -> Self {
         Self::default()
@@ -543,17 +571,58 @@ enum Target<'a> {
 /// One trained network.
 #[derive(Debug, Default)]
 struct Net {
-    /// By layer the weights, `[in, out]`, then the biases.
+    /// By layer the weights, `[in, out]`, then the biases. With knots, the
+    /// first layer's weights are how far its outputs rise along each piece.
     params: Vec<f32>,
+    /// With knots, what the first layer computes with.
+    table: Lined,
+    /// Whether the first layer's outputs rise evenly along each column.
+    even: bool,
     kept: usize,
+    /// What its answers count for, next to those of the others.
+    share: f32,
 }
 
-/// Trained networks of one shape, on standardized inputs.
+/// How a row enters the networks.
+#[derive(Debug)]
+enum Entry {
+    /// Between the columns' knots.
+    Knots(Arc<Knots>),
+    /// Each column less its mean and by one over its standard deviation, as
+    /// files from before there were knots have it.
+    Scaled(Vec<f64>, Vec<f64>),
+}
+
+impl Entry {
+    /// The first layer's rows of weights for `d` columns.
+    fn rows(&self, d: usize) -> usize {
+        match self {
+            Self::Knots(k) => k.pieces(),
+            Self::Scaled(..) => d,
+        }
+    }
+
+    /// Writes how the rows `x` enter.
+    fn fill(&self, x: &[f64], out: &mut [f32]) {
+        match self {
+            Self::Knots(k) => k.place(x, out),
+            Self::Scaled(shift, scale) => {
+                let d = shift.len();
+                for (row, out) in x.chunks_exact(d).zip(out.chunks_exact_mut(d)) {
+                    for (((o, v), m), s) in out.iter_mut().zip(row).zip(shift).zip(scale) {
+                        *o = ((v - m) * s) as f32;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Trained networks of one shape.
 #[derive(Debug)]
 struct Nets {
-    /// Per input column: mean and 1 / standard deviation.
-    shift: Vec<f64>,
-    scale: Vec<f64>,
+    entry: Entry,
+    /// The columns, then by layer the outputs.
     widths: Vec<usize>,
     each: Vec<Net>,
     epochs: usize,
@@ -563,8 +632,9 @@ struct Nets {
 
 #[derive(Debug)]
 struct Lane {
-    /// The standardized rows, and two layers' values.
-    values: [Vec<f32>; 3],
+    /// The rows as they enter, how far along the columns they are, and two
+    /// layers' values.
+    values: [Lined; 4],
     sums: Vec<f64>,
     /// One row's outputs.
     row: Vec<f64>,
@@ -576,9 +646,9 @@ fn lanes(widths: &[usize]) -> Result<Vec<Lane>> {
     let out = widths.last().copied().unwrap_or(1);
     (0..LANES)
         .map(|_| {
-            let room = || try_vec(CHUNK * widest, 0.0f32);
+            let room = || Lined::new(CHUNK * widest);
             Ok(Lane {
-                values: [room()?, room()?, room()?],
+                values: [room()?, room()?, room()?, room()?],
                 sums: try_vec(CHUNK * out, 0.0)?,
                 row: try_vec(out, 0.0)?,
                 done: Ok(()),
@@ -605,22 +675,47 @@ impl Nets {
         };
         let kept: Vec<usize> = self.each.iter().map(|n| n.kept).collect();
         b.shape(format!(
-            r#"{{"Widths":[{}],"Networks":{},"Classes":{classes},"Link":"{link}","Epochs":{},"Kept":[{}]}}"#,
+            r#"{{"Widths":[{}],"Networks":{},"Even":{},"Classes":{classes},"Link":"{link}","Epochs":{},"Kept":[{}]}}"#,
             list(&self.widths),
             self.each.len(),
+            self.each.iter().filter(|n| n.even).count(),
             self.epochs,
             list(&kept),
         ));
         let (d, n) = (self.inputs(), self.each.len());
         let x = b.input(d)?;
-        let shift = b.floats("InputShift", &[1, d], self.shift.iter().copied())?;
-        let scale = b.floats("InputScale", &[1, d], self.scale.iter().copied())?;
-        let x = b.less(x, shift)?;
-        let x = b.two(Opcode::MUL, x, scale)?;
-        let mut x = b.reshape(x, &[1, saved::ROWS, saved::int(d)?])?;
+        let first = self.entry.rows(d);
+        let x = match &self.entry {
+            Entry::Knots(knots) => {
+                // How far along each piece a row is.
+                let mids = b.floats("InputMiddle", &[1, d], knots.mids())?;
+                let column = knots
+                    .parts()
+                    .map(|p| i32::try_from(p.0).unwrap_or(i32::MAX));
+                let column = b.ints("InputColumn", &[first], column)?;
+                let from = b.floats("InputFrom", &[1, first], knots.parts().map(|p| p.1))?;
+                let by = b.floats("InputBy", &[1, first], knots.parts().map(|p| p.2))?;
+                let x = b.less(x, mids)?;
+                let x = b.along(x, column, 1)?;
+                let x = b.less(x, from)?;
+                let x = b.two(Opcode::MUL, x, by)?;
+                let (zero, one) = (b.number(0.0, 2)?, b.number(1.0, 2)?);
+                let x = b.two(Opcode::MAX, x, zero)?;
+                let over = b.two(Opcode::CMPLT, one, x)?;
+                b.choose(over, one, x)?
+            }
+            Entry::Scaled(shift, scale) => {
+                let shift = b.floats("InputShift", &[1, d], shift.iter().copied())?;
+                let scale = b.floats("InputScale", &[1, d], scale.iter().copied())?;
+                let x = b.less(x, shift)?;
+                b.two(Opcode::MUL, x, scale)?
+            }
+        };
+        let mut x = b.reshape(x, &[1, saved::ROWS, saved::int(first)?])?;
         let mut at = 0;
         for (l, w) in self.widths.windows(2).enumerate() {
             let &[inp, out] = w else { continue };
+            let inp = if l == 0 { first } else { inp };
             let part = |from: usize, len: usize| {
                 let all = self.each.iter();
                 all.flat_map(move |n| n.params.iter().skip(from).take(len))
@@ -643,11 +738,12 @@ impl Nets {
 
     /// The mean over the networks of `[networks, rows, outputs]`.
     fn mean(&self, b: &mut Builder, y: V) -> Result<V> {
-        let sum = b.reduce(y, false, 0)?;
         let [_, rows, k] = self.answers()?;
-        let sum = b.reshape(sum, &[rows, k])?;
-        let share = b.number(1.0 / self.each.len() as f64, 2)?;
-        b.two(Opcode::MUL, sum, share)
+        let shares = self.each.iter().map(|n| f64::from(n.share));
+        let shares = b.floats("Shares", &[self.each.len(), 1, 1], shares)?;
+        let y = b.two(Opcode::MUL, y, shares)?;
+        let sum = b.reduce(y, false, 0)?;
+        b.reshape(sum, &[rows, k])
     }
 
     fn restore(model: &Model) -> Result<(Self, Tables<'_>)> {
@@ -659,14 +755,38 @@ impl Nets {
             return Err(DAMAGED);
         }
         let d = widths.first().copied().unwrap_or(0);
-        let (shift, scale) = (t.floats("InputShift", d)?, t.floats("InputScale", d)?);
+        let entry = if let Some(pieces) = t.len("InputColumn") {
+            let mids = t.floats("InputMiddle", d)?;
+            let column = t.ints("InputColumn", pieces)?;
+            let (from, by) = (t.floats("InputFrom", pieces)?, t.floats("InputBy", pieces)?);
+            let knots = Knots::read(&mids, &column, &from, &by).ok_or(DAMAGED)?;
+            Entry::Knots(Arc::new(knots))
+        } else {
+            Entry::Scaled(t.floats("InputShift", d)?, t.floats("InputScale", d)?)
+        };
+        // Files from before there were shares have none.
+        let shares = match t.len("Shares") {
+            Some(_) => t.floats("Shares", n)?,
+            None => vec![1.0 / n as f64; n],
+        };
+        if !shares.iter().all(|&s| s > 0.0) {
+            return Err(DAMAGED);
+        }
+        // The last of them. Files from before there were any say nothing.
+        let even = t.number("Even").unwrap_or(0.0);
         let mut each = Vec::with_capacity(n);
-        each.extend(kept.iter().map(|&kept| Net {
-            params: Vec::new(),
-            kept,
-        }));
+        for (j, (&kept, share)) in kept.iter().zip(shares).enumerate() {
+            each.push(Net {
+                params: Vec::new(),
+                table: Lined::default(),
+                even: (n - j) as f64 <= even,
+                kept,
+                share: share as f32,
+            });
+        }
         for (l, w) in widths.windows(2).enumerate() {
             let &[inp, out] = w else { continue };
+            let inp = if l == 0 { entry.rows(d) } else { inp };
             let one = inp.checked_mul(out).ok_or(DAMAGED)?;
             for (name, one) in [("Weight", one), ("Bias", out)] {
                 let len = one.checked_mul(n).ok_or(DAMAGED)?;
@@ -676,9 +796,13 @@ impl Nets {
                 }
             }
         }
+        if let (Entry::Knots(knots), Some(&out)) = (&entry, widths.get(1)) {
+            for net in &mut each {
+                net.lay(knots, out)?;
+            }
+        }
         let nets = Self {
-            shift,
-            scale,
+            entry,
             lanes: Mutex::new(lanes(&widths)?),
             widths,
             each,
@@ -739,43 +863,52 @@ impl Nets {
         lane: &mut Lane,
         last: impl Fn(&mut [f64]),
     ) -> Result<()> {
-        let fill = |r: usize, o: &mut [f32]| standard(x.row(from + r), &self.shift, &self.scale, o);
-        self.push(&self.each, fill, m, lane, last)
+        let d = self.inputs();
+        let x = &x.as_slice()[from * d..(from + m) * d];
+        self.push(&self.each, |o| self.entry.fill(x, o), m, lane, last)
     }
 
-    /// Writes the means over the networks `each` for `m` rows, which `fill`
-    /// gives standardized, to `lane.sums`.
+    /// Writes the means over the networks `each`, by their shares, for `m`
+    /// rows, which `fill` gives as they enter, to `lane.sums`.
     fn push(
         &self,
         each: &[Net],
-        fill: impl Fn(usize, &mut [f32]),
+        fill: impl Fn(&mut [f32]),
         m: usize,
         lane: &mut Lane,
         last: impl Fn(&mut [f64]),
     ) -> Result<()> {
-        let [rows, a, b] = &mut lane.values;
+        let [rows, along, a, b] = &mut lane.values;
         let d = self.inputs();
-        for (r, o) in rows.chunks_exact_mut(d).enumerate().take(m) {
-            fill(r, o);
+        let (rows, along) = (&mut rows[..m * d], &mut along[..m * d]);
+        fill(rows);
+        if let (Entry::Knots(knots), true) = (&self.entry, each.iter().any(|n| n.even)) {
+            along.copy_from_slice(rows);
+            knots.along(along);
         }
         let k = *self.widths.last().unwrap_or(&1);
         let sums = &mut lane.sums[..m * k];
         sums.fill(0.0);
-        let share = 1.0 / each.len() as f64;
+        let all: f64 = each.iter().map(|n| f64::from(n.share)).sum();
         for net in each {
-            a[..m * d].copy_from_slice(&rows[..m * d]);
+            let share = f64::from(net.share) / all;
             let mut at = 0;
             for (l, w) in self.widths.windows(2).enumerate() {
-                let (inp, out) = (w[0], w[1]);
+                let (inp, out) = (if l == 0 { self.entry.rows(d) } else { w[0] }, w[1]);
                 let (w, bias) = net.params[at..at + (inp + 1) * out].split_at(inp * out);
                 at += (inp + 1) * out;
-                let (x, y) = (Mat::rows(&a[..m * inp], inp), &mut b[..m * out]);
-                gemm(x, Mat::rows(w, out), y, out, [m, inp, out], false, true)?;
-                for row in y.chunks_exact_mut(out) {
-                    for (v, c) in row.iter_mut().zip(bias) {
-                        *v += c;
-                    }
+                let y = &mut b[..m * out];
+                let times = |x: &[f32], w: &[f32], inp: usize, y: &mut [f32]| {
+                    let (x, w) = (Mat::rows(x, inp), Mat::rows(w, out));
+                    gemm(x, w, y, out, [m, inp, out], false, true)
+                };
+                match &self.entry {
+                    _ if l > 0 => times(&a[..m * inp], w, inp, y)?,
+                    Entry::Knots(_) if net.even => times(along, &net.table, d, y)?,
+                    Entry::Knots(knots) => knots.forward(rows, &net.table, out, y)?,
+                    Entry::Scaled(..) => times(rows, w, d, y)?,
                 }
+                offset(y, bias);
                 if l + 2 < self.widths.len() {
                     silu(y);
                 }
@@ -798,12 +931,56 @@ impl Nets {
 impl Nets {
     /// Leaves out networks that make the answers worse on the rows that all
     /// of them held back, by more than chance: such as got stuck in training.
-    /// The rows are those of `task`, and the group's.
-    fn leave_out(&mut self, task: &Task<'_>, shared: Shared<'_>) -> Result<()> {
+    /// Then gives the first `bent`, those with bends, and the others what they
+    /// are to count for by these rows, which are those of `task`, and the
+    /// group's.
+    fn weigh(&mut self, task: &Task<'_>, bent: usize, shared: Shared<'_>) -> Result<()> {
+        let told = self.told(task)?;
+        let rows = &task.order[..task.held];
+        let loss = |i: usize, v: f64| task.off(rows[i], v);
+        // What each kind says of each row, by the networks kept.
+        let (mut keep, mut means) = (Vec::new(), [Vec::new(), Vec::new()]);
+        let (first, rest) = told.split_at(bent.min(told.len()));
+        let mut many = [0.0f64; 2];
+        for ((told, mean), many) in [first, rest].into_iter().zip(&mut means).zip(&mut many) {
+            *mean = try_vec(rows.len(), 0.0f64)?;
+            let kept = helpful(told, loss, shared)?;
+            for (told, _) in told.iter().zip(&kept).filter(|(_, kept)| **kept) {
+                mean.iter_mut()
+                    .zip(told)
+                    .for_each(|(m, &t)| *m += f64::from(t));
+                *many += 1.0;
+            }
+            mean.iter_mut().for_each(|m| *m /= *many);
+            keep.extend(kept);
+        }
+        let share = if rest.is_empty() {
+            1.0
+        } else {
+            task.mix(rows, &means, shared)?
+        };
+        let [a, b] = [share / many[0], (1.0 - share) / many[1]].map(|s| s as f32);
+        for (j, (net, keep)) in self.each.iter_mut().zip(keep).enumerate() {
+            net.share = match (keep, j < bent) {
+                (false, _) => 0.0,
+                (true, first) => {
+                    if first {
+                        a
+                    } else {
+                        b
+                    }
+                }
+            };
+        }
+        self.each.retain(|n| n.share > 0.0);
+        Ok(())
+    }
+
+    /// What each network says of each row held back: its value, or how likely
+    /// it finds the class that the row is of.
+    fn told(&mut self, task: &Task<'_>) -> Result<Vec<Vec<f32>>> {
         let rows = &task.order[..task.held];
         let (d, k) = (self.inputs(), *self.widths.last().unwrap_or(&1));
-        // What each network says of each row: its value, or how likely it
-        // finds the class that the row is of.
         let mut told = try_vec(self.each.len(), Vec::new())?;
         for t in &mut told {
             *t = try_vec(rows.len(), 0.0f32)?;
@@ -817,8 +994,10 @@ impl Nets {
                 .zip(lanes.par_iter_mut())
                 .for_each(|((net, told), lane)| {
                     for (rows, told) in rows.chunks(CHUNK).zip(told.chunks_mut(CHUNK)) {
-                        let fill = |i: usize, o: &mut [f32]| {
-                            o.copy_from_slice(&task.xs[rows[i] as usize * d..][..d]);
+                        let fill = |o: &mut [f32]| {
+                            for (o, &r) in o.chunks_exact_mut(d).zip(rows) {
+                                o.copy_from_slice(&task.xs[r as usize * d..][..d]);
+                            }
                         };
                         let last = |v: &mut [f64]| match task.target {
                             Target::Classes(_) => softmax_in_place(v),
@@ -844,10 +1023,48 @@ impl Nets {
             }
         }
         self.lanes = Mutex::new(lanes);
-        let keep = helpful(&told, |i, v| task.off(rows[i], v), shared)?;
-        let mut keep = keep.into_iter();
-        self.each.retain(|_| keep.next().unwrap_or(true));
-        Ok(())
+        Ok(told)
+    }
+}
+
+/// The parts into which the way from the answers of one kind of networks to
+/// those of the other is cut.
+const MIXES: usize = 16;
+
+/// Networks that count for less than this are not worth the time they take.
+const LITTLE: f64 = 0.05;
+
+/// The share of the first of two answers that is best, for the `losses` of `n`
+/// rows at every share in [`MIXES`]ths: the mean of all shares by how likely
+/// each makes the rows. So of few rows both count for much, and many say it.
+fn likely(losses: &[f64], n: f64, classes: bool) -> f64 {
+    let least = losses.iter().copied().fold(f64::INFINITY, f64::min);
+    let (mut sum, mut all) = (0.0, 0.0);
+    for (i, &loss) in losses.iter().enumerate() {
+        // The loss of classes is how unlikely they are. Of other losses only
+        // how they compare counts, as nothing says what they should be.
+        let off = if classes || least <= 0.0 {
+            loss - least
+        } else {
+            0.5 * n * (loss / least).ln()
+        };
+        if off.is_finite() {
+            let chance = (-off).exp();
+            sum += chance * i as f64;
+            all += chance;
+        }
+    }
+    let share = if all > 0.0 {
+        sum / all / MIXES as f64
+    } else {
+        0.5
+    };
+    if share < LITTLE {
+        0.0
+    } else if share > 1.0 - LITTLE {
+        1.0
+    } else {
+        share
     }
 }
 
@@ -908,13 +1125,6 @@ fn helpful(
     Ok(keep)
 }
 
-/// Writes a row of inputs, standardized.
-fn standard(row: &[f64], shift: &[f64], scale: &[f64], out: &mut [f32]) {
-    for (((o, v), m), s) in out.iter_mut().zip(row).zip(shift).zip(scale) {
-        *o = ((v - m) * s) as f32;
-    }
-}
-
 /// How many rows of evenly spread classes would tell as much as the `total`
 /// rows of all members do: a rare class makes most rows say little.
 fn telling(target: Target<'_>, total: usize, k: usize, shared: Shared<'_>) -> Result<f64> {
@@ -945,33 +1155,19 @@ fn train(
     shared: Shared<'_>,
 ) -> Result<Nets> {
     c.check()?;
+    c.device.check()?;
     let (n, d) = (x.rows(), x.cols());
     // The rows of all members.
     let total = shared.rows(n)?;
-    let mut shift = try_vec(d, 0.0)?;
-    let mut scale = try_vec(d, 0.0)?;
-    for row in x.as_slice().chunks_exact(d) {
-        for (s, &v) in shift.iter_mut().zip(row) {
-            *s += v;
-        }
-    }
-    shared.sum(&mut shift)?;
-    shift.iter_mut().for_each(|s| *s /= total as f64);
-    for row in x.as_slice().chunks_exact(d) {
-        for ((s, &m), &v) in scale.iter_mut().zip(&shift).zip(row) {
-            *s += (v - m) * (v - m);
-        }
-    }
-    shared.sum(&mut scale)?;
-    for s in &mut scale {
-        let sd = (*s / total as f64).sqrt();
-        *s = if sd > 0.0 { 1.0 / sd } else { 1.0 };
-    }
+    let bases = if shared.on() {
+        Basis::new(&shared.sample(x, &try_vec(n, 0.0)?, SAMPLE)?.0)
+    } else {
+        Basis::new(x)
+    };
+    let knots = Arc::clone(bases[0].knots());
     let mut xs = try_vec(n * d, 0.0f32)?;
-    super::par::rows(&mut xs, d, d, |from, block| {
-        for (i, o) in block.chunks_exact_mut(d).enumerate() {
-            standard(x.row(from + i), &shift, &scale, o);
-        }
+    super::par::rows(&mut xs, d, 8 * d, |from, block| {
+        knots.place(&x.as_slice()[from * d..], block);
     });
 
     let (hidden, networks) = c.shape(total, d);
@@ -1006,6 +1202,8 @@ fn train(
         order: &order,
         xs: &xs,
         target,
+        bases: &bases,
+        bent: networks - networks / 2,
         widths: &widths,
         // This member's share.
         held: (held as u128 * n as u128 / total.max(1) as u128) as usize,
@@ -1020,27 +1218,33 @@ fn train(
             }
         },
     };
-    let each = if shared.on() {
+    let mut each = if shared.on() {
         task.around(seeds, held, total, shared)?
+    } else if c.device != Device::Cpu && !hidden.is_empty() {
+        task.afar(c.device, &seeds)?
     } else {
         seeds
             .par_iter()
-            .map(|&seed| task.network(&mut Rng::seed_from_u64(seed)))
+            .enumerate()
+            .map(|(j, &seed)| task.network(j, &mut Rng::seed_from_u64(seed)))
             .collect::<Vec<_>>()
             .into_iter()
             .collect::<Result<Vec<_>>>()?
     };
+    for (j, net) in each.iter_mut().enumerate() {
+        net.settle(task.basis(j), widths[1])?;
+        net.share = 1.0 / networks as f32;
+    }
     let lanes = lanes(&widths)?;
     let mut nets = Nets {
-        shift,
-        scale,
+        entry: Entry::Knots(knots),
         widths: widths.clone(),
         each,
         epochs,
         lanes: Mutex::new(lanes),
     };
     if held > 0 && networks > 1 {
-        nets.leave_out(&task, shared)?;
+        nets.weigh(&task, task.bent, shared)?;
     }
     Ok(nets)
 }
@@ -1071,6 +1275,10 @@ struct Task<'a> {
     order: &'a [u32],
     xs: &'a [f32],
     target: Target<'a>,
+    /// How rows enter networks with bends, and those without.
+    bases: &'a [Arc<Basis>; 2],
+    /// The networks with bends, which come first.
+    bent: usize,
     widths: &'a [usize],
     held: usize,
     batch: usize,
@@ -1105,6 +1313,42 @@ const AWAY: StatError =
     StatError::InvalidParameter("the network's training ran away; lower the learning rate");
 
 impl Task<'_> {
+    /// How rows enter network `j`.
+    fn basis(&self, j: usize) -> &Arc<Basis> {
+        let [bent, straight] = self.bases;
+        if j < self.bent {
+            bent
+        } else {
+            straight
+        }
+    }
+
+    /// Which share of the answers for the `rows` held back the first of the
+    /// `means` of two kinds of networks should have.
+    fn mix(&self, rows: &[u32], means: &[Vec<f64>; 2], shared: Shared<'_>) -> Result<f64> {
+        let [a, b] = means;
+        let mut sums = [0.0; MIXES + 2];
+        sums[MIXES + 1] = rows.len() as f64;
+        for ((&row, a), b) in rows.iter().zip(a).zip(b) {
+            // Counts are the only ones whose loss may be under 0, by this.
+            let under = match self.target {
+                Target::Counts(y) => self.off(row, f64::from(y[row as usize])),
+                _ => 0.0,
+            };
+            for (i, sum) in sums.iter_mut().take(MIXES + 1).enumerate() {
+                let share = i as f64 / MIXES as f64;
+                *sum += self.off(row, share * a + (1.0 - share) * b) - under;
+            }
+        }
+        shared.sum(&mut sums)?;
+        let [losses @ .., n] = &sums;
+        Ok(likely(
+            losses,
+            *n,
+            matches!(self.target, Target::Classes(_)),
+        ))
+    }
+
     /// The loss of `v` for `row`: a value, a count, or how likely its class
     /// was to be.
     fn off(&self, row: u32, v: f64) -> f64 {
@@ -1198,11 +1442,11 @@ impl Task<'_> {
         Ok(order)
     }
 
-    /// Trains one network.
-    fn network(&self, rng: &mut Rng) -> Result<Net> {
+    /// Trains network `j`.
+    fn network(&self, j: usize, rng: &mut Rng) -> Result<Net> {
         let mut order = self.own_order()?;
         let (held, fit) = order.split_at_mut(self.held);
-        let mut net = Dense::new(self.widths, self.batch, rng)?;
+        let mut net = Dense::new(self.basis(j), &self.widths[1..], self.batch, rng)?;
         let mut batch = self.batch()?;
         let each = fit.len().div_ceil(self.batch);
         let mut best = Net::default();
@@ -1216,7 +1460,7 @@ impl Task<'_> {
             let at = (epoch - 1) * each;
             self.learn(&mut net, fit, &mut batch, [at, self.epochs * each], true)?;
             self.test(&mut net, held, part, &mut batch, &mut now)?;
-            if !best.keep(&net, epoch, self.epochs, &now, &mut then) {
+            if !best.keep(&net.params, epoch, self.epochs, &now, &mut then) {
                 break;
             }
             self.steps.add(1)?;
@@ -1260,9 +1504,10 @@ impl Task<'_> {
         let tests: usize = parts.iter().sum();
 
         let mut guests = Vec::new();
-        for seed in seeds {
+        for (j, seed) in seeds.into_iter().enumerate() {
             // The weights alike at all members, the order each its own.
-            let net = Dense::new(self.widths, self.batch, &mut Rng::seed_from_u64(seed))?;
+            let mut same = Rng::seed_from_u64(seed);
+            let net = Dense::new(self.basis(j), &self.widths[1..], self.batch, &mut same)?;
             let rng = Rng::seed_from_u64(seed ^ stream(rank));
             guests.push(Guest {
                 net,
@@ -1275,7 +1520,7 @@ impl Task<'_> {
                 done: Ok(()),
             });
         }
-        let len = guests.first().map_or(1, |g| g.net.len());
+        let len = guests.iter().map(|g| g.net.len()).max().unwrap_or(1);
         let mut moving = try_vec(guests.len() * len, 0i32)?;
         let mut losses = try_vec(guests.len() * tests, 0.0)?;
         for epoch in 1..=self.epochs {
@@ -1325,7 +1570,7 @@ impl Task<'_> {
             for (j, g) in guests.iter_mut().enumerate() {
                 std::mem::replace(&mut g.done, Ok(()))?;
                 g.now.copy_from_slice(&losses[j * tests..(j + 1) * tests]);
-                on &= (g.best).keep(&g.net, epoch, self.epochs, &g.now, &mut g.then);
+                on &= (g.best).keep(&g.net.params, epoch, self.epochs, &g.now, &mut g.then);
             }
             if !on {
                 break;
@@ -1340,25 +1585,52 @@ impl Task<'_> {
 }
 
 impl Net {
-    /// Keeps `net`, whose losses are `now`, after epoch `epoch` of `epochs`
+    /// Puts how far the first layer's `out` outputs rise along each piece in
+    /// the place of the weights of the columns' lines and pieces.
+    fn settle(&mut self, basis: &Basis, out: usize) -> Result<()> {
+        let (w, rest) = self.params.split_at(basis.weights() * out);
+        let mut first = try_vec(out, 0.0)?;
+        let mut params = basis.rises(w, out, &mut first)?;
+        let bias = params.len()..params.len() + out;
+        params.extend_from_slice(rest);
+        (params[bias].iter_mut().zip(&first)).for_each(|(b, f)| *b += f);
+        self.params = params;
+        // What is read from a file has no more than the rises, and says the same.
+        self.even = basis.even();
+        self.lay(basis.knots(), out)
+    }
+
+    /// Works out what the first layer, of `out` outputs, computes with.
+    fn lay(&mut self, knots: &Knots, out: usize) -> Result<()> {
+        let rises = &self.params[..knots.pieces() * out];
+        self.table = if self.even {
+            knots.even(rises, out)?
+        } else {
+            knots.risen(rises, out)?
+        };
+        Ok(())
+    }
+
+    /// Keeps the weights `params`, whose losses are `now`, after epoch `epoch` of `epochs`
     /// if it is better than the one kept, whose losses were `then`. Returns
     /// whether there is a point in going on.
     fn keep(
         &mut self,
-        net: &Dense,
+        params: &[f32],
         epoch: usize,
         epochs: usize,
         now: &[f64],
         then: &mut [f64],
     ) -> bool {
-        if net.params.iter().any(|p| !p.is_finite()) {
+        if params.iter().any(|p| !p.is_finite()) {
             return false;
         }
         let last = epoch == epochs;
         if better(now, then, last) || (now.is_empty() && last) {
             then.copy_from_slice(now);
             self.kept = epoch;
-            self.params.clone_from(&net.params);
+            self.params.clear();
+            self.params.extend_from_slice(params);
         }
         true
     }
@@ -1400,6 +1672,55 @@ mod tests {
     }
 
     #[test]
+    fn the_better_kind_counts_for_more() {
+        // What is right plus errors of the two kinds, of so much each.
+        let share = |n: usize, off: [f64; 2], classes: bool| {
+            let mut rng = Rng::seed_from_u64(7);
+            let mut losses = [0.0; MIXES + 1];
+            for _ in 0..n {
+                let y = rng.standard_normal();
+                let [a, b] = off.map(|off| off * rng.standard_normal());
+                for (i, l) in losses.iter_mut().enumerate() {
+                    let w = i as f64 / MIXES as f64;
+                    *l += (y - w * a - (1.0 - w) * b).powi(2);
+                }
+            }
+            likely(&losses, n as f64, classes)
+        };
+        for classes in [false, true] {
+            // As good: half of each. Errors four times and once the square: a
+            // fifth of the first.
+            assert!((share(20_000, [0.5, 0.5], classes) - 0.5).abs() < 0.05);
+            assert!((share(20_000, [1.0, 0.5], classes) - 0.2).abs() < 0.05);
+            // One of no use is left out, once there are rows to say so.
+            assert_eq!(share(20_000, [3.0, 0.0], classes), 0.0);
+            assert_eq!(share(20_000, [0.0, 3.0], classes), 1.0);
+            assert!((share(4, [0.5, 0.4], classes) - 0.5).abs() < 0.3);
+        }
+        assert_eq!(likely(&[f64::NAN; MIXES + 1], 9.0, true), 0.5);
+        assert_eq!(likely(&[0.0; MIXES + 1], 9.0, false), 0.5);
+        assert_eq!(likely(&[0.0; MIXES + 1], 0.0, true), 0.5);
+    }
+
+    #[test]
+    fn learns_steps_and_slopes() {
+        let mut rng = Rng::seed_from_u64(8);
+        let n = 4000;
+        let x: Vec<f64> = (0..n * 4).map(|_| rng.next_f64()).collect();
+        let x = Matrix::from_vec(n, 4, x).unwrap();
+        // A saw of 5 teeth in one column, a product of two others.
+        let y = |r: &[f64]| (5.0 * r[0]).fract() + 4.0 * r[1] * r[2];
+        let y: Vec<f64> = (0..n).map(|i| y(x.row(i))).collect();
+        let m = MlpRegressor::new().fit(&x, &y, &mut rng).unwrap();
+        let p = m.predict(&x).unwrap();
+        let off = p.iter().zip(&y).map(|(p, y)| (p - y).powi(2)).sum::<f64>();
+        let off = off / n as f64;
+        assert!(off < 0.01, "{off}");
+        let all: f32 = m.nets.each.iter().map(|n| n.share).sum();
+        assert!((all - 1.0).abs() < 1e-6 && m.nets.each.iter().all(|n| n.share > 0.0));
+    }
+
+    #[test]
     fn learns_a_circle() {
         let (x, y) = circle(800, 1);
         let m = MlpClassifier::new()
@@ -1422,8 +1743,8 @@ mod tests {
     fn few_columns_get_wider_networks() {
         let c = Config::default();
         assert_eq!(c.shape(2_000, 3), (vec![64; 4], 8));
-        assert_eq!(c.shape(2_000, 4), (vec![32; 4], 15));
-        assert_eq!(c.shape(50_000, 2), (vec![32; 4], 15));
+        assert_eq!(c.shape(2_000, 4), (vec![32; 4], 12));
+        assert_eq!(c.shape(50_000, 2), (vec![32; 4], 12));
         let own = Config {
             hidden: Some(vec![5]),
             networks: Some(2),
@@ -1576,6 +1897,7 @@ mod tests {
         assert!(m.predict_into(&x, &mut out).is_err());
         let mut nan = x.clone();
         nan.row_mut(0)[0] = f64::NAN;
+        assert!(m.predict(&nan).is_err());
         assert!(MlpRegressor::new()
             .fit(&nan, &vec![1.0; 50], &mut rng)
             .is_err());

@@ -93,6 +93,12 @@ typedef _Float16 half;
 #define device
 #define constant const
 #define threadgroup static
+struct float4 {
+	float v[4];
+	float& operator[](int i) { return v[i]; }
+	const float& operator[](int i) const { return v[i]; }
+};
+typedef float4 packed_float4;
 #define threadgroup_barrier(x) sys_->wait(__LINE__)
 namespace mem_flags { enum { mem_threadgroup, mem_device }; }
 struct atomic_uint { unsigned v; };

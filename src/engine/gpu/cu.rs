@@ -596,7 +596,7 @@ impl Driver for Cu {
                 int(g.a.ld)?,
                 stride(g.a.stride)?,
                 &raw const keep,
-                bufs[0],
+                bufs[0] + 4 * g.to as u64,
                 int(g.n)?,
                 stride(g.m * g.n)?,
                 int(g.batch)?,

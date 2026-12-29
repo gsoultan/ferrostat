@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased: training keeps its speed
+
+- Training a network no longer gets slower with every epoch. The gradients of rows
+  it is sure of, and the averages Adam keeps of units that no longer answer, shrank
+  until they were too small to be normal numbers, which processors are about a
+  hundred times slower with. They become 0 now. On a 4-core Xeon, 25 epochs of two
+  layers of 256 over 16,000 rows take 3.1 s in place of 9.9 s, and one thread
+  takes 3.4 s in place of 26 s.
+- A step of an optimizer uses AVX2 and AVX-512 where there are any, with the same
+  bits on every CPU. Adam divides once for each weight, not twice, so a run can end
+  on other last digits than before.
+- `Float` has a new constant, `MIN_POSITIVE`.
+
+## Unreleased: networks for tables learn on a GPU
+
+- `MlpClassifier::device` and `MlpRegressor::device` train on the GPU of a Mac, or
+  one of NVIDIA or AMD. All networks of a model take each step at once, and a whole
+  step runs there; the processor only says which rows come next. Models answer on
+  the processor. A million rows of 20 columns take 1.9 s on an M5 Pro with the
+  networks there are by default, in place of 3.7 s on its processor; wider networks
+  gain up to 7 times.
+- Networks no longer lose their numbers to gradients smaller than 1e-7, as those of
+  targets that are always the same can have.
+
+## Unreleased: networks for tables of two kinds
+
+- Half of the networks of `MlpClassifier` and `MlpRegressor` now take each column
+  along a line of up to 16 pieces, with as many training rows on each, so that they
+  find steps and bends as trees do. The other half take the numbers themselves, as
+  all did before. The rows held back say how much each kind counts for. On 59 real
+  tables they err less than before on 56, by 5% for amounts and 8% for classes
+  (geometric means). On made-up tables of a million rows whose targets are smooth in
+  every column they err a little more than before.
+- There are 12 of them by default, not 15, and training takes as long as before.
+- All networks hold back the same rows, of many a fiftieth more than the 10,000
+  there were at most.
+- Numbers beyond those that were trained on now count as the farthest of them.
+- Files of networks from before open as they did. Files written now need this
+  version of ferrostat to be read back; their graphs run anywhere, as before.
+
 ## Unreleased: forecasts by the calendar
 
 - `forecast::Period` cuts days into days, weeks from Monday, months, quarters, half

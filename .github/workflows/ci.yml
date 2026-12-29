@@ -27,7 +27,7 @@ jobs:
       # A browser runs the models too.
       - run: cargo check --target wasm32-unknown-unknown
       - run: cargo test
-      - run: cargo test --benches
+      - run: cargo test --bench '*'
       - run: cargo doc --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -38,4 +38,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --release --lib -- engine::gpu cnn::forged --nocapture
+      - run: cargo test --release --lib -- engine::gpu cnn::forged mlp::forged --nocapture
