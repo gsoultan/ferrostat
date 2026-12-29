@@ -14,7 +14,7 @@ use crate::engine::Device;
 use crate::error::{Result, StatError};
 use crate::random::Rng;
 use crate::watch::Steps;
-use forged::Lesson;
+use forged::{Away, Lesson};
 use looma::prelude::*;
 use net::{with_work, Goal, Net, Plan, Rates, Trainer, Work, SHARD};
 
@@ -329,8 +329,9 @@ impl ConvClassifier {
     /// A GPU takes pictures of up to 64 pixels a side, which must fit in its
     /// memory. The network is not the same as the processor's, for a GPU rounds
     /// differently, and that of a Mac computes with numbers of 16 bits; it errs
-    /// about as often. Answers are always the processor's. A GPU that the system
-    /// does not have is an error.
+    /// about as often. The GPU works out the trained network's answers too,
+    /// unless [told otherwise](FittedConvClassifier::to_device). A GPU that the
+    /// system does not have is an error.
     pub fn device(mut self, device: Device) -> Self {
         self.device = device;
         self
@@ -480,6 +481,8 @@ impl ConvClassifier {
             scale,
             flips: self.flips,
             moves: self.moves && shift > 0,
+            device: self.device,
+            away: Mutex::default(),
             works: Mutex::new(works),
         })
     }
@@ -511,6 +514,9 @@ pub struct FittedConvClassifier {
     scale: Vec<[f32; 2]>,
     flips: bool,
     moves: bool,
+    device: Device,
+    /// The network where `device` is a GPU, once it was asked.
+    away: Mutex<Option<Away>>,
     works: Mutex<Vec<Work>>,
 }
 
@@ -519,6 +525,7 @@ impl Clone for FittedConvClassifier {
         Self {
             net: self.net.clone(),
             scale: self.scale.clone(),
+            away: Mutex::default(),
             works: Mutex::new(Vec::new()),
             ..*self
         }
@@ -555,6 +562,24 @@ impl FittedConvClassifier {
         layers.sum::<usize>() + n.offset.len() + n.head.len()
     }
 
+    /// The same network, but its answers are worked out by `device`: at first
+    /// that which trained it, and the processor once it was read from a file.
+    ///
+    /// A GPU has more to give the more pictures it is asked for at a time; it
+    /// keeps the network in its memory from the first answer on, and has one
+    /// thread wait for the other. Its answers differ from the processor's by
+    /// what is rounded.
+    ///
+    /// # Errors
+    ///
+    /// [`StatError::Unsupported`] for a GPU that the system doesn't have.
+    pub fn to_device(mut self, device: Device) -> Result<Self> {
+        device.check()?;
+        self.device = device;
+        self.away = Mutex::default();
+        Ok(self)
+    }
+
     /// Writes the probability of each class for each picture, picture by
     /// picture.
     ///
@@ -562,13 +587,19 @@ impl FittedConvClassifier {
     ///
     /// [`StatError::InvalidParameter`] if the pictures are of another size than
     /// those it was trained on, and [`StatError::DimensionMismatch`] if `out`
-    /// doesn't have a place for each class of each picture.
+    /// doesn't have a place for each class of each picture. A GPU may also be
+    /// out of memory, and takes no pictures of more than 64 pixels a side.
     pub fn predict_proba_into(&self, x: &Pictures<'_>, out: &mut [f32]) -> Result<()> {
         let (p, k) = (&self.net.plan, self.n_classes());
         if x.size != [p.h, p.w, p.channels] {
             return Err(StatError::InvalidParameter("pictures of another size"));
         }
         check_len(x.len() * k, out.len())?;
+        if self.device != Device::Cpu {
+            self.answer_afar(x, out)?;
+            out.par_chunks_exact_mut(k).for_each(softmax);
+            return Ok(());
+        }
         let done = Mutex::new(Ok(()));
         out.par_chunks_mut(SHARD * k)
             .enumerate()

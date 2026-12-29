@@ -6,12 +6,14 @@ of `ConvClassifier`, to compare with `examples/pictures.rs`.
 
 DIR holds `cifar-10-batches-bin/`, `fashion/` and `mnist/` as they are
 downloaded. The options are `epochs`, `batch`, `widths` (such as 32,64,128),
-`rate`, `flips`, `seed` and `type` (bfloat16 or float32). The network is
-airbench94 (https://github.com/KellerJordan/cifar10-airbench), but for a limit on
-how far a step moves the biases and the last weights, without which it doesn't
-learn MNIST. PyTorch is told to keep colours innermost, which is its fastest way on a
-processor. The line written is the accuracy, the seconds and processor seconds
-of the training, the seconds of 10,000 answers, and the peak memory.
+`rate`, `flips`, `seed`, `type` (bfloat16, float16 or float32), `device` (cpu, or
+with PyTorch mps or cuda, which then move the pictures about too) and `inner`
+(whether PyTorch keeps colours innermost, which is faster on a processor, and so
+the default there). The network is airbench94
+(https://github.com/KellerJordan/cifar10-airbench), but for a limit on how far a
+step moves the biases and the last weights, without which it doesn't learn
+MNIST. The line written is the accuracy, the seconds and processor seconds of the
+training, the seconds of 10,000 answers, and the peak memory.
 """
 
 import gzip
@@ -47,11 +49,12 @@ def load(folder, data):
     return out
 
 
-def batches(x, y, o, rng):
+def batches(x, y, o, rng, moved):
     """Batches as they are trained on: every picture moved by up to 2 pixels, and
     mirrored in every other epoch. With each comes how much training is left, of
-    all of it and of the first three epochs."""
-    n, (h, w) = len(x), x.shape[2:]
+    all of it and of the first three epochs. `moved` makes pictures of which to
+    take, the row and column to start from, and whether to mirror them."""
+    n = len(x)
     own, steps = rng.random(n) < 0.5, n // o.batch
     total, early = math.ceil(o.epochs * steps), math.ceil(min(o.epochs, 3) * steps)
     for step in range(total):
@@ -59,15 +62,26 @@ def batches(x, y, o, rng):
         if at == 0:
             order = rng.permutation(n)
         rows = order[at * o.batch : (at + 1) * o.batch]
-        p = np.pad(x[rows], ((0, 0), (0, 0), (2, 2), (2, 2)), "reflect")
         mirrored = own[rows] ^ bool(epoch % 2) if o.flips else np.zeros(len(rows), bool)
-        kind = rng.integers(0, 25, len(rows)) + 25 * mirrored
+        at = divmod(rng.integers(0, 25, len(rows)), 5)
+        yield moved(rows, *at, mirrored), y[rows], 1 - step / total, max(0, 1 - step / early)
+
+
+def by_hand(x):
+    """The `moved` of `batches` on the processor."""
+    h, w = x.shape[2:]
+
+    def moved(rows, down, right, mirrored):
+        p = np.pad(x[rows], ((0, 0), (0, 0), (2, 2), (2, 2)), "reflect")
+        kind = 5 * down + right + 25 * mirrored
         out = np.empty((len(rows), *x.shape[1:]), np.uint8)
         for k in np.unique(kind):
             of, (a, b) = np.flatnonzero(kind == k), divmod(k % 25, 5)
             v = p[of, :, a : a + h, b : b + w]
             out[of] = v[..., ::-1] if k >= 25 else v
-        yield out, y[rows], 1 - step / total, max(0, 1 - step / early)
+        return out
+
+    return moved
 
 
 def filters(x):
@@ -106,17 +120,20 @@ def pytorch(x, y, o, rng):
     import torch
     import torch.nn.functional as F
 
-    scale = [torch.tensor(v).view(1, -1, 1, 1) for v in scales(x)]
+    device, cpu = torch.device(o.device), o.device == "cpu"
+    there = lambda v: torch.as_tensor(v).to(device)
+    scale = [there(v).view(1, -1, 1, 1) for v in scales(x)]
     mix, offset, head, layers = weights(x_scaled(x[:5000], *scales(x)), o, rng)
-    learn = lambda v: torch.tensor(v, requires_grad=True)
-    mix, offset, head = torch.tensor(mix), learn(offset), learn(head)
-    layers = [(learn(w), learn(b), torch.zeros(len(b)), torch.ones(len(b))) for w, b in layers]
+    learn = lambda v: torch.tensor(v, device=device, requires_grad=True)
+    mix, offset, head = there(mix), learn(offset), learn(head)
+    layers = [(learn(w), learn(b), there(0 * b), there(0 * b + 1)) for w, b in layers]
     kind = getattr(torch, o.type)
 
     def answer(p, training):
         p = (torch.as_tensor(p).float() - scale[0]) * scale[1]
-        p = p.contiguous(memory_format=torch.channels_last)
-        with torch.autocast("cpu", kind, enabled=kind != torch.float32):
+        if o.inner is True or o.inner is None and cpu:
+            p = p.contiguous(memory_format=torch.channels_last)
+        with torch.autocast(device.type, kind, enabled=kind != torch.float32):
             v = F.gelu(F.conv2d(p, mix, offset))
             for i, (w, b, mean, var) in enumerate(layers):
                 v = F.conv2d(v, w, padding=1)
@@ -138,19 +155,32 @@ def pytorch(x, y, o, rng):
             m = 3.4445 * m - 4.7750 * b + 2.0315 * a @ b
         return (m if wide else m.T).view_as(g)
 
+    if cpu:
+        moved = by_hand(x)
+    else:
+        big = there(np.pad(x, ((0, 0), (0, 0), (2, 2), (2, 2)), "reflect"))
+        ups, asides = map(np.arange, x.shape[2:])
+        colours = there(np.arange(x.shape[1])).view(1, -1, 1, 1)
+
+        def moved(rows, down, right, mirrored):
+            across = right[:, None] + np.where(mirrored[:, None], asides[::-1], asides)
+            down = down[:, None] + ups
+            rows, down, across = map(there, (rows, down, across))
+            return big[rows.view(-1, 1, 1, 1), colours, down[:, None, :, None], across[:, None, None]]
+
     plain = [(offset, BIAS, True), (head, HEAD, False)]
     plain += [(b, BIAS, False) for _, b, _, _ in layers]
     speed = [torch.zeros_like(p) for p, _, _ in plain]
     turning = [torch.zeros_like(w) for w, *_ in layers]
-    for p, c, left, early in batches(x, y, o, rng):
+    for p, c, left, early in batches(x, y, o, rng, moved):
         out = answer(p, True)
-        loss = F.cross_entropy(out, torch.as_tensor(c), label_smoothing=0.2, reduction="sum")
+        loss = F.cross_entropy(out, there(c), label_smoothing=0.2, reduction="sum")
         loss.backward()
         with torch.no_grad():
             for (w, (first_rate, most), soon), v in zip(plain, speed):
                 rate = first_rate * (early if soon else left)
-                top = rate * w.grad.abs().max().item()
-                g = w.grad * min(1, most / max(top, 1e-30)) + PULL * o.batch / first_rate * w
+                top = rate * w.grad.abs().max()
+                g = w.grad * (most / (top + 1e-30)).clamp(max=1) + PULL * o.batch / first_rate * w
                 v.mul_(0.85).add_(g)
                 w.sub_(g + 0.85 * v, alpha=rate)
                 w.grad = None
@@ -160,9 +190,13 @@ def pytorch(x, y, o, rng):
                 w.sub_(turned(w.grad + 0.6 * v), alpha=o.rate * left)
                 w.grad = None
 
+    if not cpu:
+        head.sum().item()  # waits for the last step
+
     @torch.no_grad()
     def test(p):
-        return answer(p.copy(), False).numpy()
+        p = there(p.copy())
+        return torch.cat([answer(v, False) for v in p.split(1000)]).cpu().numpy()
 
     return test
 
@@ -233,10 +267,11 @@ def tensorflow(x, y, o, rng):
             size = tf.sqrt(float(w.shape[-1])) / tf.norm(w)
             w.assign(w * size - o.rate * left * turned(g + 0.6 * v))
 
-    for p, c, left, early in batches(x, y, o, rng):
+    for p, c, left, early in batches(x, y, o, rng, by_hand(x)):
         step(p.transpose(0, 2, 3, 1), c, tf.constant(left, tf.float32), tf.constant(early, tf.float32))
     ask = tf.function(lambda p: answer(p, False))
-    return lambda p: ask(p.transpose(0, 2, 3, 1)).numpy()
+    parts = lambda p: [p[i : i + 1000] for i in range(0, len(p), 1000)]
+    return lambda p: np.concatenate([ask(v).numpy() for v in parts(p.transpose(0, 2, 3, 1))])
 
 
 def scales(x):
@@ -253,9 +288,12 @@ class Options:
     def __init__(self, data, given):
         self.epochs, self.batch, self.widths, self.rate = 8.0, 1024, [64, 256, 256], 0.17
         self.flips, self.seed, self.type = data != "mnist", 1, "bfloat16"
+        self.device, self.inner = "cpu", None
         for option in given:
             key, value = option.split("=")
-            of = {"epochs": float, "rate": float, "type": str, "flips": lambda v: v == "1"}.get(key, int)
+            yes = lambda v: v == "1"
+            of = {"epochs": float, "rate": float, "type": str, "device": str, "flips": yes, "inner": yes}
+            of = of.get(key, int)
             setattr(self, key, [int(v) for v in value.split(",")] if key == "widths" else of(value))
 
 
@@ -276,9 +314,11 @@ def main():
     for at, share in ((1, 0.5), (0, 0.25), (2, 0.25)):
         v = moved[:, :, at : at + h, at : at + w]
         for v in (v, v[..., ::-1]) if o.flips else (v,):
-            out = out + share * np.concatenate([test(v[i : i + 1000]) for i in range(0, len(v), 1000)])
+            out = out + share * test(v)
     took = time.time() - start
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    # A Mac counts bytes, and not all that its GPU has.
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak /= 1024**2 if sys.platform == "darwin" else 1024
     print(f"{data} {library} {given}: accuracy {100 * np.mean(out.argmax(1) == ty):.2f} | "
           f"train {t:.1f}s cpu {c:.1f}s | test {took:.2f}s | {peak:.0f} MB")
 

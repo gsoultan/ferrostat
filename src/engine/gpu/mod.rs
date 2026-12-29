@@ -27,9 +27,9 @@ mod trees;
 
 pub(super) use mem::Mem;
 #[cfg(test)]
-pub(crate) use pictures::pupils;
+pub(crate) use pictures::{pupils, seers};
 pub(crate) use pictures::{
-    Layer as PictureLayer, Pixels, Plan as PicturePlan, Pupil, Rates as PictureRates, Take,
+    Layer as PictureLayer, Pixels, Plan as PicturePlan, Pupil, Rates as PictureRates, Seer, Take,
     Weights as PictureWeights, SHARD as PICTURE_SHARD,
 };
 pub(crate) use trees::{Forge, Grad, Grown, Plan as TreePlan, BATCH, MAX_DEPTH};

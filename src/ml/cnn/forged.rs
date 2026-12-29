@@ -1,9 +1,10 @@
-//! Training on a GPU: what it takes, and the network as the CPU keeps it.
+//! Training and answers on a GPU: what they take, and the network as the CPU
+//! keeps it.
 
 use super::net::{Net, Rates, SHARD};
-use super::{Pictures, Pixels, View};
+use super::{FittedConvClassifier, Pictures, Pixels, View};
 use crate::engine::{
-    self, Device, PictureLayer, PicturePlan, PictureWeights, Pupil, Take, PICTURE_SHARD,
+    self, Device, PictureLayer, PicturePlan, PictureWeights, Pupil, Seer, Take, PICTURE_SHARD,
 };
 use crate::error::{Result, StatError};
 use crate::watch::Steps;
@@ -34,10 +35,7 @@ impl<'a> Lesson<'a> {
             pool: s.pool,
         };
         PicturePlan {
-            pixels: match self.x.pixels {
-                Pixels::Bytes(p) => engine::Pixels::Bytes(p),
-                Pixels::Floats(p) => engine::Pixels::Floats(p),
-            },
+            pixels: self.x.pixels.into(),
             size: self.x.size,
             apart: self.x.apart(),
             classes: net.plan.classes,
@@ -97,6 +95,87 @@ pub(super) fn give(net: &mut Net) -> PictureWeights {
     }
 }
 
+/// A network on a GPU, and whether for pictures of bytes.
+pub(super) struct Away {
+    bytes: bool,
+    seer: Seer,
+}
+
+impl FittedConvClassifier {
+    /// What a device needs to answer for pictures like `x`, and in how many
+    /// ways it looks at them.
+    fn away<T>(
+        &self,
+        x: &Pictures<'_>,
+        make: impl FnOnce(&PicturePlan<'_>, &PictureWeights, usize) -> T,
+    ) -> T {
+        let none = Pictures {
+            pixels: match x.pixels {
+                Pixels::Bytes(_) => Pixels::Bytes(&[]),
+                Pixels::Floats(_) => Pixels::Floats(&[]),
+            },
+            ..*x
+        };
+        let lesson = Lesson {
+            x: &none,
+            scale: &self.scale,
+            y: &[],
+            smooth: 0.0,
+        };
+        let weights = give(&mut self.net.clone());
+        make(
+            &lesson.plan(&self.net, 1, 1),
+            &weights,
+            self.views().count(),
+        )
+    }
+
+    /// Writes what the network says of each picture, not yet probabilities, as
+    /// its device works it out.
+    pub(super) fn answer_afar(&self, x: &Pictures<'_>, out: &mut [f32]) -> Result<()> {
+        // What a panic may have left half done is not looked at.
+        let mut kept = self.away.lock().unwrap_or_else(|e| {
+            let mut kept = e.into_inner();
+            *kept = None;
+            kept
+        });
+        let bytes = matches!(x.pixels, Pixels::Bytes(_));
+        let ready = match kept.take() {
+            Some(a) if a.bytes == bytes => a,
+            _ => Away {
+                bytes,
+                seer: self.away(x, |plan, w, ways| Seer::new(self.device, plan, w, ways))?,
+            },
+        };
+        // One that failed is not kept.
+        let away = kept.insert(ready);
+        let done = self.ask(&mut away.seer, x, out);
+        if done.is_err() {
+            *kept = None;
+        }
+        done
+    }
+
+    fn ask(&self, seer: &mut Seer, x: &Pictures<'_>, out: &mut [f32]) -> Result<()> {
+        let mut ways = [(seen(0, View::default()), 0.0); 6];
+        let mut n = 0;
+        for (to, (view, share)) in ways.iter_mut().zip(self.views()) {
+            *to = (seen(0, view), share);
+            n += 1;
+        }
+        seer.answer(x.pixels.into(), x.apart(), &ways[..n], out)
+    }
+}
+
+impl<'a> From<Pixels<'a>> for engine::Pixels<'a> {
+    fn from(p: Pixels<'a>) -> Self {
+        match p {
+            Pixels::Bytes(p) => Self::Bytes(p),
+            Pixels::Floats(p) => Self::Floats(p),
+        }
+    }
+}
+
 /// Gives `net` numbers.
 pub(super) fn take(net: &mut Net, from: PictureWeights) -> Result<()> {
     let all = [&from.mix, &from.offset, &from.head];
@@ -139,8 +218,9 @@ mod tests {
     use super::super::net::{Goal, Plan, Trainer};
     use super::super::wino::Way;
     use super::*;
-    use crate::engine::pupils;
+    use crate::engine::{pupils, seers};
     use crate::random::Rng;
+    use std::sync::Mutex;
 
     /// How far `a` is from `b`, for the size of `b`.
     fn off(a: &[f32], b: &[f32]) -> f64 {
@@ -247,6 +327,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every device says what the CPU does, for more pictures than it takes at a
+    /// time.
+    #[test]
+    fn devices_answer_as_the_cpu_does() {
+        let mut rng = Rng::seed_from_u64(9);
+        for (n, size, widths, planes, bytes, lot) in [
+            (1100, [5, 5, 1], &[8][..], false, true, 256),
+            (70, [16, 13, 3], &[12, 40], true, true, 64),
+            (3, [9, 8, 2], &[12, 20], false, false, 64),
+        ] {
+            let each: usize = size.iter().product();
+            let floats: Vec<f32> = (0..n * each)
+                .map(|_| (128.0 + 50.0 * rng.standard_normal() as f32).clamp(0.0, 255.0))
+                .collect();
+            let pixels: Vec<u8> = floats.iter().map(|v| *v as u8).collect();
+            let mut x = if bytes {
+                Pictures::new(&pixels, size)
+            } else {
+                Pictures::floats(&floats, size)
+            }
+            .unwrap();
+            if planes {
+                x = x.planes();
+            }
+            let scale = x.scale().unwrap();
+            let draw = |i: usize, to: &mut [f32]| x.draw(i, View::default(), &scale, to);
+            let mut net = Net::new(Plan::new(size, widths, 7), n.min(50), draw, &mut rng).unwrap();
+            let mut some = |v: &mut [f32], by: f32| {
+                for v in v {
+                    *v += by * rng.standard_normal() as f32;
+                }
+            };
+            for l in &mut net.layers {
+                some(&mut l.bias, 0.2);
+                some(&mut l.mean, 0.2);
+                l.var.iter_mut().for_each(|v| *v = 1.0);
+                some(&mut l.var, 0.1);
+            }
+            some(&mut net.head, 1.0);
+            net.settle().unwrap();
+            let fit = FittedConvClassifier {
+                net,
+                scale,
+                flips: true,
+                moves: n != 70,
+                device: Device::Cpu,
+                away: Mutex::default(),
+                works: Mutex::default(),
+            };
+            let mut want = vec![0.0; n * 7];
+            fit.predict_proba_into(&x, &mut want).unwrap();
+            for (name, half, seer) in fit.away(&x, |plan, w, ways| seers(plan, w, ways, lot)) {
+                let mut seer = seer.unwrap();
+                // The second time goes over what the first left.
+                for _ in 0..2 {
+                    let mut got = vec![0.0; n * 7];
+                    fit.ask(&mut seer, &x, &mut got).unwrap();
+                    got.as_chunks_mut::<7>()
+                        .0
+                        .iter_mut()
+                        .for_each(|v| super::super::softmax(v));
+                    let off = off(&got, &want);
+                    let most = if half { 1e-2 } else { 1e-5 };
+                    assert!(off < most, "{name}, {size:?}: {off}");
+                }
+            }
+        }
+    }
+
+    /// The same as a program asks for it, where there is a GPU for all.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_trains_and_answers() {
+        use crate::ml::ConvClassifier;
+        if Device::Metal.check().is_err() {
+            return;
+        }
+        let (n, size, mut rng) = (300, [16, 12, 1], Rng::seed_from_u64(1));
+        let y: Vec<usize> = (0..n).map(|i| i % 3).collect();
+        let pixels: Vec<u8> = (0..n * 192)
+            .map(|i| {
+                let bright = i % 192 / 64 == y[i / 192];
+                let noise = 20.0 * rng.standard_normal() as f32;
+                (if bright { 180.0 } else { 80.0 } + noise) as u8
+            })
+            .collect();
+        let x = Pictures::new(&pixels, size).unwrap();
+        let m = ConvClassifier::new()
+            .widths(&[8, 16])
+            .epochs(12.0)
+            .flips(false);
+        let m = m.shifts(1).batch_size(100).device(Device::Metal);
+        let m = m.fit(&x, &y, &mut rng).unwrap();
+        assert_eq!(m.predict(&x).unwrap(), y);
+        let [a, b] = [m.clone(), m.to_device(Device::Cpu).unwrap()].map(|m| {
+            let mut p = vec![0.0; n * 3];
+            m.predict_proba_into(&x, &mut p).unwrap();
+            p
+        });
+        assert!(off(&a, &b) < 1e-2, "{}", off(&a, &b));
     }
 
     /// The first steps on strokes on an empty ground make some channels as good

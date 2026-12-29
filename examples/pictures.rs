@@ -39,6 +39,15 @@ fn cost() -> (f64, f64) {
     ((of(11) + of(12)) / 100.0, peak.unwrap_or(0.0) / 1024.0)
 }
 
+fn device(name: &str) -> Device {
+    match name {
+        "metal" => Device::Metal,
+        "cuda" => Device::Cuda(0),
+        "rocm" => Device::Rocm(0),
+        _ => Device::Cpu,
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (dir, data) = (&args[0], args[1].as_str());
@@ -57,7 +66,7 @@ fn main() {
     let x = Pictures::new(&x, size).unwrap().planes();
     let tx = Pictures::new(&tx, size).unwrap().planes();
     let mut m = ConvClassifier::new().flips(data != "mnist");
-    let mut seed = 1;
+    let (mut seed, mut answers) = (1, None);
     for a in &args[2..] {
         let (k, v) = a.split_once('=').unwrap();
         m = match k {
@@ -67,12 +76,11 @@ fn main() {
             "rate" => m.learning_rate(v.parse().unwrap()),
             "smooth" => m.smoothing(v.parse().unwrap()),
             "flips" => m.flips(v == "1"),
-            "device" => m.device(match v {
-                "metal" => Device::Metal,
-                "cuda" => Device::Cuda(0),
-                "rocm" => Device::Rocm(0),
-                _ => Device::Cpu,
-            }),
+            "device" => m.device(device(v)),
+            "answers" => {
+                answers = Some(device(v));
+                m
+            }
             "widths" => {
                 let w: Vec<usize> = v.split(',').map(|v| v.parse().unwrap()).collect();
                 m.widths(&w)
@@ -85,8 +93,11 @@ fn main() {
         };
     }
     let (t, before) = (Instant::now(), cost().0);
-    let m = m.fit(&x, &y, &mut Rng::seed_from_u64(seed)).unwrap();
+    let mut m = m.fit(&x, &y, &mut Rng::seed_from_u64(seed)).unwrap();
     let (took, used) = (t.elapsed().as_secs_f64(), cost().0 - before);
+    if let Some(d) = answers {
+        m = m.to_device(d).unwrap();
+    }
     let t = Instant::now();
     let p = m.predict(&tx).unwrap();
     let test = t.elapsed().as_secs_f64();

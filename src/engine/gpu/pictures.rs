@@ -135,6 +135,15 @@ pub(crate) struct Take {
     pub right: isize,
 }
 
+impl Take {
+    /// It, as the kernels read it.
+    fn words(self) -> [i32; 2] {
+        let far = |v: isize| (v + 128).clamp(0, 255) as i32;
+        let view = i32::from(self.flip) | far(self.down) << 8 | far(self.right) << 16;
+        [int(self.row), view]
+    }
+}
+
 /// The numbers of a result and its operands in the products: of 32 bits; of a
 /// map at the points with the weights there; and of two maps, into numbers of
 /// 32 bits.
@@ -570,6 +579,15 @@ const TURN: &str = "
 	}
 ";
 
+/// Adds a share of some numbers to those from another place on, or puts them
+/// there. Buffers: sums; numbers.
+const HOLD: &str = "
+	if (int(gid) >= @n) return;
+	uint at = uint(@from) + gid;
+	float v = fbits(@by) * i0[gid];
+	o0[at] = @add != 0 ? o0[at] + v : v;
+";
+
 /// The sum of some numbers. Buffers: sum; numbers.
 const SUM: &str = "
 	SHARED float part[GROUP];
@@ -655,6 +673,7 @@ struct Kernels {
     poly: u64,
     turn: u64,
     sum: u64,
+    hold: u64,
     /// Products of [`KINDS`].
     times: [u64; 3],
 }
@@ -751,6 +770,7 @@ impl Kernels {
             poly: make("", &[F], &[F, F], &["k", "start"], POLY)?,
             turn: make("", &[F, R, F], &[F, F], &["n", "out", "rate"], TURN)?,
             sum: make("", &[F], &[F], &["n"], SUM)?,
+            hold: make("", &[F], &[F], &["n", "from", "by", "add"], HOLD)?,
             times: [times(KINDS[0])?, times(KINDS[1])?, times(KINDS[2])?],
         })
     }
@@ -817,6 +837,8 @@ pub(crate) struct Pupil {
     classes: usize,
     batch: usize,
     lot: usize,
+    /// Whether it learns, or only answers.
+    learns: bool,
     smooth: f32,
     /// The pictures, their classes, and how colours are scaled.
     pixels: Mem,
@@ -869,6 +891,18 @@ impl Pupil {
         start: &Weights,
         lot: usize,
     ) -> Result<Self> {
+        Self::with(dev, plan, start, lot, None)
+    }
+
+    /// The same, or with room for so many pictures one that only answers.
+    fn with(
+        dev: &Arc<dyn Driver>,
+        plan: &Plan<'_>,
+        start: &Weights,
+        lot: usize,
+        room: Option<usize>,
+    ) -> Result<Self> {
+        let learns = room.is_none();
         let bad = |what| Err(StatError::InvalidParameter(what));
         let [h, w, colours] = plan.size;
         let (each, n) = (h * w * colours, plan.labels.len());
@@ -916,6 +950,8 @@ impl Pupil {
         }
         let real = |n: usize| Mem::new(dev, Self::words(&**dev, n));
         let new = |n: usize| Mem::new(dev, n);
+        // What only one that learns needs.
+        let own = |n: usize| if learns { n } else { 0 };
         let with = |v: &[f32]| {
             let mut m = new(v.len())?;
             m.write(bytes_of(v))?;
@@ -926,23 +962,29 @@ impl Pupil {
         let mut layers = Vec::with_capacity(plan.layers.len());
         for (&l, [w, bias, mean, var]) in plan.layers.iter().zip(&start.layers) {
             let pairs = l.inp * l.out;
+            let mut moments = new(2 * ghosts * l.out)?;
+            if !learns {
+                let of = |(m, v): (&f32, &f32)| [*m, 1.0 / (v + EPS).sqrt()];
+                let kept: Vec<f32> = mean.iter().zip(var).flat_map(of).collect();
+                moments.write(bytes_of(&kept.repeat(ghosts)))?;
+            }
             layers.push(Side {
                 at: l,
                 w: with(w)?,
-                first: zeros(TAPS * pairs)?,
+                first: zeros(own(TAPS * pairs))?,
                 ww: real(POINTS * pairs)?,
-                gw: new(POINTS * pairs)?,
+                gw: new(own(POINTS * pairs))?,
                 parts: new(pairs.div_ceil(GROUP))?,
                 long: zeros(1)?,
                 bias: with(bias)?,
-                slow: zeros(l.out)?,
+                slow: zeros(own(l.out))?,
                 mean: with(mean)?,
                 var: with(var)?,
                 points: real(points(&l, l.inp))?,
                 map: real(lot * l.after() * l.out)?,
                 places: new((lot * l.tiles() * l.out).div_ceil(4))?,
-                moments: new(2 * ghosts * l.out)?,
-                sums: new(2 * ghosts * l.out)?,
+                moments,
+                sums: new(own(2 * ghosts * l.out))?,
             });
         }
         let widest = |f: &dyn Fn(&Layer) -> usize| plan.layers.iter().map(f).max().unwrap_or(0);
@@ -952,8 +994,8 @@ impl Pupil {
         let taps = widest(&|l| TAPS * l.inp * l.out);
         let wide = widest(&|l| l.out).max(patch);
         let mut pixels = match plan.pixels {
-            Pixels::Bytes(p) => new(p.len().div_ceil(4))?,
-            Pixels::Floats(p) => new(p.len())?,
+            Pixels::Bytes(p) => new((p.len() + room.unwrap_or(0) * each).div_ceil(4))?,
+            Pixels::Floats(p) => new(p.len() + room.unwrap_or(0) * each)?,
         };
         match plan.pixels {
             Pixels::Bytes(p) => pixels.write(p)?,
@@ -974,6 +1016,7 @@ impl Pupil {
             classes: plan.classes,
             batch: plan.batch,
             lot,
+            learns,
             smooth: plan.smooth,
             pixels,
             labels,
@@ -989,17 +1032,17 @@ impl Pupil {
             zero: zeros(patch)?,
             sums: new(2 * ghosts * patch)?,
             head: with(&start.head)?,
-            drift: zeros(width * plan.classes)?,
-            grad: new(width * plan.classes)?,
+            drift: zeros(own(width * plan.classes))?,
+            grad: new(own(width * plan.classes))?,
             tops: new(lot * width)?,
             at: new(lot * width)?,
-            slopes: new(lot * width)?,
+            slopes: new(own(lot * width))?,
             answers: new(lot * plan.classes)?,
-            delta: [real(lot * before)?, real(lot * before)?],
-            spare: [real(across)?, real(across)?],
-            push: new(wide)?,
-            turned: [new(taps)?, zeros(taps)?],
-            gram: [new(grams)?, new(grams)?, new(grams)?],
+            delta: [real(own(lot * before))?, real(own(lot * before))?],
+            spare: [real(across)?, real(own(across))?],
+            push: new(own(wide))?,
+            turned: [new(own(taps))?, zeros(taps)?],
+            gram: [new(own(grams))?, new(own(grams))?, new(own(grams))?],
             layers,
             errors,
             dev: Arc::clone(dev),
@@ -1028,9 +1071,7 @@ impl Pupil {
             if t.row >= self.labels.words() {
                 return Err(StatError::InvalidParameter("no picture of that number"));
             }
-            let far = |v: isize| (v + 128).clamp(0, 255) as i32;
-            let view = i32::from(t.flip) | far(t.down) << 8 | far(t.right) << 16;
-            *to = [int(t.row), view];
+            *to = t.words();
         }
         self.takes.write(bytes(&all))?;
         self.told = takes.len() / self.batch;
@@ -1173,15 +1214,46 @@ impl Pupil {
                 &[s.map.device()?, s.places.device()?, self.spare[0].device()?],
                 &Self::tiles(l, lot, ghost, l.out),
             )?;
-            self.go(
-                k.moments,
-                Self::slices(lot, l.out),
-                &[s.moments.device()?, s.map.device()?],
-                &[lot, l.after(), l.out, ghost].map(int),
-            )?;
+            if self.learns {
+                self.go(
+                    k.moments,
+                    Self::slices(lot, l.out),
+                    &[s.moments.device()?, s.map.device()?],
+                    &[lot, l.after(), l.out, ghost].map(int),
+                )?;
+            }
             from = [&s.map, &s.moments, &s.bias];
         }
         Ok(())
+    }
+
+    /// What the network says of the lot that went ahead last, not yet over its
+    /// width.
+    fn say(&self, last: &Side, ghost: usize, lot: usize) -> Result<()> {
+        let n = last.at.out;
+        self.go(
+            self.k.top,
+            lot * n,
+            &[
+                self.tops.device()?,
+                self.at.device()?,
+                last.map.device()?,
+                last.moments.device()?,
+                last.bias.device()?,
+            ],
+            &[lot, last.at.after(), n, ghost].map(int),
+        )?;
+        self.times(
+            0,
+            (matrix(lot, n, false), matrix(n, self.classes, false)),
+            1,
+            false,
+            [
+                self.answers.device()?,
+                self.tops.device()?,
+                self.head.device()?,
+            ],
+        )
     }
 
     /// The threads that sum up the channels of a lot's shards.
@@ -1200,30 +1272,8 @@ impl Pupil {
         let start = self.done.saturating_sub(1) * self.batch + ghost * SHARD;
         let ends = [lot, size, n, ghost].map(int);
         let by = 1.0 / n as f32;
-        self.go(
-            k.top,
-            lot * n,
-            &[
-                self.tops.device()?,
-                self.at.device()?,
-                last.map.device()?,
-                last.moments.device()?,
-                last.bias.device()?,
-            ],
-            &ends,
-        )?;
         let classes = self.classes;
-        self.times(
-            0,
-            (matrix(lot, n, false), matrix(n, classes, false)),
-            1,
-            false,
-            [
-                self.answers.device()?,
-                self.tops.device()?,
-                self.head.device()?,
-            ],
-        )?;
+        self.say(last, ghost, lot)?;
         self.go(
             k.loss,
             lot,
@@ -1475,8 +1525,140 @@ impl Pupil {
     }
 }
 
+/// Pictures that a [`Seer`] takes at a time.
+const ROOM: usize = 1024;
+
+/// A network that answers on a device.
+pub(crate) struct Seer {
+    net: Pupil,
+    /// The most ways to look at a picture.
+    ways: usize,
+    /// The answers for the pictures it has.
+    held: Mem,
+    /// What the device is told of the ways.
+    takes: Vec<i32>,
+}
+
+impl Seer {
+    /// Brings a network to a device, for pictures like those of `plan`, of which
+    /// it takes none itself, seen in up to `ways` ways.
+    pub fn new(device: Device, plan: &Plan<'_>, start: &Weights, ways: usize) -> Result<Self> {
+        Self::over(&opened(device)?, plan, start, ways, LOT)
+    }
+
+    fn over(
+        dev: &Arc<dyn Driver>,
+        plan: &Plan<'_>,
+        start: &Weights,
+        ways: usize,
+        lot: usize,
+    ) -> Result<Self> {
+        let plan = Plan {
+            batch: ROOM,
+            steps: ways,
+            ..plan.clone()
+        };
+        Ok(Self {
+            net: Pupil::with(dev, &plan, start, lot, Some(ROOM))?,
+            ways,
+            held: Mem::new(dev, ROOM * plan.classes)?,
+            takes: Vec::new(),
+        })
+    }
+
+    /// Writes into `out`, `[picture, class]`, the sums over `ways` of what the
+    /// network says of `pixels`, which are of the plan's kind and lie `apart`,
+    /// times their shares.
+    pub fn answer(
+        &mut self,
+        pixels: Pixels<'_>,
+        apart: [usize; 3],
+        ways: &[(Take, f32)],
+        out: &mut [f32],
+    ) -> Result<()> {
+        let [h, w, colours] = self.net.size;
+        let (each, classes) = (h * w * colours, self.net.classes);
+        let n = out.len() / classes;
+        let count = match pixels {
+            Pixels::Bytes(p) => p.len(),
+            Pixels::Floats(p) => p.len(),
+        };
+        if count != n * each || out.len() != n * classes || ways.len() > self.ways {
+            return Err(StatError::InvalidParameter("a network of another shape"));
+        }
+        self.net.apart = apart;
+        for (i, out) in out.chunks_mut(ROOM * classes).enumerate() {
+            let part = i * ROOM * each..(i * ROOM * each + out.len() / classes * each);
+            match pixels {
+                Pixels::Bytes(p) => self.net.pixels.write(&p[part])?,
+                Pixels::Floats(p) => self.net.pixels.write(bytes_of(&p[part]))?,
+            }
+            self.some(ways, out)?;
+        }
+        Ok(())
+    }
+
+    /// The same for the pictures that the device has.
+    fn some(&mut self, ways: &[(Take, f32)], out: &mut [f32]) -> Result<()> {
+        let net = &mut self.net;
+        let n = out.len() / net.classes;
+        let len = 2 * ways.len() * n;
+        if self.takes.len() < len {
+            self.takes = crate::ml::try_vec(len, 0)?;
+        }
+        let takes = &mut self.takes[..len];
+        for (takes, (way, _)) in takes.chunks_exact_mut(2 * n).zip(ways) {
+            for (row, to) in takes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                *to = Take { row, ..*way }.words();
+            }
+        }
+        net.takes.write(bytes(takes))?;
+        let Some(last) = net.layers.last() else {
+            return Ok(());
+        };
+        let held = self.held.written();
+        let by = 1.0 / last.at.out as f32;
+        for (i, (_, share)) in ways.iter().enumerate() {
+            for from in (0..n).step_by(net.lot) {
+                let lot = net.lot.min(n - from);
+                net.ahead(i * n + from, 0, lot)?;
+                net.say(last, 0, lot)?;
+                let many = lot * net.classes;
+                net.go(
+                    net.k.hold,
+                    many,
+                    &[held, net.answers.device()?],
+                    &[
+                        int(many),
+                        int(from * net.classes),
+                        bits(share * by),
+                        i32::from(i > 0),
+                    ],
+                )?;
+            }
+        }
+        out.copy_from_slice(&self.held.host()?[..out.len()]);
+        Ok(())
+    }
+}
+
 fn try_zeros(n: usize) -> Result<Vec<f32>> {
     crate::ml::try_vec(n, 0.0)
+}
+
+/// The network as it answers on every device there is to test, with `lot`
+/// pictures at a time.
+#[cfg(test)]
+pub(crate) fn seers(
+    plan: &Plan<'_>,
+    start: &Weights,
+    ways: usize,
+    lot: usize,
+) -> Vec<(&'static str, bool, Result<Seer>)> {
+    let all = super::tests::devices().iter();
+    let over = |dev| Seer::over(dev, plan, start, ways, lot);
+    all.map(|(name, dev)| (*name, dev.dialect().half, over(dev)))
+        .collect()
 }
 
 /// The network on every device there is to test, with `lot` pictures at a time.

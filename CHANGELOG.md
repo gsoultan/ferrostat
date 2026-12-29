@@ -11,6 +11,8 @@
   costs half as much there as at the usual ones.
 - After three steps every weight is within a part in 10,000 of the processor's
   where a GPU computes with `f32`s.
+- What a GPU trained it answers for too, up to 1,024 pictures at a time, and
+  `FittedConvClassifier::to_device` moves a network from one device to another.
 
 ## Unreleased: forests that set themselves, and fits that can be watched
 
