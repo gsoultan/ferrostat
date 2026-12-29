@@ -11,6 +11,7 @@ use super::{
     check_len, check_out, check_predict, check_train, classes_of, softmax_in_place, try_vec,
     Predict, PredictProba,
 };
+use crate::engine::Device;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::saved::{self, Builder, Describe, Restore, Tables, DAMAGED, OTHER, V};
@@ -21,6 +22,8 @@ use crate::tensor::gemm::{gemm, Mat};
 use crate::watch::Steps;
 use looma::prelude::*;
 use mim::Opcode;
+
+mod forged;
 
 /// Rows pushed through a network at once when predicting.
 const CHUNK: usize = 256;
@@ -43,6 +46,7 @@ struct Config {
     batch_size: Option<usize>,
     epochs: Option<usize>,
     validation: Option<f64>,
+    device: Device,
 }
 
 impl Default for Config {
@@ -55,6 +59,7 @@ impl Default for Config {
             batch_size: None,
             epochs: None,
             validation: None,
+            device: Device::Cpu,
         }
     }
 }
@@ -180,13 +185,27 @@ macro_rules! setters {
                 self
             }
 
-            /// The share of the rows that each network holds back, other rows
-            /// for each, to choose the epoch it keeps: the last, unless an earlier
-            /// one was better by more than chance. Unset, it is a tenth
+            /// The share of the rows that all networks hold back, to choose the
+            /// epoch that each keeps, which is the last unless an earlier one was
+            /// better by more than chance, and how much each network's answers
+            /// count. Unset, it is a tenth
             /// but at most 10,000 rows and a fiftieth. With 0 the last epoch is
             /// kept, and both kinds of networks count for as much.
             pub fn validation_fraction(mut self, f: f64) -> Self {
                 self.config.validation = Some(f);
+                self
+            }
+
+            /// Where the networks train (default [`Device::Cpu`]).
+            ///
+            /// A GPU takes every step with all networks at once. Theirs are as
+            /// good as the processor's but not the same, for a GPU rounds
+            /// differently. The table must fit in its memory. Networks without
+            /// hidden layers and those of a group train on the processor as if
+            /// no GPU was set, where all models answer. A GPU that the system
+            /// does not have is an error.
+            pub fn device(mut self, device: Device) -> Self {
+                self.config.device = device;
                 self
             }
         }
@@ -1136,6 +1155,7 @@ fn train(
     shared: Shared<'_>,
 ) -> Result<Nets> {
     c.check()?;
+    c.device.check()?;
     let (n, d) = (x.rows(), x.cols());
     // The rows of all members.
     let total = shared.rows(n)?;
@@ -1200,6 +1220,8 @@ fn train(
     };
     let mut each = if shared.on() {
         task.around(seeds, held, total, shared)?
+    } else if c.device != Device::Cpu && !hidden.is_empty() {
+        task.afar(c.device, &seeds)?
     } else {
         seeds
             .par_iter()
@@ -1438,7 +1460,7 @@ impl Task<'_> {
             let at = (epoch - 1) * each;
             self.learn(&mut net, fit, &mut batch, [at, self.epochs * each], true)?;
             self.test(&mut net, held, part, &mut batch, &mut now)?;
-            if !best.keep(&net, epoch, self.epochs, &now, &mut then) {
+            if !best.keep(&net.params, epoch, self.epochs, &now, &mut then) {
                 break;
             }
             self.steps.add(1)?;
@@ -1548,7 +1570,7 @@ impl Task<'_> {
             for (j, g) in guests.iter_mut().enumerate() {
                 std::mem::replace(&mut g.done, Ok(()))?;
                 g.now.copy_from_slice(&losses[j * tests..(j + 1) * tests]);
-                on &= (g.best).keep(&g.net, epoch, self.epochs, &g.now, &mut g.then);
+                on &= (g.best).keep(&g.net.params, epoch, self.epochs, &g.now, &mut g.then);
             }
             if !on {
                 break;
@@ -1589,25 +1611,26 @@ impl Net {
         Ok(())
     }
 
-    /// Keeps `net`, whose losses are `now`, after epoch `epoch` of `epochs`
+    /// Keeps the weights `params`, whose losses are `now`, after epoch `epoch` of `epochs`
     /// if it is better than the one kept, whose losses were `then`. Returns
     /// whether there is a point in going on.
     fn keep(
         &mut self,
-        net: &Dense,
+        params: &[f32],
         epoch: usize,
         epochs: usize,
         now: &[f64],
         then: &mut [f64],
     ) -> bool {
-        if net.params.iter().any(|p| !p.is_finite()) {
+        if params.iter().any(|p| !p.is_finite()) {
             return false;
         }
         let last = epoch == epochs;
         if better(now, then, last) || (now.is_empty() && last) {
             then.copy_from_slice(now);
             self.kept = epoch;
-            self.params.clone_from(&net.params);
+            self.params.clear();
+            self.params.extend_from_slice(params);
         }
         true
     }

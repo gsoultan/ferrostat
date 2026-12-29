@@ -46,6 +46,9 @@ const AT_ONCE: usize = 32;
 /// Room for each column's knots.
 const ROOM: usize = PIECES + 1;
 
+// A GPU has room for as many.
+const _: () = assert!(ROOM == crate::engine::KNOTS);
+
 /// Rows whose values the knots go by, at most.
 pub(super) const SAMPLE: usize = 1 << 16;
 
@@ -69,7 +72,7 @@ pub(super) struct Knots {
 }
 
 /// What each knot of a column gives.
-type Line = [f32; ROOM];
+pub(super) type Line = [f32; ROOM];
 
 #[derive(Debug, Clone, PartialEq)]
 struct Column {
@@ -680,6 +683,23 @@ impl Basis {
     /// Columns.
     pub fn columns(&self) -> usize {
         self.scales.len()
+    }
+
+    /// Where the knots of each column that bends start, and the end of the last.
+    pub fn cells(&self) -> &[usize] {
+        &self.knots.cells[..=self.bent]
+    }
+
+    /// The columns' lines at their knots, in the order in which they enter.
+    pub fn lines(&self) -> Vec<Line> {
+        self.scales.iter().map(|s| s.line).collect()
+    }
+
+    /// Of each column that bends its pieces' means, and one over their
+    /// deviations.
+    pub fn pieces(&self) -> Vec<[[f32; 2]; PIECES]> {
+        let both = |s: &Scale| std::array::from_fn(|k| [s.mean[k], s.scale[k]]);
+        self.scales[..self.bent].iter().map(both).collect()
     }
 
     /// Whether the outputs rise evenly along each column.

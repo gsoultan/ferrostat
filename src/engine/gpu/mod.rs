@@ -19,13 +19,20 @@ mod lines;
 mod mem;
 #[cfg(target_os = "macos")]
 mod metal;
+mod nets;
 mod pictures;
 #[cfg(test)]
 mod tests;
+mod text;
 mod tiled;
 mod trees;
 
 pub(super) use mem::Mem;
+#[cfg(test)]
+pub(crate) use nets::{school, school_names};
+pub(crate) use nets::{
+    Goal as NetGoal, Nets, Plan as NetPlan, Rates as NetRates, Ways as NetWays, KNOTS,
+};
 #[cfg(test)]
 pub(crate) use pictures::{pupils, seers};
 pub(crate) use pictures::{

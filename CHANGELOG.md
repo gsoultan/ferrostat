@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased: networks for tables learn on a GPU
+
+- `MlpClassifier::device` and `MlpRegressor::device` train on the GPU of a Mac, or
+  one of NVIDIA or AMD. All networks of a model take each step at once, and a whole
+  step runs there; the processor only says which rows come next. Models answer on
+  the processor.
+- Networks no longer lose their numbers to gradients smaller than 1e-7, as those of
+  targets that are always the same can have.
+
 ## Unreleased: networks for tables of two kinds
 
 - Half of the networks of `MlpClassifier` and `MlpRegressor` now take each column

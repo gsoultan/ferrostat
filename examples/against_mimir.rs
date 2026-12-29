@@ -7,7 +7,8 @@
 //! against_mimir gpu DIR [REPEATS] [SPLIT_ROWS]
 //! ```
 //!
-//! `gpu` grows the boosted trees on the Mac's GPU, or the first NVIDIA one.
+//! `gpu` trains the boosted trees and the networks on the Mac's GPU, or the first
+//! NVIDIA one.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -277,11 +278,12 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
                     (start.elapsed().as_secs_f64(), m.predict(&t.test).unwrap())
                 });
             }
-            if !gpu && split_rows.is_none() {
+            if split_rows.is_none() {
                 report(name, "neural_net", 1, &t.truth, || {
                     let start = Instant::now();
                     let m = MlpRegressor::new()
                         .counts(t.kind == 1)
+                        .device(device)
                         .fit(&t.x, &t.y, &mut rng())
                         .unwrap();
                     (start.elapsed().as_secs_f64(), m.predict(&t.test).unwrap())
@@ -316,16 +318,17 @@ fn run(dir: &str, repeats: usize, split_rows: Option<usize>, device: Device) {
                 (secs, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
             });
         }
-        if gpu || split_rows.is_some() {
+        if split_rows.is_some() {
             continue;
         }
         report(name, "neural_net", 1, &t.truth, || {
             let start = Instant::now();
-            let m = MlpClassifier::new().fit(&t.x, &y, &mut rng()).unwrap();
+            let m = MlpClassifier::new().device(device);
+            let m = m.fit(&t.x, &y, &mut rng()).unwrap();
             let secs = start.elapsed().as_secs_f64();
             (secs, m.predict_proba(&t.test).unwrap().as_slice().to_vec())
         });
-        if name == "rare_class" {
+        if gpu || name == "rare_class" {
             continue;
         }
         report(name, "random_forest", repeats, &t.truth, || {

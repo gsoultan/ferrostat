@@ -1,0 +1,250 @@
+//! Training on a GPU, all networks side by side.
+
+use super::super::dense::{start, BENDS, BETAS, MOMENTUM, TURNS};
+use super::{try_vec, Net, Target, Task, AWAY};
+use crate::engine::{Device, NetGoal, NetPlan, NetRates, NetWays, Nets};
+use crate::error::Result;
+use crate::nn::optim::schedule;
+use crate::random::Rng;
+use looma::prelude::*;
+
+/// Steps whose rows a GPU is told at a time. It runs dry while it is told.
+const STEPS: usize = 64;
+
+/// A network whose weights are on the GPU.
+struct Pupil {
+    rng: Rng,
+    /// The rows that it learns from.
+    order: Vec<u32>,
+    params: Vec<f32>,
+    best: Net,
+    /// The losses of the epoch kept.
+    then: Vec<f64>,
+    /// Whether its weights are still numbers.
+    going: bool,
+}
+
+impl Task<'_> {
+    /// What a device is to train.
+    fn plan(&self, networks: usize) -> NetPlan<'_> {
+        let [bent, straight] = self.bases;
+        let outs = &self.widths[1..];
+        let inputs = |first: usize| std::iter::once(first).chain(outs.iter().copied());
+        let by = (inputs(bent.weights()).zip(inputs(straight.weights())))
+            .zip(outs)
+            .take(outs.len() - 1)
+            .map(|((a, b), &out)| [a, b].map(|inp| (out as f64 / inp as f64).sqrt() as f32));
+        let fit = self.order.len() - self.held;
+        NetPlan {
+            xs: self.xs,
+            columns: self.widths[0],
+            goal: match self.target {
+                Target::Values(y) => NetGoal::Squares(y),
+                Target::Counts(y) => NetGoal::Counts(y),
+                Target::Classes(y) => NetGoal::Classes(y),
+            },
+            networks,
+            bent: self.bent,
+            cells: bent.cells(),
+            lines: [bent.lines(), straight.lines()],
+            pieces: bent.pieces(),
+            outs,
+            by: by.collect(),
+            ways: NetWays {
+                momentum: MOMENTUM,
+                betas: BETAS.map(|b| b as f32),
+                turns: TURNS,
+            },
+            batch: self.batch,
+            steps: STEPS.min(fit.div_ceil(self.batch)),
+            held: &self.order[..self.held],
+            part: self.part(self.held),
+        }
+    }
+
+    /// The rates of step `at` of `steps`, as `Dense::step` has them.
+    fn rates(&self, at: usize, steps: usize) -> NetRates {
+        let lr = schedule::one_cycle(self.rate, steps, 0.3, at);
+        let step = i32::try_from(at + 1).unwrap_or(i32::MAX);
+        let [c1, c2] = BETAS.map(|b| 1.0 - b.powi(step));
+        let bends = lr * BENDS / (self.bases[0].weights() as f64).sqrt();
+        let keep = |by: f64| (1.0 - by * self.decay) as f32;
+        NetRates {
+            turned: [lr as f32, keep(lr)],
+            bends: [(bends / c1) as f32, keep(lr)],
+            last: [(lr / 2.0 / c1) as f32, keep(lr / 2.0)],
+            root: (1.0 / c2) as f32,
+        }
+    }
+
+    /// Trains the networks of these `seeds` on `device`. Each starts as it
+    /// does on the CPU and sees the same rows in the same order.
+    pub(super) fn afar(&self, device: Device, seeds: &[u64]) -> Result<Vec<Net>> {
+        let make = |plan: &NetPlan<'_>, start: &[Vec<f32>]| Nets::new(device, plan, start);
+        self.taught(make, seeds)
+    }
+
+    fn taught(
+        &self,
+        make: impl FnOnce(&NetPlan<'_>, &[Vec<f32>]) -> Result<Nets>,
+        seeds: &[u64],
+    ) -> Result<Vec<Net>> {
+        let fit = &self.order[self.held..];
+        let each = fit.len().div_ceil(self.batch);
+        let (mut pupils, mut starts) = (Vec::new(), Vec::new());
+        for (j, &seed) in seeds.iter().enumerate() {
+            let mut rng = Rng::seed_from_u64(seed);
+            starts.push(start(self.basis(j), &self.widths[1..], &mut rng)?);
+            let mut order = try_vec(fit.len(), 0)?;
+            order.copy_from_slice(fit);
+            pupils.push(Pupil {
+                rng,
+                order,
+                params: Vec::new(),
+                best: Net::default(),
+                then: try_vec(self.held.div_ceil(self.part(self.held)), f64::INFINITY)?,
+                going: true,
+            });
+        }
+        let plan = self.plan(seeds.len());
+        let mut nets = make(&plan, &starts)?;
+        drop(starts);
+        let mut takes = Vec::with_capacity(plan.steps * self.batch * seeds.len());
+        let mut now = try_vec(pupils.first().map_or(0, |p| p.then.len()), 0.0f64)?;
+        let rows = |step: usize| step * self.batch..fit.len().min((step + 1) * self.batch);
+        for epoch in 1..=self.epochs {
+            pupils
+                .par_iter_mut()
+                .for_each(|p| p.rng.shuffle(&mut p.order));
+            for from in (0..each).step_by(plan.steps) {
+                let some = from..each.min(from + plan.steps);
+                takes.clear();
+                for step in some.clone() {
+                    for p in &pupils {
+                        let order = p.order[rows(step)].iter();
+                        // There are fewer rows than an `i32` counts.
+                        takes.extend(order.map(|r| r.cast_signed()));
+                    }
+                }
+                // This waits for the steps before.
+                nets.tell(&takes)?;
+                self.steps.check()?;
+                for step in some {
+                    let at = (epoch - 1) * each + step;
+                    nets.step(rows(step).len(), &self.rates(at, self.epochs * each))?;
+                }
+            }
+            let losses = nets.test()?.to_vec();
+            for (j, p) in pupils.iter_mut().enumerate().filter(|(_, p)| p.going) {
+                nets.weights(j, &mut p.params)?;
+                let losses = losses.iter().skip(j * now.len());
+                for (to, l) in now.iter_mut().zip(losses) {
+                    *to = f64::from(*l);
+                }
+                p.going = (p.best).keep(&p.params, epoch, self.epochs, &now, &mut p.then);
+            }
+            self.steps.add(seeds.len())?;
+        }
+        let best: Vec<Net> = pupils.into_iter().map(|p| p.best).collect();
+        if best.iter().any(|n| n.kept == 0) {
+            return Err(AWAY);
+        }
+        Ok(best)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Basis, Steps};
+    use super::*;
+    use crate::engine::{school, school_names};
+    use crate::linalg::Matrix;
+
+    /// How far `a` is from `b`, for the size of `b`.
+    fn off(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let of = |f: &dyn Fn(usize) -> f32| (0..a.len()).map(|i| f64::from(f(i)).powi(2)).sum();
+        let (gap, size): (f64, f64) = (of(&|i| a[i] - b[i]), of(&|i| b[i]));
+        (gap / size.max(1e-30)).sqrt()
+    }
+
+    /// Even values, a few, two, always one and some far out, or only two.
+    fn table(n: usize, bends: bool, rng: &mut Rng) -> Matrix {
+        let x: Vec<f64> = (0..n)
+            .flat_map(|_| {
+                let v = rng.standard_normal();
+                let two = [v, rng.standard_normal()].map(|v| f64::from(u8::from(v > 0.5)));
+                if bends {
+                    [two[0], v, 3.0, (4.0 * rng.next_f64()).floor(), v.exp()]
+                } else {
+                    [two[0], two[1], 1.0, two[1], two[0]]
+                }
+            })
+            .collect();
+        Matrix::from_vec(n, 5, x).unwrap()
+    }
+
+    /// Every device learns what the CPU does: all goals, columns that bend and
+    /// not, layers of any width, few rows in the last batch.
+    #[test]
+    fn devices_learn_as_the_cpu_does() {
+        let mut rng = Rng::seed_from_u64(3);
+        let (n, held) = (520, 70);
+        for (goal, bends, hidden) in [
+            (0, true, &[16, 24, 8][..]),
+            (1, true, &[80, 40]),
+            (2, true, &[40, 33, 32]),
+            (2, false, &[32]),
+        ] {
+            let x = table(n, bends, &mut rng);
+            let score = |i: usize| (x[(i, 1)] + 0.5 * x[(i, 3)] - x[(i, 0)]) as f32;
+            let values: Vec<f32> = (0..n)
+                .map(|i| match goal {
+                    0 => score(i),
+                    _ => score(i).abs().floor(),
+                })
+                .collect();
+            let classes: Vec<usize> = values.iter().map(|&v| (v as usize).min(2)).collect();
+            let bases = Basis::new(&x);
+            let mut xs = vec![0.0; n * 5];
+            bases[0].knots().place(x.as_slice(), &mut xs);
+            let mut widths = vec![5];
+            widths.extend_from_slice(hidden);
+            widths.push(if goal == 2 { 3 } else { 1 });
+            let mut order: Vec<u32> = (0..n as u32).collect();
+            rng.shuffle(&mut order);
+            let steps = Steps::new(6);
+            let task = Task {
+                steps: &steps,
+                order: &order,
+                xs: &xs,
+                target: match goal {
+                    0 => Target::Values(&values),
+                    1 => Target::Counts(&values),
+                    _ => Target::Classes(&classes),
+                },
+                bases: &bases,
+                bent: 2,
+                widths: &widths,
+                held,
+                batch: 140,
+                epochs: 2,
+                rate: 0.015,
+                decay: 0.1,
+            };
+            let seeds = [4, 5, 6];
+            let own: Vec<Net> = (seeds.iter().enumerate())
+                .map(|(j, &s)| task.network(j, &mut Rng::seed_from_u64(s)).unwrap())
+                .collect();
+            for (i, name) in school_names().into_iter().enumerate() {
+                let one = |plan: &NetPlan<'_>, start: &[Vec<f32>]| school(i, plan, start);
+                let nets = task.taught(one, &seeds).unwrap();
+                for (j, (a, b)) in nets.iter().zip(&own).enumerate() {
+                    assert_eq!(a.kept, b.kept);
+                    let off = off(&a.params, &b.params);
+                    assert!(off < 2e-3, "{name}, goal {goal}, network {j}: {off}");
+                }
+            }
+        }
+    }
+}

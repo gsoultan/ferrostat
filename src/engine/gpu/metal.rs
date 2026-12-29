@@ -444,7 +444,7 @@ impl Metal {
 
     /// The kernel of a tensor product with its parameters and groups, where the
     /// system takes its kinds of numbers.
-    fn tensor(&self, g: &Gemm) -> Option<(Id, [i32; 10], usize)> {
+    fn tensor(&self, g: &Gemm) -> Option<(Id, [i32; 11], usize)> {
         if !self.tensors {
             return None;
         }
@@ -529,7 +529,7 @@ impl Metal {
         let q = &mut *lock(&self.work);
         let all = &mut *lock(&self.products);
         let result = Matrix {
-            offset: 0,
+            offset: g.to,
             rows: g.m,
             cols: g.n,
             ld: g.n,
@@ -613,7 +613,7 @@ fn tiled(g: &Gemm) -> String {
 }
 
 /// The parameters of a tensor product, or `None` if one is too large.
-fn sizes(g: &Gemm) -> Option<([i32; 10], usize)> {
+fn sizes(g: &Gemm) -> Option<([i32; 11], usize)> {
     let all = [
         g.m,
         g.n,
@@ -625,8 +625,9 @@ fn sizes(g: &Gemm) -> Option<([i32; 10], usize)> {
         g.b.ld,
         g.b.stride,
         g.m.checked_mul(g.n)?,
+        g.to,
     ];
-    let mut p = [0; 10];
+    let mut p = [0; 11];
     for (p, v) in p.iter_mut().zip(all) {
         *p = i32::try_from(v).ok()?;
     }
@@ -677,7 +678,7 @@ typedef dextents<int32_t, 2> sides;
 	int row = tile / across * {TILE}, col = tile % across * {TILE};
 	tensor<device {ta}, sides, tensor_inline> a(i0 + p[3] + batch * p[5], sides({ea}), array<int32_t, 2>({{1, p[4]}}));
 	tensor<device {tb}, sides, tensor_inline> b(i1 + p[6] + batch * p[8], sides({eb}), array<int32_t, 2>({{1, p[7]}}));
-	tensor<device {tc}, sides, tensor_inline> c(o0 + batch * p[9], sides(n, m), array<int32_t, 2>({{1, n}}));
+	tensor<device {tc}, sides, tensor_inline> c(o0 + p[10] + batch * p[9], sides(n, m), array<int32_t, 2>({{1, n}}));
 	auto ta = a.slice({sa});
 	auto tb = b.slice({sb});
 	auto tc = c.slice(col, row);

@@ -36,13 +36,13 @@ const BLOCK: usize = 32;
 /// How many times as far as a number in the weights of the first layer's lines
 /// those of its pieces move. Few rows are on each, and what they say is soon
 /// lost among what the others do.
-const BENDS: f64 = 10.0;
+pub(super) const BENDS: f64 = 10.0;
 
 /// The share of the momentum that a step keeps.
-const MOMENTUM: f32 = 0.95;
+pub(super) const MOMENTUM: f32 = 0.95;
 
 /// AdamW's shares of its two moments that a step keeps.
-const BETAS: [f64; 2] = [0.9, 0.999];
+pub(super) const BETAS: [f64; 2] = [0.9, 0.999];
 
 /// The least pieces for a thread, given how many multiplications there are:
 /// a few are not worth waking one.
@@ -216,6 +216,41 @@ fn starts(widths: &[usize]) -> Vec<usize> {
         .collect()
 }
 
+/// Random weights for a network whose layers have so many outputs: by layer the
+/// weights, `[in, out]`, then the biases.
+pub(super) fn start(basis: &Basis, outs: &[usize], rng: &mut Rng) -> Result<Vec<f32>> {
+    let mut widths = vec![basis.weights()];
+    widths.extend_from_slice(outs);
+    let count = (widths.windows(2)).map(|w| (w[0] + 1) * w[1]).sum();
+    let mut params = try_vec(count, 0.0f32)?;
+    let last = widths.len() - 2;
+    for (i, (w, s)) in widths.windows(2).zip(starts(&widths)).enumerate() {
+        // Inside, twice PyTorch's: from smaller weights a network takes
+        // long to find products of its inputs. The outputs start small,
+        // since what comes out of a layer may be large.
+        let reach = match i {
+            0 => 3.0,
+            _ if i == last => 0.5,
+            _ => 2.0,
+        } / (w[0] as f64).sqrt();
+        // With many inputs, the first layer's offsets go far beyond them, so
+        // that most units start as lines or at nothing, and few bend. From
+        // there training finds the simple parts of a target first.
+        let offset = if i == 0 && last > 0 {
+            reach.max((0.4 * w[0] as f64).min(8.0))
+        } else {
+            reach
+        };
+        let (weights, offsets) = params[s..s + (w[0] + 1) * w[1]].split_at_mut(w[0] * w[1]);
+        for (part, reach) in [(weights, reach), (offsets, offset)] {
+            for p in part {
+                *p = ((2.0 * rng.next_f64() - 1.0) * reach) as f32;
+            }
+        }
+    }
+    Ok(params)
+}
+
 /// What one shard computes with.
 struct Shard {
     /// Each layer's inputs, the first those of the network.
@@ -259,34 +294,8 @@ impl Dense {
         widths.extend_from_slice(outs);
         let widths = &widths[..];
         let table = basis.rows()[0] * widths[1];
-        let starts = starts(widths);
-        let count = (widths.windows(2)).map(|w| (w[0] + 1) * w[1]).sum();
-        let mut params = try_vec(count, 0.0f32)?;
-        let last = widths.len() - 2;
-        for (i, (w, &s)) in widths.windows(2).zip(&starts).enumerate() {
-            // Inside, twice PyTorch's: from smaller weights a network takes
-            // long to find products of its inputs. The outputs start small,
-            // since what comes out of a layer may be large.
-            let reach = match i {
-                0 => 3.0,
-                _ if i == last => 0.5,
-                _ => 2.0,
-            } / (w[0] as f64).sqrt();
-            // With many inputs, the first layer's offsets go far beyond them, so
-            // that most units start as lines or at nothing, and few bend. From
-            // there training finds the simple parts of a target first.
-            let offset = if i == 0 && last > 0 {
-                reach.max((0.4 * w[0] as f64).min(8.0))
-            } else {
-                reach
-            };
-            let (weights, offsets) = params[s..s + (w[0] + 1) * w[1]].split_at_mut(w[0] * w[1]);
-            for (part, reach) in [(weights, reach), (offsets, offset)] {
-                for p in part {
-                    *p = ((2.0 * rng.next_f64() - 1.0) * reach) as f32;
-                }
-            }
-        }
+        let params = start(basis, outs, rng)?;
+        let count = params.len();
         let mut shards = Vec::new();
         for _ in 0..batch.div_ceil(SHARD) {
             let hidden = &widths[1..widths.len() - 1];
@@ -323,7 +332,7 @@ impl Dense {
             first: try_vec(count, 0.0)?,
             second: try_vec(count, 0.0)?,
             params,
-            starts,
+            starts: starts(widths),
             shards,
             steps: 0,
             turns,
@@ -613,7 +622,7 @@ struct Turn {
 /// Odd polynomials that one after another bring what is in .01..=1 to within
 /// .27 of 1: of those of degree 5, each has the least error on what the one
 /// before it leaves.
-const TURNS: [[f32; 3]; 3] = [
+pub(super) const TURNS: [[f32; 3]; 3] = [
     [8.09337, -23.62045, 17.44617],
     [3.63659, -2.72193, 0.53655],
     [2.6613, -1.97715, 0.45262],
@@ -647,10 +656,11 @@ impl Turn {
                     u.fill(0.0);
                     return Ok(());
                 }
+                // The matrix is made shorter by that first, for its fourth
+                // powers may be too large or small for a float.
                 let by = 1.0 / top;
-                c1 *= by.sqrt();
-                c3 *= by.sqrt() * by;
-                c5 *= by.sqrt() * by * by;
+                g.iter_mut().for_each(|g| *g *= by);
+                [c1, c3, c5] = [c1, c3, c5].map(|c| c * by.sqrt());
             }
             let q = Mat::rows(g, k);
             gemm(q, q, s, k, [k, k, k], false, true)?;
