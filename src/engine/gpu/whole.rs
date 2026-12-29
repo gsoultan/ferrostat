@@ -4,7 +4,7 @@
 //! of which takes a GPU less time than it takes to start one after another. So
 //! here a group of threads takes some rows through a network and back, with
 //! what lies between the layers in memory of its own, and one kernel does what
-//! `nets` else does layer by layer. Another sums up what the groups found.
+//! `nets` else does layer by layer.
 
 use super::dialect::{Ty, GROUP};
 use super::mem::Mem;
@@ -39,7 +39,6 @@ pub(super) struct Shape<'a> {
 /// The kernels for networks of one shape.
 pub(super) struct Whole {
     pub step: u64,
-    pub sum: u64,
     /// The rows that a group takes.
     pub rows: usize,
     /// A network's weights but for those of pieces, rounded up to fours.
@@ -243,20 +242,6 @@ const END: &str = "
 	}
 ";
 
-/// Buffers: gradient; its parts, layers.
-const SUM: &str = "
-	int size = @size, all = int(gid) / size, own = int(gid) % size, at = own, l = 0;
-	if (all >= @nets) return;
-	while (l < @layers && at >= i1[3 * l + 1] * i1[3 * l + 2]) {
-		at -= i1[3 * l + 1] * i1[3 * l + 2];
-		l++;
-	}
-	if (l == @layers) return;
-	float s = 0.0f;
-	EACH(q, @parts) s += i0[(all * @parts + q) * size + own];
-	o0[i1[3 * l] + all * i1[3 * l + 1] * i1[3 * l + 2] + at] = s;
-";
-
 /// `text` with numbers for the names that follow a `$`. The longer of two
 /// names that begin alike comes first.
 fn fill(text: &str, names: &[(&str, usize)]) -> String {
@@ -402,23 +387,12 @@ impl Whole {
                 body: &body,
             },
         ))?;
-        let sum = dev.compile(&source(
-            d,
-            &[],
-            &Text {
-                outs: &[F],
-                ins: &[F, I],
-                params: &["nets", "parts", "size", "layers"],
-                body: SUM,
-            },
-        ))?;
         let inputs = std::iter::once(&s.columns).chain(s.outs);
         let size: usize = inputs.zip(s.outs).map(|(p, h)| (p + 1) * h).sum();
         let size = size.next_multiple_of(4);
         let parts = s.networks * s.batch.div_ceil(rows);
         Ok(Some(Self {
             step,
-            sum,
             rows,
             size,
             parts: Mem::new(dev, parts * size)?,

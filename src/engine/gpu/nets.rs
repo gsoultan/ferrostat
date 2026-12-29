@@ -85,22 +85,22 @@ const TABLE: &str = "
 /// Buffers: the next layer's inputs, slopes; sums, the first layer's inputs,
 /// values at the knots, where columns' knots start.
 const BEND: &str = "
-	uint n = uint(@out), at = gid / n, j = gid % n;
-	if (at >= uint(@nets) * uint(@rows)) return;
-	float z = i0[gid];
-	uint net = at / uint(@rows);
-	if (int(net) < @bent) {
+	int n = @out, vs = (n + 3) / 4, at = int(gid) / vs, v = 4 * (int(gid) % vs);
+	if (at >= @nets * @rows) return;
+	V4 z = some4(i0, at * n + v, n - v);
+	int net = at / @rows;
+	if (net < @bent) {
 		EACH(c, @bend) {
-			float x = i1[at * uint(@d + 1) + uint(c)];
-			int k = int(x);
-			uint of = (net * uint(@cells) + uint(i3[c] + k)) * n + j;
-			float a = i2[of];
-			z += a + (x - float(k)) * (i2[of + n] - a);
+			float x = i1[at * (@d + 1) + c];
+			int k = int(x), of = (net * @cells + i3[c] + k) * n + v;
+			V4 a = some4(i2, of, n - v), b = some4(i2, of + n, n - v);
+			x -= float(k);
+			EACH(j, 4) z[j] += a[j] + x * (b[j] - a[j]);
 		}
 	}
-	float g = gate_(z), y = z * g;
-	o0[at * (n + 1u) + j] = y;
-	o1[gid] = g + y * (1.0f - g);
+	V4 g = gate4(z), y = mul4(z, g);
+	keep4(o0, at * (n + 1) + v, n - v, y);
+	keep4(o1, at * n + v, n - v, slope4(g, y));
 ";
 
 /// The loss's slopes by the networks' answers, which they take the place of.
@@ -155,53 +155,60 @@ const LOSS: &str = "
 /// The slopes by what a layer puts out from those by the inputs of the next.
 /// Buffers: slopes; those by inputs, the layer's own.
 const BACK: &str = "
-	uint n = uint(@out), at = gid / n;
-	if (at >= uint(@nets) * uint(@rows)) return;
-	o0[gid] = i0[at * (n + 1u) + gid % n] * i1[gid];
+	int n = @out, vs = (n + 3) / 4, at = int(gid) / vs, v = 4 * (int(gid) % vs);
+	if (at >= @nets * @rows) return;
+	V4 a = some4(i0, at * (n + 1) + v, n - v), b = some4(i1, at * n + v, n - v);
+	keep4(o0, at * n + v, n - v, mul4(a, b));
 ";
 
 /// The slopes by the values at the knots, over a part of the rows each.
 /// Buffers: sums; the first layer's inputs, slopes, where columns' knots start.
 const BEHIND: &str = "
-	uint n = uint(@out), j = gid % n, at = gid / n;
-	if (at >= uint(@bent * @bend * @parts)) return;
-	int c = int(at) % @bend, own = int(at) / @bend, q = own % @parts, net = own / @parts;
+	int n = @out, vs = (n + 3) / 4, at = int(gid) / vs, v = 4 * (int(gid) % vs);
+	if (at >= @bent * @bend * @parts) return;
+	int c = at % @bend, own = at / @bend, q = own % @parts, net = own / @parts;
 	int to = least_(@rows, (q + 1) * CUT), from = i2[c], knots = i2[c + 1] - from;
-	float all[KNOTS];
-	EACH(k, KNOTS) all[k] = 0.0f;
+	V4 all[KNOTS];
+	EACH(k, KNOTS) all[k] = all4(0.0f);
 	for (int row = q * CUT; row < to; row++) {
-		uint of = uint(net * @rows + row);
-		float x = i0[of * uint(@d + 1) + uint(c)], y = i1[of * n + j];
+		int of = net * @rows + row;
+		float x = i0[of * (@d + 1) + c];
+		V4 y = some4(i1, of * n + v, n - v);
 		int k = int(x);
-		float b = (x - float(k)) * y;
-		all[k] += y - b;
-		all[k + 1] += b;
+		x -= float(k);
+		all[k] = mad4(all[k], 1.0f - x, y);
+		all[k + 1] = mad4(all[k + 1], x, y);
 	}
-	EACH(k, knots) o0[(uint(own) * uint(@cells) + uint(from + k)) * n + j] = all[k];
+	EACH(k, knots) keep4(o0, (own * @cells + from + k) * n + v, n - v, all[k]);
 ";
 
-/// The gradient by the weights of columns that bend. Buffers: gradient; sums,
-/// lines and pieces, where columns' knots start.
+/// The gradient by the weights of columns that bend. Buffers: gradient by the
+/// lines' weights, each network's `each` on from that of the one before, and by
+/// all; sums, lines and pieces, where columns' knots start.
 const GATHER: &str = "
-	uint n = uint(@out), j = gid % n, at = gid / n;
-	if (at >= uint(@bent * @bend)) return;
-	uint net = at / uint(@bend), c = at % uint(@bend);
-	int from = i2[c], knots = i2[c + 1u] - from;
-	uint line = c * KNOTS, piece = (2u * uint(@d) + 2u * c) * KNOTS - 2u * c;
-	float cell[KNOTS], along = 0.0f, all = 0.0f;
+	int n = @out, vs = (n + 3) / 4, at = int(gid) / vs, v = 4 * (int(gid) % vs);
+	if (at >= @bent * @bend) return;
+	int net = at / @bend, c = at % @bend, from = i2[c], knots = i2[c + 1] - from;
+	int line = c * KNOTS, piece = (2 * @d + 2 * c) * KNOTS - 2 * c;
+	V4 cell[KNOTS], along = all4(0.0f), all = along;
 	EACH(k, knots) {
-		float s = 0.0f;
-		EACH(q, @parts) s += i0[((net * uint(@parts) + uint(q)) * uint(@cells) + uint(from + k)) * n + j];
+		V4 s = all4(0.0f);
+		EACH(q, @parts) s = mad4(s, 1.0f, some4(i0, ((net * @parts + q) * @cells + from + k) * n + v, n - v));
 		cell[k] = s;
-		along += i1[line + uint(k)] * s;
-		all += s;
+		along = mad4(along, i1[line + k], s);
+		all = mad4(all, 1.0f, s);
 	}
-	o0[(net * uint(@d + 1) + c) * n + j] = along;
-	uint to = uint(@bends) + (net * uint(@pieces) + uint(from) - c) * n + j;
-	float after = all;
+	keep4(o0, net * @each + c * n + v, n - v, along);
+	int to = @bends + (net * @pieces + from - c) * n + v;
+	V4 after = all;
 	EACH(k, knots - 1) {
-		after -= cell[k];
-		o0[to + uint(k) * n] = i1[piece + uint(2 * k + 1)] * (after - i1[piece + uint(2 * k)] * all);
+		float mean = i1[piece + 2 * k], by = i1[piece + 2 * k + 1];
+		V4 s;
+		EACH(j, 4) {
+			after[j] -= cell[k][j];
+			s[j] = by * (after[j] - mean * all[j]);
+		}
+		keep4(o1, to + k * n, n - v, s);
 	}
 ";
 
@@ -209,40 +216,64 @@ const GATHER: &str = "
 /// their momentum, turned into the nearest matrix whose rows are at right
 /// angles and of length 1, about. Buffers: weights, momentum, and room that
 /// far blocks take: that of the other weights' second moments and of the
-/// gradient; blocks.
+/// gradient; blocks, the gradient's parts if it has any.
+///
+/// Rows and columns go by in fours, with zeros where there are none, so that a
+/// thread works out sixteen numbers from what it reads.
 const TURN: &str = "
-	SHARED float gram[BLOCK * BLOCK];
-	SHARED float twice[BLOCK * BLOCK];
+	SHARED V4 gram[BLOCK * BLOCK / 4];
+	SHARED V4 twice[BLOCK * BLOCK / 4];
 	SHARED float part[GROUP];
 #if FAR
-#define ROW(t, i) (*((t) % 2 == 0 ? o2 + (at + uint(i)) : o3 + (at + uint(i))))
+#define GET(t, row, v) ((row) < k ? some4((t) % 2 == 0 ? o2 : o3, at + (row) * n + 4 * (v), n - 4 * (v)) : all4(0.0f))
+#define PUT(t, row, v, a) if ((row) < k) keep4((t) % 2 == 0 ? o2 : o3, at + (row) * n + 4 * (v), n - 4 * (v), a)
 #else
-	SHARED float room[2 * NEAR];
-#define ROW(t, i) room[(t) % 2 * NEAR + (i)]
+	SHARED V4 room[2 * (NEAR / 4)];
+#define GET(t, row, v) room[(t) % 2 * (NEAR / 4) + (row) * vs + (v)]
+#define PUT(t, row, v, a) room[(t) % 2 * (NEAR / 4) + (row) * vs + (v)] = a
 #endif
 	if (int(bid) >= @blocks) return;
-	uint at = uint(i0[4 * bid]);
-	int k = i0[4 * bid + 1], n = i0[4 * bid + 2], all = k * n, own = int(tid);
-	float rate = fbits(@rate) * fbits(i0[4 * bid + 3]), keep = fbits(@keep);
-	for (int i = own; i < all; i += GROUP) {
-		float g = o3[at + uint(i)], m = MOMENTUM * o1[at + uint(i)] + g;
-		o1[at + uint(i)] = m;
-		ROW(0, i) = g + MOMENTUM * m;
+	int own = int(tid), at = i0[6 * bid], k = i0[6 * bid + 1], n = i0[6 * bid + 2];
+	int from = i0[6 * bid + 4] * @parts * @wide + i0[6 * bid + 5];
+	int us = (k + 3) / 4, vs = (n + 3) / 4;
+	float rate = fbits(@rate) * fbits(i0[6 * bid + 3]), keep = fbits(@keep);
+	for (int i = own; i < k * vs; i += GROUP) {
+		int v = 4 * (i % vs), to = i / vs * n + v;
+		V4 g = all4(0.0f);
+		if (@parts == 0) g = some4(o3, at + to, n - v);
+		EACH(q, @parts) g = mad4(g, 1.0f, some4(i1, from + q * @wide + to, n - v));
+		V4 m = mad4(g, MOMENTUM, some4(o1, at + to, n - v));
+		keep4(o1, at + to, n - v, m);
+		PUT(0, i / vs, i % vs, mad4(g, MOMENTUM, m));
 	}
+#if !FAR
+	for (int i = k * vs + own; i < 4 * us * vs; i += GROUP) room[i] = all4(0.0f);
+#endif
 	SYNC_ALL;
 	bool on = true;
 	EACH(t, 3) {
-		for (int i = own; i < k * k; i += GROUP) {
-			int r = i / k * n, c = i % k * n;
-			float s = 0.0f;
-			EACH(j, n) s += ROW(t, r + j) * ROW(t, c + j);
-			gram[i] = s;
+		for (int i = own; i < us * us; i += GROUP) {
+			int r = 4 * (i / us), c = 4 * (i % us);
+			V4 s[4];
+			EACH(b, 4) s[b] = all4(0.0f);
+			EACH(v, vs) {
+				V4 x[4], y[4];
+				EACH(b, 4) {
+					x[b] = GET(t, r + b, v);
+					y[b] = GET(t, c + b, v);
+				}
+				EACH(b, 4) EACH(j, 4) s[b][j] = dot4(s[b][j], x[b], y[j]);
+			}
+			EACH(b, 4) gram[(r + b) * us + c / 4] = s[b];
 		}
 		SYNC;
 		float root = 1.0f;
 		if (t == 0) {
 			float s = 0.0f, top = 0.0f;
-			if (own < k) EACH(c, k) s += gram[own * k + c] < 0.0f ? -gram[own * k + c] : gram[own * k + c];
+			if (own < k) EACH(v, us) EACH(j, 4) {
+				float x = gram[own * us + v][j];
+				s += x < 0.0f ? -x : x;
+			}
 			part[tid] = s;
 			SYNC;
 			EACH(i, k) top = part[i] > top ? part[i] : top;
@@ -250,47 +281,79 @@ const TURN: &str = "
 			float by = on ? 1.0f / top : 0.0f;
 			root = sqrt(by);
 			SYNC;
-			for (int i = own; i < k * k; i += GROUP) gram[i] *= by;
+			for (int i = own; i < 4 * us * us; i += GROUP) gram[i] = mul4(gram[i], all4(by));
 			SYNC;
 		}
-		for (int i = own; i < k * k; i += GROUP) {
-			float s = 0.0f;
-			EACH(l, k) s += gram[i / k * k + l] * gram[l * k + i % k];
-			twice[i] = s;
+		for (int i = own; i < us * us; i += GROUP) {
+			int r = 4 * (i / us), c = i % us;
+			V4 s[4];
+			EACH(b, 4) s[b] = all4(0.0f);
+			EACH(l, us) {
+				V4 x[4], y[4];
+				EACH(b, 4) {
+					x[b] = gram[(r + b) * us + l];
+					y[b] = gram[(4 * l + b) * us + c];
+				}
+				EACH(b, 4) EACH(j, 4) s[b] = mad4(s[b], x[b][j], y[j]);
+			}
+			EACH(b, 4) twice[(r + b) * us + c] = s[b];
 		}
 		SYNC;
 		float a = t == 0 ? A0 : t == 1 ? A1 : A2, b = t == 0 ? B0 : t == 1 ? B1 : B2, c = t == 0 ? C0 : t == 1 ? C1 : C2;
-		for (int i = own; i < k * k; i += GROUP) {
-			gram[i] = root * (c * twice[i] + b * gram[i] + (i % (k + 1) == 0 ? a : 0.0f));
+		for (int i = own; i < 4 * us * us; i += GROUP) {
+			int row = i / us;
+			V4 x = gram[i], y = twice[i];
+			EACH(j, 4) x[j] = root * (c * y[j] + b * x[j] + (4 * (i % us) + j == row ? a : 0.0f));
+			gram[i] = x;
 		}
 		SYNC;
-		for (int i = own; i < all; i += GROUP) {
-			float s = 0.0f;
-			EACH(l, k) s += gram[i / n * k + l] * ROW(t, l * n + i % n);
-			ROW(t + 1, i) = s;
+		for (int i = own; i < us * vs; i += GROUP) {
+			int r = 4 * (i / vs), v = i % vs;
+			V4 s[4];
+			EACH(b, 4) s[b] = all4(0.0f);
+			EACH(l, us) {
+				V4 x[4], y[4];
+				EACH(b, 4) {
+					x[b] = gram[(r + b) * us + l];
+					y[b] = GET(t, 4 * l + b, v);
+				}
+				EACH(b, 4) EACH(j, 4) s[b] = mad4(s[b], x[b][j], y[j]);
+			}
+			EACH(b, 4) { PUT(t + 1, r + b, v, s[b]); }
 		}
 		SYNC_ALL;
 	}
-	for (int i = own; i < all; i += GROUP) {
-		o0[at + uint(i)] = o0[at + uint(i)] * keep - (on ? rate * ROW(3, i) : 0.0f);
+	for (int i = own; i < k * vs; i += GROUP) {
+		int v = 4 * (i % vs), to = at + i / vs * n + v;
+		V4 w = some4(o0, to, n - v), x = GET(3, i / vs, i % vs);
+		EACH(j, 4) w[j] = w[j] * keep - (on ? rate * x[j] : 0.0f);
+		keep4(o0, to, n - v, w);
 	}
 ";
 
 /// Moves the other weights by AdamW: those of the last layer, all biases and
-/// what bends columns. Buffers: weights, moments; gradient, layers.
+/// what bends columns. Buffers: weights, moments; gradient, layers, the
+/// gradient's parts if it has any, but for what bends columns.
 const MOVE: &str = "
 	if (gid >= uint(@all)) return;
-	float rate = fbits(@bend), keep = fbits(@fall);
+	float rate = fbits(@bend), keep = fbits(@fall), g = 0.0f;
 	if (gid < uint(@bends)) {
-		int l = 0;
-		while (l + 1 < @layers && gid >= uint(i1[3 * (l + 1)])) l++;
-		uint row = (gid - uint(i1[3 * l])) / uint(i1[3 * l + 1]) % uint(i1[3 * l + 2]);
-		bool bias = int(row) + 1 == i1[3 * l + 2];
+		int l = 0, own = 0;
+		while (l + 1 < @layers && gid >= uint(i1[3 * (l + 1)])) {
+			own += i1[3 * l + 1] * i1[3 * l + 2];
+			l++;
+		}
+		int out = i1[3 * l + 1], rows = i1[3 * l + 2], at = int(gid) - i1[3 * l];
+		int row = at / out % rows;
+		bool bias = row + 1 == rows;
 		if (!bias && l + 1 < @layers) return;
 		rate = fbits(@rate);
 		keep = bias ? 1.0f : fbits(@keep);
+		own += at / (out * rows) * @parts * @wide + at % (out * rows);
+		EACH(q, @parts) g += i2[own + q * @wide];
 	}
-	float g = i0[gid], m = FIRST * o1[gid] + (1.0f - FIRST) * g;
+	if (@parts == 0 || gid >= uint(@bends)) g = i0[gid];
+	float m = FIRST * o1[gid] + (1.0f - FIRST) * g;
 	float v = SECOND * o2[gid] + (1.0f - SECOND) * g * g;
 	o1[gid] = m;
 	o2[gid] = v;
@@ -436,8 +499,8 @@ impl Kernels {
             "nets", "bent", "bend", "d", "out", "pieces", "bends", "cells",
         ];
         let turn = |far: &str| {
-            let params = &["blocks", "rate", "keep"];
-            make(far, &[F, F, F, F], &[I], params, TURN)
+            let params = &["blocks", "rate", "keep", "parts", "wide"];
+            make(far, &[F, F, F, F], &[I, F], params, TURN)
         };
         Ok(Self {
             enter: make(
@@ -473,10 +536,10 @@ impl Kernels {
             )?,
             gather: make(
                 "",
-                &[F],
+                &[F, F],
                 &[F, F, I],
                 &[
-                    "bent", "bend", "d", "out", "pieces", "bends", "cells", "parts",
+                    "bent", "bend", "d", "out", "pieces", "bends", "cells", "parts", "each",
                 ],
                 GATHER,
             )?,
@@ -484,9 +547,10 @@ impl Kernels {
             step: make(
                 "",
                 &[F, F, F],
-                &[F, I],
+                &[F, I, F],
                 &[
-                    "all", "bends", "layers", "bend", "fall", "rate", "keep", "root",
+                    "all", "bends", "layers", "bend", "fall", "rate", "keep", "root", "parts",
+                    "wide",
                 ],
                 MOVE,
             )?,
@@ -557,7 +621,8 @@ pub(crate) struct Nets {
     /// Sums of slopes by the values at knots.
     parts: Mem,
     /// Of near and far blocks how many there are and where: the first weight,
-    /// rows, columns and what their rate is multiplied by.
+    /// rows, columns, what their rate is multiplied by, the network and the
+    /// first weight among its own.
     blocks: [(usize, Mem); 2],
     /// By layer where its weights start, its outputs and rows of weights.
     sections: Mem,
@@ -669,13 +734,22 @@ impl Nets {
         let mut blocks = [Vec::new(), Vec::new()];
         for (l, by) in layers.iter().zip(&plan.by) {
             for net in 0..networks {
-                let from = l.at + net * (l.inp + 1) * l.out;
+                let size = (l.inp + 1) * l.out;
+                let from = l.at + net * size;
                 let by = by[usize::from(net >= bent)];
                 for i in (0..l.inp).step_by(BLOCK.min(l.out)) {
                     let k = BLOCK.min(l.out).min(l.inp - i);
-                    let far = usize::from(k * l.out > NEAR);
-                    let at = from + i * l.out;
-                    blocks[far].extend([int(at), int(k), int(l.out), bits(by)]);
+                    let far = k.next_multiple_of(4) * l.out.next_multiple_of(4) > NEAR;
+                    let at = i * l.out;
+                    blocks[usize::from(far)].extend([
+                        int(from + at),
+                        int(k),
+                        int(l.out),
+                        bits(by),
+                        int(net),
+                        // The layers before it, of all networks.
+                        int(l.at / networks + at),
+                    ]);
                 }
             }
         }
@@ -732,8 +806,8 @@ impl Nets {
             slopes: [new(points * widest)?, new(points * widest)?],
             parts: new(bent * parts * cells * out)?,
             blocks: [
-                (near.len() / 4, whole(&near)?),
-                (far.len() / 4, whole(&far)?),
+                (near.len() / 6, whole(&near)?),
+                (far.len() / 6, whole(&far)?),
             ],
             sections: whole(&sections)?,
             layers,
@@ -824,7 +898,7 @@ impl Nets {
         self.done += rows * self.networks;
         if let Some(whole) = &self.whole {
             self.through(whole, first, rows)?;
-            return self.push(rates);
+            return self.push(rates, rows.div_ceil(whole.rows));
         }
         self.ahead(&self.takes[0], first, rows, rows)?;
         let out = self.layers.last().map_or(1, |l| l.out);
@@ -839,7 +913,7 @@ impl Nets {
             &[self.networks, rows, out, first, rows].map(int),
         )?;
         self.behind(rows)?;
-        self.push(rates)
+        self.push(rates, 0)
     }
 
     /// Works out the gradient from `rows` rows told for each network, from
@@ -863,17 +937,7 @@ impl Nets {
             ],
             &[rows, first, rows, many].map(int),
         )?;
-        self.go(
-            whole.sum,
-            self.networks * whole.size,
-            &[
-                self.g.device()?,
-                whole.parts.device()?,
-                self.sections.device()?,
-            ],
-            &[self.networks, many, whole.size, self.layers.len()].map(int),
-        )?;
-        self.gather(many)
+        self.gather(Some(whole), many)
     }
 
     /// Works out what the first layer computes with where columns bend.
@@ -908,15 +972,16 @@ impl Nets {
 
     /// Works out the gradient by the weights of columns that bend from that by
     /// the values at their knots, in `many` parts for each network.
-    fn gather(&self, many: usize) -> Result<()> {
+    fn gather(&self, whole: Option<&Whole>, many: usize) -> Result<()> {
         let Some(l) = self.layers.first().filter(|_| self.bent > 0) else {
             return Ok(());
         };
         let [bent, bend, d] = [self.bent, self.bend, self.columns];
         self.go(
             self.k.gather,
-            bent * bend * l.out,
+            bent * bend * l.out.div_ceil(4),
             &[
+                whole.map_or(&self.g, |w| &w.parts).device()?,
                 self.g.device()?,
                 self.parts.device()?,
                 self.curves.device()?,
@@ -931,6 +996,7 @@ impl Nets {
                 self.bends,
                 self.cells,
                 many,
+                whole.map_or((d + 1) * l.out, |w| many * w.size),
             ]
             .map(int),
         )
@@ -1008,7 +1074,7 @@ impl Nets {
             let bent = if i == 0 { bent } else { 0 };
             self.go(
                 k.bend,
-                points * l.out,
+                points * l.out.div_ceil(4),
                 &[
                     next.x.device()?,
                     l.slope.device()?,
@@ -1045,7 +1111,7 @@ impl Nets {
             let next = &self.slopes[i % 2];
             self.go(
                 k.back,
-                n * rows * l.inp,
+                n * rows * l.inp.div_ceil(4),
                 &[next.device()?, back, before.slope.device()?],
                 &[n, rows, l.inp].map(int),
             )?;
@@ -1058,7 +1124,7 @@ impl Nets {
         let parts = self.parts.device()?;
         self.go(
             k.behind,
-            bent * many * bend * l.out,
+            bent * many * bend * l.out.div_ceil(4),
             &[
                 parts,
                 l.x.device()?,
@@ -1067,19 +1133,24 @@ impl Nets {
             ],
             &[rows, l.out, bent, bend, d, self.cells, many].map(int),
         )?;
-        self.gather(many)
+        self.gather(None, many)
     }
 
-    /// Moves the weights by the gradient.
-    fn push(&mut self, rates: &Rates) -> Result<()> {
+    /// Moves the weights by the gradient, which lies in `many` parts for each
+    /// network if they are taken whole.
+    fn push(&mut self, rates: &Rates, many: usize) -> Result<()> {
         let w = self.w.written();
         let g = self.g.device()?;
         let (first, second) = (self.first.device()?, self.second.device()?);
+        let (parts, wide) = match &self.whole {
+            Some(w) => (w.parts.device()?, w.size),
+            None => (g, 0),
+        };
         // Far blocks take the place of the gradient, but only of their own.
         self.go(
             self.k.step,
             self.w.words(),
-            &[w, first, second, g, self.sections.device()?],
+            &[w, first, second, g, self.sections.device()?, parts],
             &[
                 int(self.w.words()),
                 int(self.bends),
@@ -1089,15 +1160,23 @@ impl Nets {
                 bits(rates.last[0]),
                 bits(rates.last[1]),
                 bits(rates.root),
+                int(many),
+                int(wide),
             ],
         )?;
-        for (kernel, (many, blocks)) in self.k.turn.iter().zip(&self.blocks) {
-            if *many > 0 {
+        for (kernel, (count, blocks)) in self.k.turn.iter().zip(&self.blocks) {
+            if *count > 0 {
                 self.go(
                     *kernel,
-                    many * GROUP,
-                    &[w, first, second, g, blocks.device()?],
-                    &[int(*many), bits(rates.turned[0]), bits(rates.turned[1])],
+                    count * GROUP,
+                    &[w, first, second, g, blocks.device()?, parts],
+                    &[
+                        int(*count),
+                        bits(rates.turned[0]),
+                        bits(rates.turned[1]),
+                        int(many),
+                        int(wide),
+                    ],
                 )?;
             }
         }
