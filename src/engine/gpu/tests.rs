@@ -866,6 +866,33 @@ fn errors_change_nothing() {
     }
 }
 
+/// However many kernels wait for one another, the queue stays short enough that the
+/// processor can sleep: the stand-in for a device refuses more.
+#[test]
+fn a_long_queue() {
+    use super::dialect::{Ty, GROUP};
+    use super::text::{bytes, source, Text};
+    use super::Mem;
+    const LAUNCHES: u32 = 3000;
+    for (name, d) in devices() {
+        let text = Text {
+            outs: &[Ty::I],
+            ins: &[],
+            params: &["by"],
+            body: "\to0[gid] += @by;\n",
+        };
+        let kernel = d.compile(&source(d.dialect(), &[], &text)).unwrap();
+        let (mut sums, mut errors) = (Mem::new(d, GROUP).unwrap(), Mem::new(d, 1).unwrap());
+        sums.write(bytes(&[0; GROUP])).unwrap();
+        errors.write(&[0; 4]).unwrap();
+        for _ in 0..LAUNCHES {
+            super::mem::launch(&**d, kernel, 1, &[sums.written()], &[2], &errors).unwrap();
+        }
+        let all = sums.host().unwrap();
+        assert!(all.iter().all(|v| v.to_bits() == 2 * LAUNCHES), "{name}");
+    }
+}
+
 #[test]
 fn division_by_multiplying() {
     for d in (1..2000).chain([

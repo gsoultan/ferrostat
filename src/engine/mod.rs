@@ -40,7 +40,7 @@ pub(crate) use eval::{simd, wide, EOp, Job};
 pub use extra::{Attention, Pattern};
 pub use gpu::{default_device, device_clock, set_default_device, Device};
 #[cfg(test)]
-pub(crate) use gpu::{pupils, school, school_names, seers};
+pub(crate) use gpu::{pupils, school, school_names, seers, twins};
 pub(crate) use gpu::{
     takes_pictures, Forge, Grad, Grown, LeafSums, NetEnter, NetGoal, NetMarks, NetPlan, NetRates,
     NetWays, Nets, PictureLayer, PicturePlan, PictureRates, PictureWeights, Pixels, Pupil, Seer,

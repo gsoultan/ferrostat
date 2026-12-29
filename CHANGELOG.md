@@ -8,6 +8,8 @@
   tables the errors are about those of models trained on the processor.
 - A program that waits for an NVIDIA or AMD GPU looks for 50 µs whether it is done
   and then sleeps, in place of keeping a core busy.
+- A program that gives such a GPU more than it does at the time also sleeps, before
+  the GPU's queue is full, for which the driver would keep the core busy.
 - `engine::device_clock` tells how long each kernel took on an NVIDIA or AMD GPU, and
   how long the processor waited for it, if `FERROSTAT_CLOCK` is in the environment.
 
@@ -16,6 +18,8 @@
 - NVIDIA's GPUs since Ampere take pictures through a network and back with products of
   16-bit numbers on their tensor cores, as many pictures at a time as the GPU's cache
   holds at the points of a layer.
+  After a batch they move the weights of all convolutions at once, in 13 kernels in
+  place of a dozen for each layer.
 - With `FERROSTAT_CLOCK=each`, `engine::device_clock` also tells of the last launches
   one by one.
 

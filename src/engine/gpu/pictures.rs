@@ -656,16 +656,13 @@ struct Kernels {
     way: Way,
     total: u64,
     push: u64,
-    gather: u64,
-    poly: u64,
-    sum: u64,
     hold: u64,
     /// Products of [`KINDS`].
     times: Times,
 }
 
-/// The kernels that take pictures through the network and back, and lay weights
-/// out at the points.
+/// The kernels that take pictures through the network and back, and move the
+/// convolutions' weights.
 enum Way {
     Plain(Plain),
     Cores(cores::Kernels),
@@ -686,7 +683,10 @@ struct Plain {
     sums: u64,
     spread: [u64; 2],
     back: u64,
+    gather: u64,
+    poly: u64,
     turn: u64,
+    sum: u64,
 }
 
 /// Kernels, for how many colours, whether of bytes and whether for tensor cores,
@@ -731,9 +731,6 @@ impl Kernels {
                 TOTAL,
             )?,
             push: make(&[F, F], &[F], &["n", "rate", "pull", "most"], PUSH)?,
-            gather: make(&[F, F], &[F], &["n"], GATHER)?,
-            poly: make(&[F], &[F, F], &["k", "start"], POLY)?,
-            sum: make(&[F], &[F], &["n"], SUM)?,
             hold: make(&[F], &[F], &["n", "from", "by", "add"], HOLD)?,
             times: Times::new(dev, kinds)?,
             way,
@@ -809,7 +806,10 @@ impl Plain {
                 &["lot", "h", "w", "inp", "ghost", "tiles", "each", "across"],
                 BACK,
             )?,
+            gather: make("", &[F, F], &[F], &["n"], GATHER)?,
+            poly: make("", &[F], &[F, F], &["k", "start"], POLY)?,
             turn: make("", &[F, R, F], &[F, F], &["n", "out", "rate"], TURN)?,
+            sum: make("", &[F], &[F], &["n"], SUM)?,
         })
     }
 }
@@ -824,11 +824,12 @@ struct Side {
     w: Mem,
     first: Mem,
     /// The weights at the points, for tensor cores also as the way back reads
-    /// them, and the gradient by them.
+    /// them, and the gradient by them; for tensor cores that by the weights.
     ww: Mem,
     wt: Mem,
     gw: Mem,
-    /// Sums of the weights' squares, and their sum.
+    /// Sums of the weights' squares, and their sum. For tensor cores also sums of
+    /// those of what moves the weights.
     parts: Mem,
     long: Mem,
     bias: Mem,
@@ -901,6 +902,8 @@ pub(crate) struct Pupil {
     /// take turns, and two of the slopes by them.
     parts: [Mem; 4],
     gram: [Mem; 3],
+    /// What tensor cores move the weights with.
+    forth: Option<cores::Forward>,
     errors: Mem,
 }
 
@@ -1015,15 +1018,24 @@ impl Pupil {
                 let kept: Vec<f32> = mean.iter().zip(&var).flat_map(of).collect();
                 moments.write(bytes_of(&kept.repeat(ghosts)))?;
             }
+            let mut weights = fit(&w[0], [l.inp, l.out], [at.inp, at.out])?;
+            if cores {
+                weights = cores::seated(&at, &weights)?;
+            }
+            let (many, squares) = if cores {
+                (TAPS, cores::squares(&at))
+            } else {
+                (POINTS, pairs.div_ceil(GROUP))
+            };
             layers.push(Side {
                 at,
                 real: [l.inp, l.out],
-                w: with(&fit(&w[0], [l.inp, l.out], [at.inp, at.out])?)?,
+                w: with(&weights)?,
                 first: zeros(own(TAPS * pairs))?,
                 ww: real(POINTS * pairs + more)?,
                 wt: real(if cores { POINTS * pairs + more } else { 0 })?,
-                gw: new(own(POINTS * pairs))?,
-                parts: new(pairs.div_ceil(GROUP))?,
+                gw: new(own(many * pairs))?,
+                parts: new(squares)?,
                 long: zeros(1)?,
                 bias: with(&bias)?,
                 slow: zeros(own(at.out))?,
@@ -1038,8 +1050,14 @@ impl Pupil {
         }
         let widest = |f: &dyn Fn(&Layer) -> usize| all.iter().map(f).max().unwrap_or(0);
         let before = widest(&|l| l.h * l.w * l.inp).max(ends * wide);
-        let grams = widest(&|l| (TAPS * l.inp).min(l.out).pow(2));
-        let taps = widest(&|l| TAPS * l.inp * l.out);
+        // Tensor cores have room of their own for moving weights.
+        let plain = |n: usize| if cores { 0 } else { n };
+        let grams = plain(widest(&|l| (TAPS * l.inp).min(l.out).pow(2)));
+        let taps = plain(widest(&|l| TAPS * l.inp * l.out));
+        let forth = match cores {
+            true => Some(cores::Forward::new(dev, &layers, learns)?),
+            false => None,
+        };
         let most = widest(&|l| l.out).max(deep);
         // Maps at the points that only one kernel after another needs.
         let spare = if cores {
@@ -1118,12 +1136,14 @@ impl Pupil {
             turned: [new(own(taps))?, zeros(taps)?],
             parts,
             gram: [new(own(grams))?, new(own(grams))?, new(own(grams))?],
+            forth,
             layers,
             errors,
             dev: Arc::clone(dev),
         };
-        for s in &me.layers {
-            me.turn(s, 0.0)?;
+        match &me.k.way {
+            Way::Plain(k) => me.layers.iter().try_for_each(|s| me.turn(k, s, 0.0))?,
+            Way::Cores(k) => cores::lay(&me, k)?,
         }
         Ok(me)
     }
@@ -1480,14 +1500,20 @@ impl Pupil {
                 &[ghosts, int(l.out), rows, 1],
             )?;
             push(&s.bias, &s.slow, &self.push, l.out, rates.bias)?;
+            let Way::Plain(k) = &k.way else {
+                continue;
+            };
             self.go(
                 k.gather,
                 l.inp * l.out,
                 &[self.turned[0].device()?, s.first.device()?, s.gw.device()?],
                 &[int(l.inp * l.out)],
             )?;
-            self.square(s)?;
-            self.turn(s, rates.turn)?;
+            self.square(k, s)?;
+            self.turn(k, s, rates.turn)?;
+        }
+        if let Way::Cores(k) = &k.way {
+            cores::forward(self, k, rates.turn)?;
         }
         push(
             &self.head,
@@ -1518,7 +1544,7 @@ impl Pupil {
     /// Turns what moves a layer's weights, in the first of `turned`, into the
     /// nearest matrix whose rows or columns, whichever are fewer, are at right
     /// angles and of length 1, about. It ends up in the second.
-    fn square(&self, s: &Side) -> Result<()> {
+    fn square(&self, plain: &Plain, s: &Side) -> Result<()> {
         let (rows, n) = (TAPS * s.at.inp, s.at.out);
         let k = rows.min(n);
         let [gram, two, poly] = &self.gram;
@@ -1536,7 +1562,7 @@ impl Pupil {
             let twice = [two.device()?, gram.device()?, gram.device()?];
             self.times(0, (m, m), 1, false, twice)?;
             self.go(
-                self.k.poly,
+                plain.poly,
                 k * k,
                 &[poly.device()?, gram.device()?, two.device()?],
                 &[int(k), i32::from(i == 0)],
@@ -1554,25 +1580,22 @@ impl Pupil {
     }
 
     /// Moves a layer's weights, and lays them out at the points.
-    fn turn(&self, s: &Side, rate: f32) -> Result<()> {
+    fn turn(&self, k: &Plain, s: &Side, rate: f32) -> Result<()> {
         let pairs = s.at.inp * s.at.out;
-        match &self.k.way {
-            Way::Plain(k) => self.go(
-                k.turn,
-                pairs,
-                &[
-                    s.w.device()?,
-                    s.ww.device()?,
-                    s.parts.device()?,
-                    self.turned[1].device()?,
-                    s.long.device()?,
-                ],
-                &[int(pairs), int(s.at.out), bits(rate)],
-            )?,
-            Way::Cores(k) => cores::turn(self, k, s, rate)?,
-        }
         self.go(
-            self.k.sum,
+            k.turn,
+            pairs,
+            &[
+                s.w.device()?,
+                s.ww.device()?,
+                s.parts.device()?,
+                self.turned[1].device()?,
+                s.long.device()?,
+            ],
+            &[int(pairs), int(s.at.out), bits(rate)],
+        )?;
+        self.go(
+            k.sum,
             GROUP,
             &[s.long.device()?, s.parts.device()?],
             &[int(s.parts.words())],
@@ -1583,7 +1606,11 @@ impl Pupil {
     pub fn weights(self) -> Result<Weights> {
         let layer = |s: &Side| {
             let of = |m: &Mem| fit(m.host()?, [1, s.at.out], [1, s.real[1]]);
-            let w = fit(s.w.host()?, [s.at.inp, s.at.out], s.real)?;
+            let kept = s.w.host()?;
+            let w = match &self.k.way {
+                Way::Plain(_) => fit(kept, [s.at.inp, s.at.out], s.real)?,
+                Way::Cores(_) => fit(&cores::plain(&s.at, kept)?, [s.at.inp, s.at.out], s.real)?,
+            };
             Ok([w, of(&s.bias)?, of(&s.mean)?, of(&s.var)?])
         };
         let (own, real) = self.layers.last().map_or((1, 1), |s| (s.at.out, s.real[1]));
@@ -1773,4 +1800,21 @@ pub(crate) fn pupils(
     all.map(|(name, dev)| (*name, over(dev)))
         .map(|(name, net)| (name, net.as_ref().is_ok_and(Pupil::short), net))
         .collect()
+}
+
+/// The network `many` times on the first CUDA device, each with a queue of its own.
+#[cfg(test)]
+pub(crate) fn twins(
+    plan: &Plan<'_>,
+    start: &Weights,
+    [lot, near]: [usize; 2],
+    many: usize,
+) -> Result<Vec<Pupil>> {
+    static QUEUES: Mutex<Vec<Arc<dyn Driver>>> = Mutex::new(Vec::new());
+    let mut all = QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+    while all.len() < many {
+        all.push(super::driver(crate::engine::Device::Cuda(0))?);
+    }
+    let over = |dev| Pupil::with(dev, plan, start, [lot, near], true);
+    all.iter().take(many).map(over).collect()
 }

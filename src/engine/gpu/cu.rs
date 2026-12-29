@@ -172,8 +172,43 @@ pub(super) struct Cu {
     products: Mutex<()>,
     /// What waits, without keeping the processor busy.
     mark: Option<(Events, Handle)>,
+    /// What keeps the queue short.
+    pace: Option<Pace>,
     /// What measures the kernels' times, if it is asked to.
     clock: Option<Clock>,
+}
+
+/// Marks in the queue after every so many launches. Whoever launches sleeps at them:
+/// with a full queue the driver has the processor turn in circles until there is room.
+struct Pace {
+    events: Events,
+    marks: [Handle; 2],
+    launched: Mutex<usize>,
+}
+
+impl Pace {
+    /// The launches between two marks, of the thousand that a queue takes. They are
+    /// more than the device does while a processor wakes up.
+    const EVERY: usize = 256;
+
+    /// Counts a launch, and then sleeps, if it is time to, until all before the last
+    /// mark but one are done.
+    fn step(&self, stream: Handle) -> c_int {
+        let mut n = self.launched.lock().unwrap_or_else(PoisonError::into_inner);
+        *n = n.wrapping_add(1);
+        if !n.is_multiple_of(Self::EVERY) {
+            return 0;
+        }
+        let mark = self.marks[*n / Self::EVERY % 2];
+        // SAFETY: the stream and the event are the device's. An event that was never
+        // recorded is over.
+        unsafe {
+            match (self.events.wait)(mark) {
+                0 => (self.events.record)(mark, stream),
+                r => r,
+            }
+        }
+    }
 }
 
 // SAFETY: the handles are of the driver, whose functions may be called
@@ -340,9 +375,17 @@ impl Cu {
             library = ok.then_some((b, h));
         }
         let events = Events::load(lib, dialect.lang == Lang::Hip);
-        let mut mark = null_mut();
-        // SAFETY: the device is current, and `mark` is written before it is used.
-        let marks = events.filter(|e| unsafe { (e.create)(&raw mut mark, SLEEP) } == 0);
+        let mut marks = [null_mut(); 3];
+        // SAFETY: the device is current, and a mark is written before it is used.
+        let make = |e: &Events, m: &mut Handle| unsafe { (e.create)(m, SLEEP) == 0 };
+        let asleep = events.filter(|e| marks.iter_mut().all(|m| make(e, m)));
+        let [mark, marks @ ..] = marks;
+        let launched = Mutex::default();
+        let pace = |events| Pace {
+            events,
+            marks,
+            launched,
+        };
         // Asked for `each`, it also tells of one launch after another.
         let asked = std::env::var_os("FERROSTAT_CLOCK");
         let each = asked.as_ref().is_some_and(|v| v == "each");
@@ -361,7 +404,8 @@ impl Cu {
             cores: 0,
             kernels: Mutex::default(),
             products: Mutex::default(),
-            mark: marks.map(|e| (e, mark)),
+            mark: asleep.map(|e| (e, mark)),
+            pace: asleep.map(pace),
             clock: timed.map(|e| Clock::new(e, stream, each)),
         })
     }
@@ -430,6 +474,9 @@ impl Cu {
         name: impl FnOnce() -> String,
         launch: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        if let Some(p) = &self.pace {
+            check(p.step(self.stream))?;
+        }
         let Some(c) = &self.clock else {
             return launch();
         };

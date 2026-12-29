@@ -16,11 +16,15 @@
 //! So a layer goes over a lot in parts whose points the GPU's cache holds, and on
 //! the way back it works out again those of what goes in.
 
+mod forward;
+
+pub(super) use forward::{plain, seated, squares, Forward};
+
 use super::super::cores::step;
 use super::super::dialect::{Dialect, Ty, GROUP};
 use super::super::text::{bits, int, Text};
 use super::super::{Driver, Mem};
-use super::{Layer, Plan, Pupil, Side, POINTS, SHARD};
+use super::{Layer, Plan, Pupil, POINTS, SHARD};
 use crate::error::Result;
 
 /// Pictures that go through the network at a time, about.
@@ -710,17 +714,17 @@ const GATHER: &str = "
 			SYNC;
 		}
 	if (!on || part > 0) return;
-	float* to = o0 + (uint(u * @inp + 16 * ib + 2 * t.g) * uint(@out) + uint(16 * ob + 4 * t.l));
+	float* to = o0 + (uint(ib * wide + ob) * (36 * 256) + uint(u * 256 + 16 * t.g + 4 * t.l));
 	FULL EACH(i, 2) {
-		Two old[4][4];
-		FULL EACH(n, 4) FULL EACH(j, 4) {
-			old[n][j].v[0] = old[n][j].v[1] = 0.0f;
-			if (@add != 0 && ib + i < many && ob + n < wide) old[n][j] = LD2(to + (16 * i + j / 2) * @out + 16 * n + j % 2 * 2);
+		Four old[4][2];
+		FULL EACH(n, 4) FULL EACH(h, 2) {
+			FULL EACH(j, 4) old[n][h].v[j] = 0.0f;
+			if (@add != 0 && ib + i < many && ob + n < wide) old[n][h] = LD4(to + uint(i * wide + n) * (36 * 256) + h * 128);
 		}
-		FULL EACH(n, 4) FULL EACH(j, 4)
+		FULL EACH(n, 4) FULL EACH(h, 2)
 			if (ib + i < many && ob + n < wide) {
-				float x = old[n][j].v[0] + z[i][2 * n][j], y = old[n][j].v[1] + z[i][2 * n + 1][j];
-				put2(to + (16 * i + j / 2) * @out + 16 * n + j % 2 * 2, x, y);
+				FULL EACH(j, 4) old[n][h].v[j] += z[i][2 * n + j % 2][2 * h + j / 2];
+				*(Four*)(to + uint(i * wide + n) * (36 * 256) + h * 128) = old[n][h];
 			}
 	}
 ";
@@ -840,41 +844,6 @@ const JOIN: &str = "
 	put2(o0 + 2 * ((@ghost + g) * @out + c), a, b);
 ";
 
-/// Moves a convolution's weights and lays them out at the points, for the way
-/// ahead and for that back. Buffers: weights, both layouts, sums of squares; what
-/// moves the weights, the sum of squares before.
-const TURN: &str = "
-	SHARED float part[GROUP];
-	uint n = uint(@inp * @out);
-	float sum = 0.0f;
-	if (gid < n) {
-		int i = int(gid) / @out, o = int(gid) % @out;
-		float v[36], g[9], w[9], keep = i1[0] > 0.0f ? sqrtf(float(@real) / i1[0]) : 1.0f, rate = fbits(@rate);
-		FULL EACH(a, 9) {
-			g[a] = i0[uint(a) * n + gid];
-			w[a] = o0[uint(a) * n + gid];
-		}
-		FULL EACH(a, 9) {
-			float x = w[a] * keep - (g[a] == g[a] ? rate * g[a] : 0.0f);
-			o0[uint(a) * n + gid] = x;
-			sum = fma(x, x, sum);
-			v[6 * (a / 3) + a % 3] = x;
-		}
-		FULL EACH(k, 3) weigh_(v + k, 6);
-		FULL EACH(r, 6) weigh_(v + 6 * r, 1);
-		// Both lie as the second factor of a product.
-		ushort* to = o1 + uint(i / 16 * (@out / 8) + o / 8) * (36 * 128) + 4 * (4 * (o % 8) + i % 8 / 2) + i % 16 / 8 * 2 + i % 2;
-		ushort* back = o2 + uint(o / 16 * (@inp / 8) + i / 8) * (36 * 128) + 4 * (4 * (i % 8) + o % 8 / 2) + o % 16 / 8 * 2 + o % 2;
-		FULL EACH(u, 36) to[u * 128] = back[u * 128] = ushort(half2(v[u], 0.0f));
-	}
-	part[tid] = sum;
-	SYNC;
-	if (tid == 0) {
-		EACH(i, GROUP - 1) sum += part[i + 1];
-		o3[bid] = sum;
-	}
-";
-
 /// The kernels.
 pub(super) struct Kernels {
     look: u64,
@@ -883,11 +852,11 @@ pub(super) struct Kernels {
     gather: u64,
     back: u64,
     join: u64,
-    turn: u64,
     times: u64,
     /// Without pooling, and with it.
     leave: [u64; 2],
     spread: [u64; 2],
+    forward: forward::Kernels,
 }
 
 /// What kernels that go by tiles are told of them, and which blocks of the lot's
@@ -898,7 +867,7 @@ const MAP: [&str; 9] = [
 
 /// The kernels' sources in the order that [`Kernels::new`] has them in, for how
 /// many colours and whether of bytes.
-fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 12] {
+fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 11] {
     use Ty::{Byte as B, Half as H, F, I};
     let patch = 4 * colours;
     let consts = format!("#define COLOURS {colours}\n#define PATCH {patch}\n#define LINE 64\n");
@@ -962,13 +931,6 @@ fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 12] {
         make(false, &[F], &[F], &["ghost", "out", "join", "held"], JOIN),
         make(
             false,
-            &[F, H, H, F],
-            &[F, F],
-            &["inp", "out", "real", "rate"],
-            TURN,
-        ),
-        make(
-            false,
             &[I],
             &[I, I],
             &["blocks", "many", "wide", "side"],
@@ -983,11 +945,11 @@ fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 12] {
 
 impl Kernels {
     pub fn new(dev: &dyn Driver, colours: usize, bytes: bool) -> Result<Self> {
-        let mut all = [0; 12];
+        let mut all = [0; 11];
         for (k, text) in all.iter_mut().zip(sources(dev.dialect(), colours, bytes)) {
             *k = dev.compile(&text)?;
         }
-        let [look, enter, top, gather, back, join, turn, times, a, b, c, d] = all;
+        let [look, enter, top, gather, back, join, times, a, b, c, d] = all;
         Ok(Self {
             look,
             enter,
@@ -995,10 +957,10 @@ impl Kernels {
             gather,
             back,
             join,
-            turn,
             times,
             leave: [a, b],
             spread: [c, d],
+            forward: forward::Kernels::new(dev)?,
         })
     }
 }
@@ -1192,7 +1154,11 @@ pub(super) fn back(
     first: bool,
     offsets: bool,
 ) -> Result<()> {
+    let Some(f) = &net.forth else {
+        return Ok(());
+    };
     let whole = Lot { ghost, all: lot };
+    let last = ghost * SHARD + lot >= net.batch;
     let [points, inputs] = [net.spare[0].device()?, net.spare[1].device()?];
     // The slopes by this layer's maps with their sums, and by those before it.
     let mut own = [&net.delta[0], &net.parts[2]];
@@ -1233,13 +1199,16 @@ pub(super) fn back(
             let own = WAVES / shares;
             let side = own.min(across).min(2);
             let high = own / side;
-            let add = usize::from(!first || j > 0);
+            let add = usize::from(j > 0);
             net.go(
                 k.gather,
                 POINTS * down.div_ceil(high) * across.div_ceil(side) * GROUP,
-                &[s.gw.device()?, inputs, points],
+                &[f.points()?, inputs, points],
                 &[l.inp, l.out, p.blocks, shares, high, side, add].map(int),
             )?;
+            if p.start + p.blocks == blocks(l, lot) {
+                forward::fold(net, &k.forward, s, !first, last)?;
+            }
             if i == 0 && !offsets {
                 continue;
             }
@@ -1277,22 +1246,14 @@ pub(super) fn back(
     )
 }
 
-/// Moves a layer's weights, and lays them out at the points.
-pub(super) fn turn(net: &Pupil, k: &Kernels, s: &Side, rate: f32) -> Result<()> {
-    let l = &s.at;
-    net.go(
-        k.turn,
-        l.inp * l.out,
-        &[
-            s.w.device()?,
-            s.ww.device()?,
-            s.wt.device()?,
-            s.parts.device()?,
-            net.turned[1].device()?,
-            s.long.device()?,
-        ],
-        &[int(l.inp), int(l.out), int(s.real[1]), bits(rate)],
-    )
+/// Lays all weights out at the points.
+pub(super) fn lay(net: &Pupil, k: &Kernels) -> Result<()> {
+    forward::lay(net, &k.forward)
+}
+
+/// Moves the weights of all convolutions by the gradients of the batch.
+pub(super) fn forward(net: &Pupil, k: &Kernels, rate: f32) -> Result<()> {
+    forward::forward(net, &k.forward, rate)
 }
 
 /// Among how many waves the `blocks` are shared out that so many would add up a

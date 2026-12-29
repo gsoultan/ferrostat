@@ -37,7 +37,7 @@ pub(crate) use nets::{
     Rates as NetRates, Ways as NetWays, KNOTS,
 };
 #[cfg(test)]
-pub(crate) use pictures::{pupils, seers};
+pub(crate) use pictures::{pupils, seers, twins};
 pub(crate) use pictures::{
     takes_pictures, Layer as PictureLayer, Pixels, Plan as PicturePlan, Pupil,
     Rates as PictureRates, Seer, Take, Weights as PictureWeights, SHARD as PICTURE_SHARD,

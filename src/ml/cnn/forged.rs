@@ -286,7 +286,7 @@ mod tests {
     use super::super::net::{Goal, Plan, Trainer};
     use super::super::wino::Way;
     use super::*;
-    use crate::engine::{pupils, seers};
+    use crate::engine::{pupils, seers, twins};
     use crate::random::Rng;
     use crate::watch::{self, Watcher};
     use std::collections::BTreeMap;
@@ -310,6 +310,8 @@ mod tests {
             ([9, 8, 2], &[12, 20][..], false, false, 64, None),
             ([16, 13, 3], &[40], true, true, 128, None),
             ([5, 5, 1], &[8], false, true, 1000, None),
+            // More come out of a layer than go in at all taps together.
+            ([5, 5, 1], &[150], false, true, 1000, None),
             // Of 32 and 48 tiles, a shard at the points at a time.
             ([16, 32, 3], &[16], false, true, 150, Some(0)),
             ([24, 31, 3], &[12, 24], false, true, 128, Some(0)),
@@ -429,12 +431,13 @@ mod tests {
         }
     }
 
-    /// How long a picture takes on every device by how many of them go through at
-    /// a time, and with `FERROSTAT_CLOCK` where that goes.
-    #[test]
-    #[ignore = "measures"]
-    fn devices_by_lots() {
-        let (n, batch, steps, classes, size) = (4096, 1024, 8, 10, [32, 32, 3]);
+    /// Has `run` learn from pictures of noise with a small network and a large one. It
+    /// is given their widths, plan and weights, and what so many steps take.
+    fn with_noise(
+        steps: usize,
+        run: impl Fn(&[usize], &PicturePlan<'_>, &PictureWeights, &[Take]),
+    ) {
+        let (n, batch, classes, size) = (4096, 1024, 10, [32, 32, 3]);
         let mut rng = Rng::seed_from_u64(3);
         let mut below = |n: usize| (rng.next_f64() * n as f64) as usize;
         let pixels: Vec<u8> = (0..n * 3072).map(|_| below(256) as u8).collect();
@@ -455,23 +458,38 @@ mod tests {
                 smooth: 0.2,
             };
             let plan = lesson.plan(&net, batch, steps);
-            let rates = Rates {
-                turn: 0.1,
-                bias: [0.05, 0.0076, 0.1],
-                head: [0.6, 0.0006, 0.5],
-                offset: [0.0, 0.0076, 0.1],
-            };
+            run(&widths, &plan, &give(&mut net.clone()), &takes);
+        }
+    }
+
+    /// Rates that learn a little.
+    fn slow() -> Rates {
+        Rates {
+            turn: 0.1,
+            bias: [0.05, 0.0076, 0.1],
+            head: [0.6, 0.0006, 0.5],
+            offset: [0.0, 0.0076, 0.1],
+        }
+    }
+
+    /// How long a picture takes on every device by how many of them go through at
+    /// a time, and with `FERROSTAT_CLOCK` where that goes.
+    #[test]
+    #[ignore = "measures"]
+    fn devices_by_lots() {
+        let steps = 8;
+        with_noise(steps, |widths, plan, start, takes| {
             for lot in [64, 128, 256, 512, 1024] {
-                for (name, _, pupil) in pupils(&plan, &give(&mut net.clone()), lot, None) {
+                for (name, _, pupil) in pupils(plan, start, lot, None) {
                     let mut pupil = pupil.unwrap();
-                    pupil.tell(&takes).unwrap();
+                    pupil.tell(takes).unwrap();
                     // The first time is for the device to get going.
                     let [_, (told, took, clock)] = [0, 1].map(|_| {
                         let start = std::time::Instant::now();
-                        (0..steps).for_each(|_| pupil.step(rates.into()).unwrap());
+                        (0..steps).for_each(|_| pupil.step(slow().into()).unwrap());
                         let told = start.elapsed();
                         // This waits for the steps.
-                        pupil.tell(&takes).unwrap();
+                        pupil.tell(takes).unwrap();
                         (told, start.elapsed(), pupil.clock())
                     });
                     let each = |t: std::time::Duration| 1e6 * t.as_secs_f64() / takes.len() as f64;
@@ -485,7 +503,55 @@ mod tests {
                     }
                 }
             }
-        }
+        });
+    }
+
+    /// How long a picture takes on a CUDA device on which networks learn side by side,
+    /// each with a queue of its own, by the pictures and the megabytes of points at a
+    /// time.
+    #[test]
+    #[ignore = "measures"]
+    fn devices_side_by_side() {
+        let steps = 8;
+        with_noise(steps, |widths, plan, start, takes| {
+            for (lot, near) in [
+                (256, 24),
+                (256, 12),
+                (256, 6),
+                (128, 24),
+                (128, 12),
+                (128, 6),
+                (64, 12),
+                (64, 6),
+            ] {
+                for many in 1..=3 {
+                    let mut all = twins(plan, start, [lot, near << 20], many).unwrap();
+                    let gate = std::sync::Barrier::new(many);
+                    let learn = |pupil: &mut Pupil| {
+                        pupil.tell(takes).unwrap();
+                        let mut took = 0.0;
+                        for _ in 0..2 {
+                            gate.wait();
+                            let start = std::time::Instant::now();
+                            (0..steps).for_each(|_| pupil.step(slow().into()).unwrap());
+                            pupil.tell(takes).unwrap();
+                            took = start.elapsed().as_secs_f64();
+                        }
+                        took
+                    };
+                    let took = std::thread::scope(|s| {
+                        let all: Vec<_> = all.iter_mut().map(|p| s.spawn(|| learn(p))).collect();
+                        let all = all.into_iter().map(|t| t.join().unwrap());
+                        all.fold(0.0, f64::max)
+                    });
+                    println!(
+                        "{widths:?}, {lot} at a time, {near} MB, {many} side by side: {:.3} us a \
+                         picture",
+                        1e6 * took / (many * takes.len()) as f64
+                    );
+                }
+            }
+        });
     }
 
     /// Stops once a few steps are taken.

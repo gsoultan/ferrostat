@@ -445,10 +445,14 @@ void group(const Kernel &k, void **args, unsigned bid) {
 
 std::mutex lock;
 std::vector<std::function<void()>> queue;
+// The launches in it. A driver's queue takes about a thousand, and a full one keeps
+// the processor busy.
+int launched = 0;
 
 void drain() {
 	auto q = std::move(queue);
 	queue.clear();
+	launched = 0;
 	for (auto &f : q) f();
 }
 
@@ -516,6 +520,7 @@ int launch(void *f, unsigned groups, unsigned threads, void **args) {
 	std::lock_guard<std::mutex> g(lock);
 	const Kernel k = *(Kernel *)f;
 	if (!threads || threads % 32 || threads > THREADS) die("a group of another size");
+	if (++launched > 1000) die("a full queue");
 	// The addresses come first, then the parameters, and the error word.
 	const int n = k.args, words = k.words;
 	std::vector<uint64_t> p(n);
@@ -585,6 +590,7 @@ int elapsed(float *ms, void *a, void *b) {
 int gemm(int m, int n, int k, uint64_t a, int lda, int64_t sa, bool ta, uint64_t b, int ldb, int64_t sb, bool tb,
 	float keep, uint64_t c, int ldc, int64_t sc, int batch) {
 	std::lock_guard<std::mutex> g(lock);
+	if (++launched > 1000) die("a full queue");
 	queue.push_back([=] {
 		for (int t = 0; t < batch; t++) {
 			const float *x = (float *)a + t * sa, *y = (float *)b + t * sb;
