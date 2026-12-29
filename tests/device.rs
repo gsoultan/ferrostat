@@ -7,8 +7,8 @@ use ferrostat::engine::{default_device, device_clock, set_default_device, Device
 use ferrostat::linalg::Matrix;
 use ferrostat::llm::Pretrained;
 use ferrostat::ml::{
-    ConvClassifier, GradientBoostingClassifier, GradientBoostingRegressor, Loss, PictureFiles,
-    Pictures, Predict, PredictProba,
+    ConvClassifier, GradientBoostingClassifier, GradientBoostingRegressor, Loss, MlpClassifier,
+    MlpRegressor, PictureFiles, Pictures, Predict, PredictProba,
 };
 use ferrostat::random::Rng;
 use ferrostat::StatError;
@@ -235,6 +235,45 @@ fn pictures(d: Device) {
     assert!(matches!(r, Err(StatError::Unsupported(_))));
 }
 
+/// The device's networks for tables predict new rows as well as the CPU's, of
+/// widths that small matrices of its own take and others.
+fn networks(d: Device) {
+    let full = |n: usize, seed: u64| {
+        let (x, y) = table(n, seed);
+        let x = x
+            .as_slice()
+            .iter()
+            .map(|v| if v.is_nan() { 1.0 } else { *v });
+        (Matrix::from_vec(n, 6, x.collect()).unwrap(), y)
+    };
+    let ((x, y), (new, truth)) = (full(3000, 5), full(1000, 6));
+    let rng = || Rng::seed_from_u64(2);
+    // A few hundred steps, for what stands in for a GPU takes its time.
+    let (batch, epochs) = (64, 7);
+    for width in [32, 24] {
+        let m = MlpRegressor::new().hidden_layers(&[width; 2]).networks(4);
+        let m = m.batch_size(batch).max_epochs(epochs);
+        let on = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
+        let again = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
+        let p = on.predict(&new).unwrap();
+        assert_eq!(p, again.predict(&new).unwrap());
+        let cpu = m.fit(&x, &y, &mut rng()).unwrap().predict(&new).unwrap();
+        let (on, cpu) = (error(&p, &truth), error(&cpu, &truth));
+        assert!(
+            (on - cpu).abs() < 0.01,
+            "{d:?}, {width} wide: {on}, not {cpu}"
+        );
+    }
+    let classes = |y: &[f64]| y.iter().map(|v| (v * 1.5) as usize).collect::<Vec<_>>();
+    let (y, truth) = (classes(&y), classes(&truth));
+    let m = MlpClassifier::new().hidden_layers(&[32; 2]).networks(4);
+    let m = m.batch_size(batch).max_epochs(epochs);
+    let on = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
+    let cpu = m.fit(&x, &y, &mut rng()).unwrap();
+    let [on, cpu] = [on, cpu].map(|m| wrong(&m.predict(&new).unwrap(), &truth));
+    assert!((on - cpu).abs() < 0.02, "{d:?}: {on} are wrong, not {cpu}");
+}
+
 /// One test: the default device is the whole program's.
 #[test]
 fn a_device_is_chosen() {
@@ -277,6 +316,7 @@ fn a_device_is_chosen() {
             assert_eq!(launches(&device_clock(d).unwrap()), 0);
         }
         pictures(d);
+        networks(d);
         assert!(matches!(
             Engine::on(Device::Rocm(9)),
             Err(StatError::Unsupported(_))

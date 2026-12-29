@@ -536,6 +536,17 @@ impl Dialect {
         }
     }
 
+    /// The value `v` of the thread `by` places on in a wave of `wave`; `v` where
+    /// there is none. All threads of the wave ask for it together.
+    pub(super) fn down(self, v: &str, by: &str, wave: usize) -> String {
+        // CUDA's compiler has given up the form without a mask.
+        if self.lang == Lang::Cuda {
+            format!("__shfl_down_sync(0xffffffffu, {v}, {by}, {wave})")
+        } else {
+            format!("__shfl_down({v}, {by}, {wave})")
+        }
+    }
+
     /// Floats of shared memory that a kernel uses at most: less than
     /// Metal's 32 KiB.
     pub(super) fn room(self) -> usize {

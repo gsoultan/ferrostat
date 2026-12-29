@@ -4,9 +4,12 @@
 //! and are checked against the sizes it was asked for.
 #![allow(unsafe_code)]
 
+use super::dialect::GROUP;
 use super::Driver;
 use crate::error::{Result, StatError};
 use crate::map::bytes_of;
+use crate::ml::try_vec;
+use looma::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -171,9 +174,44 @@ pub(super) fn launch(
     params: &[i32],
     errors: &Mem,
 ) -> Result<()> {
+    launch_of(dev, kernel, groups, GROUP, bufs, params, errors)
+}
+
+/// The same for groups of `threads` threads.
+pub(super) fn launch_of(
+    dev: &dyn Driver,
+    kernel: u64,
+    groups: u32,
+    threads: usize,
+    bufs: &[u64],
+    params: &[i32],
+    errors: &Mem,
+) -> Result<()> {
     // SAFETY: the kernels of `gen` stay within the elements of their
     // views, which the caller has compared with the sizes of the buffers.
-    unsafe { dev.launch(kernel, groups, bufs, params, errors.ptr) }
+    unsafe { dev.launch(kernel, groups, threads, bufs, params, errors.ptr) }
+}
+
+/// Writes `rows` rows of `wide` words each to the start of `to`, some at a time,
+/// so that a large table need not lie in this machine's memory once more. `fill`
+/// is given the first of some rows and room for them, whose bytes are `bytes`.
+pub(super) fn bring<T: Copy + Default + Send>(
+    to: &mut Mem,
+    [rows, wide]: [usize; 2],
+    bytes: fn(&[T]) -> &[u8],
+    fill: impl Fn(usize, &mut [T]) + Sync,
+) -> Result<()> {
+    /// Rows that are brought at a time, and those of one thread.
+    const MANY: usize = 1 << 16;
+    const SOME: usize = 1 << 10;
+    let mut room = try_vec(MANY.min(rows) * wide, T::default())?;
+    for from in (0..rows).step_by(MANY) {
+        let room = &mut room[..MANY.min(rows - from) * wide];
+        (room.par_chunks_mut(SOME * wide).enumerate())
+            .for_each(|(i, to)| fill(from + i * SOME, to));
+        to.write_at(from * wide, bytes(room))?;
+    }
+    Ok(())
 }
 
 /// The same for a library's product, of an output and two inputs.

@@ -16,6 +16,22 @@ use std::time::{Duration, Instant};
 
 use super::{Events, Handle};
 
+/// How often something was done, how long it took, and for how many bytes.
+#[derive(Default)]
+struct Part {
+    times: usize,
+    took: Duration,
+    bytes: usize,
+}
+
+impl Part {
+    fn add(&mut self, took: Duration, bytes: usize) {
+        self.times += 1;
+        self.took += took;
+        self.bytes += bytes;
+    }
+}
+
 /// Launches whose times are not read yet, at most.
 pub(super) const MOST: usize = 1 << 13;
 
@@ -28,11 +44,14 @@ struct State {
     spare: Vec<Handle>,
     /// Milliseconds and launches by kernel.
     sums: HashMap<u64, (f64, usize)>,
-    /// What the processor spent launching, waiting and compiling.
-    launched: Duration,
+    /// What the processor spent waiting.
     waited: Duration,
-    compiled: Duration,
     waits: usize,
+    /// What it spent on calls of each kind, and between one of a kind and the
+    /// next of another; and the last call with its end.
+    calls: HashMap<&'static str, Part>,
+    between: HashMap<[&'static str; 2], Part>,
+    before: Option<(&'static str, Instant)>,
     /// When the first launch was, and the last wait.
     first: Option<Instant>,
     last: Option<Instant>,
@@ -63,15 +82,29 @@ impl Clock {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Notes what a kernel is, by the first words of its body, and how long it
-    /// took to compile.
-    pub(super) fn made(&self, kernel: u64, src: &str, took: Duration) {
+    /// Notes how long the processor takes for what a program calls `what`, for
+    /// that many bytes, and what it took since the last such call.
+    pub(super) fn call<T>(&self, what: &'static str, bytes: usize, run: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let out = run();
+        let end = Instant::now();
+        let mut s = self.state();
+        let last = s.before.replace((what, end));
+        s.calls.entry(what).or_default().add(end - start, bytes);
+        if let Some((last, at)) = last {
+            let gap = start.saturating_duration_since(at);
+            s.between.entry([last, what]).or_default().add(gap, 0);
+        }
+        out
+    }
+
+    /// Notes what a kernel is, by the first words of its body.
+    pub(super) fn made(&self, kernel: u64, src: &str) {
         let body = src.rfind("bid = blockIdx.x;\n");
         let body = body.map_or(src, |at| &src[at + 18..]);
         let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut s = self.state();
         s.names.insert(kernel, body.chars().take(100).collect());
-        s.compiled += took;
     }
 
     fn mark(&self, s: &mut State) -> Handle {
@@ -100,9 +133,7 @@ impl Clock {
         s.first.get_or_insert_with(Instant::now);
         s.names.entry(kernel).or_insert_with(name);
         let a = self.mark(&mut s);
-        let start = Instant::now();
         let out = launch();
-        s.launched += start.elapsed();
         let b = self.mark(&mut s);
         s.open.push((kernel, [a, b]));
         out
@@ -149,12 +180,9 @@ impl Clock {
         let _ = writeln!(
             out,
             "{busy:.1} ms in {count} launches, from the first of which to the last wait it was \
-             {span:.1} ms; the processor launched {:.1} ms, waited {:.1} ms in {} waits, compiled \
-             {:.1} ms",
-            ms(s.launched),
+             {span:.1} ms; the processor waited {:.1} ms in {} waits",
             ms(s.waited),
             s.waits,
-            ms(s.compiled),
         );
         for (kernel, (sum, n)) in all {
             let name = s.names.get(&kernel).map_or("", String::as_str);
@@ -164,8 +192,33 @@ impl Clock {
                 sum * 1e3 / n as f64
             );
         }
-        (s.launched, s.waited, s.compiled) = Default::default();
-        (s.waits, s.first, s.last) = (0, None, None);
+        // From the end of the last fit to the start of this one's first call is
+        // part of it.
+        let now = Instant::now();
+        if let Some((last, at)) = s.before.replace(("the start", now)) {
+            s.between
+                .entry([last, "the end"])
+                .or_default()
+                .add(now - at, 0);
+        }
+        let calls = s.calls.drain().map(|(what, p)| (what.to_string(), p));
+        let mut parts: Vec<_> = calls.collect();
+        let between = s.between.drain();
+        parts.extend(between.map(|([a, b], p)| (format!("from {a} to {b}"), p)));
+        parts.sort_by_key(|p| std::cmp::Reverse(p.1.took));
+        for (what, p) in parts.iter().filter(|p| ms(p.1.took) >= 0.05) {
+            let (took, n) = (ms(p.took), p.times);
+            let _ = write!(
+                out,
+                "{took:9.2} ms {n:7} x {:8.2} us  processor: {what}",
+                took * 1e3 / n as f64
+            );
+            let _ = match p.bytes {
+                0 => writeln!(out),
+                b => writeln!(out, ", {:.1} MB", b as f64 / 1e6),
+            };
+        }
+        (s.waited, s.waits, s.first, s.last) = Default::default();
         out
     }
 }

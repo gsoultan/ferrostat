@@ -750,7 +750,7 @@ fn reduce(d: Dialect, k: &Kernel, max: bool, int: bool, mask: u8) -> Option<Laun
         } else {
             line!(g, "if (tid < {wave}u) {{");
             line!(g, "\t{} v = part[tid];", t.value());
-            let next = join("v", &format!("__shfl_down(v, w, {wave})"));
+            let next = join("v", &d.down("v", "w", wave));
             line!(
                 g,
                 "\tfor (uint w = {}u; w > 0u; w >>= 1) v = {next};",
@@ -808,7 +808,11 @@ fn qmatmul(d: Dialect, k: &Kernel, q: QType) -> Option<Launch> {
     line!(g, "for (int s = live ? lane : {subs}; s < {subs}; s += 32)");
     line!(g, "\tacc = dot32_{}(w, s, i0, ox + s * 32, acc);", quant(q));
     if d.wave >= 32 {
-        g.push("for (uint st = 16u; st > 0u; st >>= 1) acc = acc + __shfl_down(acc, st, 32);");
+        let next = d.down("acc", "st", 32);
+        line!(
+            g,
+            "for (uint st = 16u; st > 0u; st >>= 1) acc = acc + {next};"
+        );
         g.push("if (live && lane == 0) o0[o] = acc;");
     } else {
         line!(g, "{} float part[{GROUP}];", d.shared());

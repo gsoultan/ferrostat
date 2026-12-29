@@ -118,6 +118,7 @@ pub use tree::{
 
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
+use looma::prelude::*;
 
 /// Models that answer one value per row.
 pub trait Predict {
@@ -202,6 +203,21 @@ pub(crate) fn check_train(x: &Matrix) -> Result<()> {
 /// Requires finite values: NaN is [`StatError::NaNInput`], ±∞ is an
 /// invalid parameter.
 pub(crate) fn check_finite(data: &[f64]) -> Result<()> {
+    /// Parts of long data, and numbers worth a thread.
+    const PARTS: usize = 64;
+    const WORTH: usize = 1 << 15;
+    let each = data.len().div_ceil(PARTS).max(WORTH);
+    if data.len() <= each {
+        return all_finite(data);
+    }
+    let mut found = [const { Ok(()) }; PARTS];
+    (found.par_iter_mut())
+        .zip(data.par_chunks(each))
+        .for_each(|(found, data)| *found = all_finite(data));
+    found.into_iter().collect()
+}
+
+fn all_finite(data: &[f64]) -> Result<()> {
     // Nothing but what isn't finite times 0 is other than 0; a run without
     // a branch is checked many numbers at a time.
     for run in data.chunks(1024) {

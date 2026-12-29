@@ -10,6 +10,7 @@
 //! for, and a program that uses none runs where there are none.
 
 mod attention;
+mod cores;
 #[cfg(target_os = "linux")]
 mod cu;
 mod dialect;
@@ -32,7 +33,8 @@ pub(super) use mem::Mem;
 #[cfg(test)]
 pub(crate) use nets::{school, school_names};
 pub(crate) use nets::{
-    Goal as NetGoal, Nets, Plan as NetPlan, Rates as NetRates, Ways as NetWays, KNOTS,
+    Enter as NetEnter, Goal as NetGoal, Nets, Plan as NetPlan, Rates as NetRates, Ways as NetWays,
+    KNOTS,
 };
 #[cfg(test)]
 pub(crate) use pictures::{pupils, seers};
@@ -91,14 +93,21 @@ trait Driver: Send + Sync {
     unsafe fn download(&self, to: &mut [f32], from: u64) -> Result<()>;
     /// The kernel of a source, compiled the first time.
     fn compile(&self, src: &str) -> Result<u64>;
+    /// Runs a kernel in that many groups of `threads` threads.
     unsafe fn launch(
         &self,
         kernel: u64,
         groups: u32,
+        threads: usize,
         bufs: &[u64],
         params: &[i32],
         errors: u64,
     ) -> Result<()>;
+    /// How many processors it has that multiply small matrices of 19 bits, as
+    /// NVIDIA's have since Ampere.
+    fn cores(&self) -> usize {
+        0
+    }
     /// Whether the vendor's library does a product faster than a kernel.
     fn library(&self, g: &Gemm) -> bool;
     /// Computes `g` into the first of `bufs`.

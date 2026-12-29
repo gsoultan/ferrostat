@@ -11,6 +11,17 @@
 - `engine::device_clock` tells how long each kernel took on an NVIDIA or AMD GPU, and
   how long the processor waited for it, if `FERROSTAT_CLOCK` is in the environment.
 
+## Unreleased: networks for tables take their steps on tensor cores
+
+- NVIDIA's GPUs since Ampere take networks whose layers have 32 to 64 outputs, as
+  they do unless told otherwise, through a step in two kernels of small products on
+  their tensor cores, in place of six or more. The GPU also puts the rows in a new
+  order for each network, and says how good each network is on the rows held back.
+- Tables go to a GPU some rows at a time, so that they no longer lie in the
+  processor's memory once more.
+- `FERROSTAT_CLOCK` now also tells what the processor did meanwhile: how long it
+  copied, compiled and launched, and how long it was away between two of these.
+
 ## Unreleased: pictures in files
 
 - `ConvClassifier::fit_files` learns from `PictureFiles`, files that hold the bytes

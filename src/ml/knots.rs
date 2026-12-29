@@ -424,19 +424,42 @@ impl Knots {
             #[inline(always)]
             |_| {
                 for (x, out) in x.chunks(d * AT_ONCE).zip(out.chunks_mut(d * AT_ONCE)) {
-                    for (i, &j) in self.order.iter().enumerate() {
-                        let mut v = [0.0; AT_ONCE];
-                        for (v, x) in v.iter_mut().zip(x[j..].iter().step_by(d)) {
-                            *v = *x;
-                        }
-                        let v = self.columns[j].place(&v);
-                        for (o, v) in out[i..].iter_mut().step_by(d).zip(v) {
-                            *o = v;
-                        }
-                    }
+                    self.lot(out, |i| x.get(i * d..).unwrap_or_default());
                 }
             },
         );
+    }
+
+    /// Writes how some `rows` of `x` enter.
+    pub fn pick(&self, x: &Matrix, rows: &[u32], out: &mut [f32]) {
+        let (x, d) = (x.as_slice(), self.order.len());
+        fused(
+            #[inline(always)]
+            |_| {
+                let lots = rows.chunks(AT_ONCE).zip(out.chunks_mut(d * AT_ONCE));
+                for (rows, out) in lots {
+                    let row = |i: usize| rows.get(i).map(|&r| r as usize * d);
+                    self.lot(out, |i| {
+                        row(i).and_then(|at| x.get(at..)).unwrap_or_default()
+                    });
+                }
+            },
+        );
+    }
+
+    /// Writes how up to [`AT_ONCE`] rows enter, each of which is the start of what
+    /// `row` gives.
+    #[inline(always)]
+    fn lot<'a>(&self, out: &mut [f32], row: impl Fn(usize) -> &'a [f64]) {
+        let d = self.order.len();
+        let rows: [&[f64]; AT_ONCE] = std::array::from_fn(row);
+        for (i, &j) in self.order.iter().enumerate() {
+            let v = rows.map(|r| r.get(j).copied().unwrap_or(0.0));
+            let v = self.columns[j].place(&v);
+            for (o, v) in out[i..].iter_mut().step_by(d).zip(v) {
+                *o = v;
+            }
+        }
     }
 
     /// The table for `rises`, `out` numbers for each piece: how far the

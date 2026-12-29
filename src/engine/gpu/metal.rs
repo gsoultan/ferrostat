@@ -780,13 +780,14 @@ impl Driver for Metal {
         &self,
         kernel: u64,
         groups: u32,
+        threads: usize,
         bufs: &[u64],
         params: &[i32],
         errors: u64,
     ) -> Result<()> {
         // SAFETY: as the caller promises.
         unsafe {
-            let size = [groups as usize, GROUP];
+            let size = [groups as usize, threads];
             self.encode(kernel as Id, size, bufs, params, Some(errors))
         }
     }

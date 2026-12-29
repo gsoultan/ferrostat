@@ -53,6 +53,34 @@ where
         .for_each(|(b, chunk)| f(b * block_rows, chunk));
 }
 
+/// The sum of `f` of each of `v`, the same on any number of threads.
+pub(crate) fn sum(v: &[f64], f: impl Fn(f64) -> f64 + Sync) -> f64 {
+    /// Sums that a core adds to side by side, and numbers worth a thread.
+    const LANES: usize = 16;
+    const WORTH: usize = 1 << 15;
+    let one = |v: &[f64]| {
+        let (runs, rest) = v.as_chunks::<LANES>();
+        let mut sums = [0.0f64; LANES];
+        for run in runs {
+            for (s, &v) in sums.iter_mut().zip(run) {
+                *s += f(v);
+            }
+        }
+        sums.into_iter()
+            .chain(rest.iter().map(|&v| f(v)))
+            .sum::<f64>()
+    };
+    let each = v.len().div_ceil(MAX_BLOCKS).max(WORTH);
+    if v.len() <= each {
+        return one(v);
+    }
+    let mut parts = [0.0f64; MAX_BLOCKS];
+    (parts.par_iter_mut())
+        .zip(v.par_chunks(each))
+        .for_each(|(to, v)| *to = one(v));
+    parts.into_iter().sum()
+}
+
 /// The number of accumulation blocks for `n` rows whose states hold
 /// `state_len` values each. It depends only on `n` and `state_len`, never on
 /// the machine, so sums are combined in the same order everywhere; and all

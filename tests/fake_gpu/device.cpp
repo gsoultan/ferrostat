@@ -9,12 +9,15 @@
 // - Every buffer ends at a page that cannot be touched, and starts full of
 //   NaN.
 // - All threads of a group must reach the same barrier, and all of a wave
-//   the same shuffle.
+//   the same shuffle or product.
 // - Work is queued, and runs when the host waits. Freed memory is gone at
 //   once.
 //
-// FAKE_GPU_DIR is where compiled kernels go.
+// FAKE_GPU_DIR is where compiled kernels go. FAKE_GPU_NVRTC may name NVIDIA's
+// own compiler, libnvrtc.so.12, which needs no GPU: then every kernel for CUDA
+// must please it too.
 #include <dlfcn.h>
+#include <math.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -55,7 +58,12 @@ inline float sinpi_(float x) {
 	double r = __builtin_fmod(x, 2.0);
 	return r == 1.0 || r == -1.0 ? 0.0f : (float)__builtin_sin(3.14159265358979323846 * r);
 }
-struct Sys_ { void (*wait)(int); float (*down)(float, unsigned, int, int); unsigned tid, bid; };
+struct Sys_ {
+	void (*wait)(int);
+	float (*down)(float, unsigned, int, int);
+	void (*product)(float *, const unsigned *, const unsigned *, int);
+	unsigned tid, bid, dim;
+};
 extern "C" { Sys_ *sys_; }
 template <int... I> struct Seq_ {};
 template <int N, int... I> struct Make_ : Make_<N - 1, N - 1, I...> {};
@@ -66,12 +74,14 @@ const char *const CUDA = R"(
 #define __device__
 #define __global__
 #define __launch_bounds__(n)
+#define __align__(n) __attribute__((aligned(n)))
 #define __shared__ static
 #define __syncthreads() sys_->wait(__LINE__)
+#define __syncwarp() (void)sys_->down(0.0f, 0, 32, __LINE__)
 struct Idx_ { unsigned x; };
 #define threadIdx (Idx_{sys_->tid})
 #define blockIdx (Idx_{sys_->bid})
-#define blockDim (Idx_{256u})
+#define blockDim (Idx_{sys_->dim})
 inline float __int_as_float(int b) { return bits_<float>(b); }
 inline float __uint_as_float(unsigned b) { return bits_<float>(b); }
 inline unsigned __float_as_uint(float f) { return bits_<unsigned>(f); }
@@ -81,8 +91,21 @@ inline unsigned __umulhi(unsigned a, unsigned b) { return (unsigned long long)a 
 inline void atomicOr(unsigned *p, unsigned b) { *p |= b; }
 inline int atomicAdd(int *p, int v) { int old = *p; *p = (int)((unsigned)old + (unsigned)v); return old; }
 inline int atomicMin(int *p, int v) { int old = *p; *p = old < v ? old : v; return old; }
-inline float __shfl_down(float v, unsigned d, int w) { return sys_->down(v, d, w, __LINE__); }
-inline int __shfl_down(int v, unsigned d, int w) { return bits_<int>(sys_->down(bits_<float>(v), d, w, __LINE__)); }
+inline float __shfl_down_sync(unsigned, float v, unsigned d, int w) { return sys_->down(v, d, w, __LINE__); }
+inline int __shfl_down_sync(unsigned m, int v, unsigned d, int w) { return bits_<int>(__shfl_down_sync(m, bits_<float>(v), d, w)); }
+#ifdef HIP_
+template <class T> inline T __shfl_down(T v, unsigned d, int w) { return __shfl_down_sync(~0u, v, d, w); }
+#endif
+inline float fabsf(float x) { return __builtin_fabsf(x); }
+inline float fmaxf(float x, float y) { return __builtin_fmaxf(x, y); }
+inline float fminf(float x, float y) { return __builtin_fminf(x, y); }
+inline float sqrtf(float x) { return __builtin_sqrtf(x); }
+inline unsigned half2_(float x, float y) {
+	_Float16 v[2] = {(_Float16)x, (_Float16)y};
+	unsigned r;
+	__builtin_memcpy(&r, v, 4);
+	return r;
+}
 template <class... A, int... I> void call_(void (*f)(A...), void **a, Seq_<I...>) { f(*(A *)a[I]...); }
 template <class... A> void call_(void (*f)(A...), void **a) { call_(f, a, typename Make_<sizeof...(A)>::T()); }
 )";
@@ -135,6 +158,7 @@ const char *const END = "\nextern \"C\" void run_(void **a) { call_(k, a); }\n";
 
 struct Program {
 	std::string src, options, path, log;
+	bool hip;
 };
 
 std::string directory() {
@@ -152,6 +176,49 @@ std::string read(const std::string &path) {
 	return s;
 }
 
+// Puts what this machine can do in the place of a statement in a GPU's own
+// instructions, which begins like that.
+void swap(std::string &src, const std::string &begins, const std::string &with) {
+	for (size_t at = 0; (at = src.find(begins, at)) != std::string::npos; at += with.size())
+		src.replace(at, src.find(");\n", at) + 2 - at, with);
+}
+
+void swap(std::string &src) {
+	const std::string mma = "asm volatile(\"mma.sync.aligned.";
+	const std::string call = "sys_->product(c, a_, b_, ";
+	swap(src, mma + "m16n8k8.row.col.f32.tf32.tf32.f32 ",
+		"unsigned a_[] = {ubits(a0), ubits(a1), ubits(a2), ubits(a3)}, b_[] = {ubits(b0), ubits(b1)}; " + call + "8);");
+	swap(src, mma + "m16n8k16.row.col.f32.f16.f16.f32 ",
+		"unsigned a_[] = {a0, a1, a2, a3}, b_[] = {b0, b1}; " + call + "16);");
+	swap(src, "asm(\"{ .reg .b16 a, b; cvt.rn.f16.f32 a, %1;", "r = half2_(x, y);");
+	swap(src, "asm(\"ex2.approx.ftz.f32 ", "r = exp2(x);");
+	swap(src, "asm(\"rcp.approx.ftz.f32 ", "r = 1.0f / x;");
+	swap(src, "asm(\"rsqrt.approx.ftz.f32 ", "r = 1.0f / sqrtf(x);");
+}
+
+// Dies if NVIDIA's compiler, where there is one, does not take a kernel.
+void ask(const std::string &src, int n, const char *const *options) {
+	static const char *path = getenv("FAKE_GPU_NVRTC");
+	static void *lib = path ? dlopen(path, RTLD_NOW | RTLD_DEEPBIND) : nullptr;
+	if (!path) return;
+	if (!lib) die(dlerror());
+	typedef int (*Create)(void **, const char *, const char *, int, void *, void *);
+	typedef int (*Compile)(void *, int, const char *const *);
+	typedef int (*Size)(void *, size_t *);
+	typedef int (*Log)(void *, char *);
+	typedef int (*Destroy)(void **);
+	void *p = nullptr;
+	((Create)dlsym(lib, "nvrtcCreateProgram"))(&p, src.c_str(), "kernel", 0, nullptr, nullptr);
+	if (((Compile)dlsym(lib, "nvrtcCompileProgram"))(p, n, options)) {
+		size_t size = 0;
+		((Size)dlsym(lib, "nvrtcGetProgramLogSize"))(p, &size);
+		std::string log(size, 0);
+		((Log)dlsym(lib, "nvrtcGetProgramLog"))(p, &log[0]);
+		die(("NVIDIA's compiler refuses a kernel:\n" + log).c_str());
+	}
+	((Destroy)dlsym(lib, "nvrtcDestroyProgram"))(&p);
+}
+
 bool build(Program &p) {
 	std::string src = p.src, text = COMMON;
 	const std::string include = "#include <metal_stdlib>\nusing namespace metal;\n";
@@ -161,7 +228,8 @@ bool build(Program &p) {
 		for (size_t at = 0; (at = src.find(shared, at)) != std::string::npos;) src.erase(at + 1, shared.size() - 1);
 		text += std::string(METAL) + "#line 3\n" + src.substr(include.size()) + METAL_CALL + END;
 	} else {
-		text += std::string(CUDA) + "#line 1\n" + src + END;
+		swap(src);
+		text += (p.hip ? "#define HIP_\n" : "") + std::string(CUDA) + "#line 1\n" + src + END;
 	}
 	size_t h = std::hash<std::string>()(text);
 	char name[64];
@@ -188,13 +256,15 @@ bool build(Program &p) {
 
 // --- Running ---
 
+// The most threads of a group.
 const int THREADS = 256;
 const size_t STACK = 64 << 10;
 
 struct Sys {
 	void (*wait)(int);
 	float (*down)(float, unsigned, int, int);
-	unsigned tid, bid;
+	void (*product)(float *, const unsigned *, const unsigned *, int);
+	unsigned tid, bid, dim;
 };
 
 struct Kernel {
@@ -204,7 +274,7 @@ struct Kernel {
 	bool waits;
 };
 
-enum State { READY, BARRIER, SHUFFLE, DONE };
+enum State { READY, BARRIER, SHUFFLE, PRODUCT, DONE };
 
 Sys sys;
 jmp_buf home, at[THREADS];
@@ -212,6 +282,12 @@ State state[THREADS];
 int line[THREADS], wave[THREADS];
 unsigned from[THREADS];
 float value[THREADS], got[THREADS];
+// Each thread's part of a product: the result, which it is added to, and the
+// factors.
+struct Part {
+	float *c;
+	const unsigned *a, *b;
+} parts[THREADS];
 char *stacks;
 const Kernel *running;
 void **arguments;
@@ -234,6 +310,67 @@ float down(float v, unsigned d, int w, int l) {
 	return got[t];
 }
 
+void product(float *c, const unsigned *a, const unsigned *b, int k) {
+	unsigned t = sys.tid;
+	parts[t] = {c, a, b};
+	wave[t] = 32;
+	block(PRODUCT, k);
+}
+
+float small(unsigned h) {
+	static float *all;
+	if (!all) {
+		all = new float[1 << 16];
+		for (int i = 0; i < 1 << 16; i++) {
+			int e = i >> 10 & 31, m = i & 1023;
+			float v = e == 0 ? m * 0x1p-24f : e == 31 ? (m ? NAN : INFINITY) : ldexpf(1024 + m, e - 25);
+			all[i] = i >> 15 ? -v : v;
+		}
+	}
+	return all[h];
+}
+
+// Of a wave whose threads are at one product of `k` numbers each, 8 of 19 bits
+// or 16 of 16.
+void multiply(const Part *p, int k) {
+	float a[16][16], b[16][8];
+	auto wide = [](unsigned v) {
+		float f;
+		v &= 0xffffe000u;
+		memcpy(&f, &v, 4);
+		return f;
+	};
+	for (int t = 0; t < 32; t++) {
+		int g = t / 4, l = t % 4;
+		for (int i = 0; i < 4; i++) {
+			unsigned v = p[t].a[i];
+			int row = g + i % 2 * 8, col = i / 2;
+			if (k == 8) {
+				a[row][l + 4 * col] = wide(v);
+			} else {
+				a[row][2 * l + 8 * col] = small(v & 0xffff);
+				a[row][2 * l + 8 * col + 1] = small(v >> 16);
+			}
+		}
+		for (int i = 0; i < 2; i++) {
+			unsigned v = p[t].b[i];
+			if (k == 8) {
+				b[l + 4 * i][g] = wide(v);
+			} else {
+				b[2 * l + 8 * i][g] = small(v & 0xffff);
+				b[2 * l + 8 * i + 1][g] = small(v >> 16);
+			}
+		}
+	}
+	for (int t = 0; t < 32; t++)
+		for (int i = 0; i < 4; i++) {
+			int row = t / 4 + i / 2 * 8, col = t % 4 * 2 + i % 2;
+			double s = p[t].c[i];
+			for (int j = 0; j < k; j++) s += (double)a[row][j] * b[j][col];
+			p[t].c[i] = (float)s;
+		}
+}
+
 void fiber() {
 	running->run(arguments);
 	state[sys.tid] = DONE;
@@ -241,9 +378,10 @@ void fiber() {
 }
 
 void group(const Kernel &k, void **args, unsigned bid) {
+	const int size = (int)sys.dim;
 	sys.bid = bid;
 	if (!k.waits) {
-		for (sys.tid = 0; sys.tid < THREADS; sys.tid++) k.run(args);
+		for (sys.tid = 0; sys.tid < sys.dim; sys.tid++) k.run(args);
 		return;
 	}
 	running = &k;
@@ -253,7 +391,7 @@ void group(const Kernel &k, void **args, unsigned bid) {
 		stacks = (char *)mmap(0, STACK * THREADS, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (stacks == MAP_FAILED) die("no memory for stacks");
 	}
-	for (int t = 0; t < THREADS; t++) {
+	for (int t = 0; t < size; t++) {
 		getcontext(&start[t]);
 		start[t].uc_stack.ss_sp = stacks + t * STACK;
 		start[t].uc_stack.ss_size = STACK;
@@ -262,7 +400,7 @@ void group(const Kernel &k, void **args, unsigned bid) {
 		state[t] = READY;
 	}
 	for (bool first = true;; first = false) {
-		for (int t = 0; t < THREADS; t++) {
+		for (int t = 0; t < size; t++) {
 			if (state[t] != READY) continue;
 			sys.tid = t;
 			if (!_setjmp(home)) {
@@ -272,21 +410,22 @@ void group(const Kernel &k, void **args, unsigned bid) {
 		}
 		int done = 0, barrier = 0;
 		bool moved = false;
-		for (int t = 0; t < THREADS; t++) {
+		for (int t = 0; t < size; t++) {
 			done += state[t] == DONE;
 			barrier += state[t] == BARRIER && line[t] == line[0];
 		}
-		if (done == THREADS) return;
-		if (barrier == THREADS) {
-			for (int t = 0; t < THREADS; t++) state[t] = READY;
+		if (done == size) return;
+		if (barrier == size) {
+			for (int t = 0; t < size; t++) state[t] = READY;
 			continue;
 		}
-		for (int t = 0; t < THREADS; t++) {
-			if (state[t] != SHUFFLE || t % wave[t]) continue;
+		for (int t = 0; t < size; t++) {
+			if ((state[t] != SHUFFLE && state[t] != PRODUCT) || t % wave[t]) continue;
 			int w = wave[t];
 			for (int i = t; i < t + w; i++)
-				if (state[i] != SHUFFLE || line[i] != line[t]) die("a wave does not shuffle together");
-			for (int i = t; i < t + w; i++) got[i] = value[from[i]];
+				if (state[i] != state[t] || line[i] != line[t]) die("a wave does not shuffle together");
+			if (state[t] == PRODUCT) multiply(parts + t, line[t]);
+			else for (int i = t; i < t + w; i++) got[i] = value[from[i]];
 			for (int i = t; i < t + w; i++) state[i] = READY;
 			moved = true;
 		}
@@ -366,7 +505,7 @@ int copy(char *to, const char *from, size_t n, uint64_t dev) {
 int launch(void *f, unsigned groups, unsigned threads, void **args) {
 	std::lock_guard<std::mutex> g(lock);
 	const Kernel k = *(Kernel *)f;
-	if (threads != THREADS) die("a group of another size");
+	if (!threads || threads % 32 || threads > THREADS) die("a group of another size");
 	// The addresses come first, then the parameters, and the error word.
 	const int n = k.args, words = k.words;
 	std::vector<uint64_t> p(n);
@@ -379,6 +518,8 @@ int launch(void *f, unsigned groups, unsigned threads, void **args) {
 		*k.sys = &sys;
 		sys.wait = wait;
 		sys.down = down;
+		sys.product = product;
+		sys.dim = threads;
 		for (unsigned b = 0; b < groups; b++) group(k, a.data(), b);
 	});
 	return 0;
@@ -561,15 +702,15 @@ int nvrtcCompileProgram(void *p, int n, const char *const *options) {
 	Program &q = *(Program *)p;
 	std::string o;
 	for (int i = 0; i < n; i++) o += std::string(options[i]) + " ";
-	if (o != "--gpu-architecture=compute_80 --fmad=false " &&
-		o != "--offload-arch=gfx90a:sramecc+:xnack- -ffp-contract=off ")
-		die(("unknown options " + o).c_str());
+	q.hip = o == "--offload-arch=gfx90a:sramecc+:xnack- -ffp-contract=off ";
+	if (!q.hip && o != "--gpu-architecture=compute_80 --fmad=false ") die(("unknown options " + o).c_str());
 	// The number of arguments, of parameters, and whether threads wait.
 	size_t sig = q.src.find(" k("), end = q.src.find(") {", sig);
 	std::string args = q.src.substr(sig, end - sig);
 	int count = 0;
 	for (char c : args) count += c == ',';
 	bool metal = q.src[0] == '#';
+	if (!q.hip && !metal) ask(q.src, n, options);
 	count = metal ? count + 1 - 3 : count + 1;
 	int words = 0;
 	if (metal) {
@@ -579,7 +720,8 @@ int nvrtcCompileProgram(void *p, int n, const char *const *options) {
 		words = atoi(q.src.c_str() + q.src.find("struct Params { int v[") + 22);
 	}
 	bool waits = q.src.find(metal ? "threadgroup_barrier(" : "__syncthreads(") != std::string::npos ||
-		q.src.find("__shfl_down(") != std::string::npos;
+		q.src.find("__shfl_down") != std::string::npos || q.src.find("mma.sync.") != std::string::npos ||
+		q.src.find("__syncwarp(") != std::string::npos;
 	char about[96];
 	snprintf(about, sizeof about, "\nextern \"C\" { int about_[3] = {%d, %d, %d}; }\n", count, words, (int)waits);
 	q.src += about;

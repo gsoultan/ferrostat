@@ -163,6 +163,8 @@ pub(super) struct Cu {
     blas: Option<(Blas, Handle)>,
     options: Vec<CString>,
     dialect: Dialect,
+    /// Its processors, if they multiply small matrices of 19 bits.
+    cores: usize,
     /// The compiled kernels by source. Also held while compiling: the
     /// compiler of ROCm 5 does not take two programs at once.
     kernels: Mutex<HashMap<String, u64>>,
@@ -224,6 +226,7 @@ impl Cu {
         // is not older than.
         const MAJOR: c_int = 75;
         const MINOR: c_int = 76;
+        const PROCESSORS: c_int = 16;
         let cc = attribute(&rt, MAJOR, handle)? * 10 + attribute(&rt, MINOR, handle)?;
         // SAFETY: the types are those of `nvrtc.h`, and there is room for
         // as many numbers as it says there are.
@@ -250,7 +253,12 @@ impl Cu {
             half: false,
         };
         let blas = Library::open("FERROSTAT_CUBLAS", &[c"libcublas.so.12", c"libcublas.so"]);
-        Self::with(rt, rtc, enter, stream, lib, blas, &options, dialect)
+        let mut me = Self::with(rt, rtc, enter, stream, lib, blas, &options, dialect)?;
+        if arch >= 80 {
+            let n = attribute(&me.rt, PROCESSORS, handle)?;
+            me.cores = usize::try_from(n).unwrap_or(0);
+        }
+        Ok(me)
     }
 
     pub(super) fn rocm(n: usize) -> Result<Self> {
@@ -347,6 +355,7 @@ impl Cu {
                 .collect::<std::result::Result<_, _>>()
                 .map_err(|_| FAILED)?,
             dialect,
+            cores: 0,
             kernels: Mutex::default(),
             products: Mutex::default(),
             mark: marks.map(|e| (e, mark)),
@@ -363,7 +372,7 @@ impl Cu {
             wave: 0,
             half,
         };
-        self.blas = None;
+        (self.blas, self.cores) = (None, 0);
         self
     }
 
@@ -398,6 +407,15 @@ impl Cu {
                     r => return r,
                 }
             }
+        }
+    }
+
+    /// Does what a program calls `what`, for that many bytes, by the clock if there
+    /// is one.
+    fn timed<T>(&self, what: &'static str, bytes: usize, run: impl FnOnce() -> T) -> T {
+        match &self.clock {
+            Some(c) => c.call(what, bytes, run),
+            None => run(),
         }
     }
 
@@ -530,37 +548,45 @@ impl Driver for Cu {
         self.enter.now()?;
         let mut p = 0;
         // SAFETY: `p` lives through the call.
-        check(unsafe { (self.rt.alloc)(&raw mut p, bytes) })?;
+        let take = || check(unsafe { (self.rt.alloc)(&raw mut p, bytes) });
+        self.timed("alloc", bytes, take)?;
         Ok(p)
     }
 
     unsafe fn free(&self, ptr: u64) {
         // Kernels that use the memory may still be queued. Nothing can be
         // done about a failure: the memory stays.
-        if self.enter.now().is_ok() && self.wait().is_ok() {
-            // SAFETY: the caller gives up memory of this device.
-            unsafe { (self.rt.free)(ptr) };
-        }
+        self.timed("free", 0, || {
+            if self.enter.now().is_ok() && self.wait().is_ok() {
+                // SAFETY: the caller gives up memory of this device.
+                unsafe { (self.rt.free)(ptr) };
+            }
+        });
     }
 
     unsafe fn upload(&self, to: u64, at: usize, from: &[u8]) -> Result<()> {
         self.enter.now()?;
         let p = from.as_ptr().cast();
-        // SAFETY: the memory has room for `from`, which is read before the
-        // wait ends.
-        check(unsafe { (self.rt.up)(to + at as u64, p, from.len(), self.stream) })?;
-        self.wait()
+        self.timed("upload", from.len(), || {
+            // SAFETY: the memory has room for `from`, which is read before the
+            // wait ends.
+            check(unsafe { (self.rt.up)(to + at as u64, p, from.len(), self.stream) })?;
+            self.wait()
+        })
     }
 
     unsafe fn download(&self, to: &mut [f32], from: u64) -> Result<()> {
         self.enter.now()?;
-        // The driver would keep the processor busy until the copy's turn comes.
-        self.wait()?;
-        let p = to.as_mut_ptr().cast();
-        // SAFETY: the memory holds as much as `to`, which is written
-        // before the wait ends.
-        check(unsafe { (self.rt.down)(p, from, size_of_val(to), self.stream) })?;
-        self.wait()
+        let bytes = size_of_val(to);
+        self.timed("download", bytes, || {
+            // The driver would keep the processor busy until the copy's turn comes.
+            self.wait()?;
+            let p = to.as_mut_ptr().cast();
+            // SAFETY: the memory holds as much as `to`, which is written
+            // before the wait ends.
+            check(unsafe { (self.rt.down)(p, from, bytes, self.stream) })?;
+            self.wait()
+        })
     }
 
     fn compile(&self, src: &str) -> Result<u64> {
@@ -569,8 +595,7 @@ impl Driver for Cu {
             return Ok(k);
         }
         self.enter.now()?;
-        let start = Instant::now();
-        let code = match self.code(src) {
+        let code = match self.timed("compile", src.len(), || self.code(src)) {
             Ok(c) => c,
             Err(_why) => {
                 #[cfg(test)]
@@ -581,17 +606,17 @@ impl Driver for Cu {
         let (mut module, mut f, mut threads) = (null_mut(), null_mut(), 0);
         // SAFETY: `code` is what the compiler made, and ends in a NUL as
         // PTX must.
-        unsafe {
+        self.timed("load", code.len(), || unsafe {
             check((self.rt.load)(&raw mut module, code.as_ptr().cast()))?;
             check((self.rt.function)(&raw mut f, module, c"k".as_ptr()))?;
-            check((self.rt.ability)(&raw mut threads, 0, f))?;
-        }
+            check((self.rt.ability)(&raw mut threads, 0, f))
+        })?;
         if usize::try_from(threads).unwrap_or(0) < GROUP {
             return Err(missing("a kernel is too large for the GPU"));
         }
         all.insert(src.into(), f as u64);
         if let Some(c) = &self.clock {
-            c.made(f as u64, src, start.elapsed());
+            c.made(f as u64, src);
         }
         Ok(f as u64)
     }
@@ -600,6 +625,7 @@ impl Driver for Cu {
         &self,
         kernel: u64,
         groups: u32,
+        threads: usize,
         bufs: &[u64],
         params: &[i32],
         errors: u64,
@@ -616,7 +642,7 @@ impl Driver for Cu {
         }
         args[n] = params.as_ptr().cast();
         args[n + 1] = (&raw const errors).cast();
-        let threads = GROUP as c_uint;
+        let threads = c_uint::try_from(threads).map_err(|_| FAILED)?;
         // SAFETY: the kernel takes the buffers, its parameters, of which it
         // has as many as `params`, and the error word. They are copied
         // before the call returns.
@@ -637,11 +663,15 @@ impl Driver for Cu {
                 )
             })
         };
-        self.queue(kernel, String::new, run)
+        self.timed("launch", 0, || self.queue(kernel, String::new, run))
     }
 
     fn clock(&self) -> Option<String> {
         self.clock.as_ref().map(Clock::tell)
+    }
+
+    fn cores(&self) -> usize {
+        self.cores
     }
 
     fn library(&self, g: &Gemm) -> bool {
@@ -704,6 +734,6 @@ impl Driver for Cu {
             .iter()
             .fold(0usize, |h, &v| h.wrapping_mul(0x01_0003) ^ v);
         let name = || format!("product: {m} x {n} by {k}, {batch} of them");
-        self.queue(own as u64 | 1, name, run)
+        self.timed("launch", 0, || self.queue(own as u64 | 1, name, run))
     }
 }
