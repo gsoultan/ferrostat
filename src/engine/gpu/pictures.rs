@@ -376,6 +376,11 @@ const LEAN: &str = "
 
 /// The slopes by a layer's outputs at the points. Buffers: points; slopes by
 /// what the layer after reads, maps, moments, biases, sums, places.
+///
+/// Numbers of 16 bits take slopes up to 1, which those of CIFAR-10 stay a half
+/// below. Those of a first step on pictures of which much is the same can be a
+/// million, for channels that are as good as constant there. Cutting them off
+/// costs no accuracy on MNIST.
 const SPREAD: &str = "
 	uint n = uint(@out), c = gid % n, t = gid / n;
 	if (t >= uint(@tiles)) return;
@@ -399,6 +404,7 @@ const SPREAD: &str = "
 		uint at = uint((pic * h + r) * w + k) * n + c;
 		float z = (float(i1[at]) - mean) * by, d = float(i0[at]) * slope_(z + bias);
 		d = (d - all - along * z) * by;
+		if (sizeof(real) < 4) d = d > UP ? UP : d < -UP ? -UP : d;
 #if POOL
 		int i = (code >> (4 * a + 2 * b)) & 3;
 		v[(2 * a + i / 2) * 6 + 2 * b + i % 2] = d;

@@ -248,4 +248,52 @@ mod tests {
             }
         }
     }
+
+    /// The first steps on strokes on an empty ground make some channels as good
+    /// as constant, and the slopes by those before them steep.
+    #[test]
+    fn devices_learn_from_pictures_of_little() {
+        let (n, side, classes) = (96, 28, 10);
+        let mut rng = Rng::seed_from_u64(2);
+        let mut pixels = vec![0u8; n * side * side];
+        let y: Vec<usize> = (0..n).map(|i| i % classes).collect();
+        for (picture, y) in pixels.chunks_exact_mut(side * side).zip(&y) {
+            let mut below = |n: usize| (rng.next_f64() * n as f64) as usize;
+            let (top, left) = (6 + below(5), 6 + below(5));
+            for i in 0..2 + y {
+                let at = (top + i * (y % 3)) % side * side + (left + i) % side;
+                picture[at..at + 2].fill(255);
+            }
+        }
+        let x = Pictures::new(&pixels, [side, side, 1]).unwrap();
+        let scale = x.scale().unwrap();
+        let draw = |i: usize, to: &mut [f32]| x.draw(i, View::default(), &scale, to);
+        let plan = Plan::new(x.size, &[8, 16, 32], classes);
+        let net = Net::new(plan, n, draw, &mut rng).unwrap();
+        let lesson = Lesson {
+            x: &x,
+            scale: &scale,
+            y: &y,
+            smooth: 0.2,
+        };
+        let steps = 2;
+        let plan = lesson.plan(&net, n, steps);
+        for (name, _, pupil) in pupils(&plan, &give(&mut net.clone()), n) {
+            let mut pupil = pupil.unwrap();
+            let all = |_| (0..n).map(|r| seen(r, View::default()));
+            let takes: Vec<Take> = (0..steps).flat_map(all).collect();
+            pupil.tell(&takes).unwrap();
+            for _ in 0..steps {
+                let rates = Rates {
+                    turn: 0.17,
+                    bias: [0.053, 0.0076, 0.1],
+                    head: [0.67, 0.0006, 0.5],
+                    offset: [0.053, 0.0076, 0.1],
+                };
+                pupil.step(rates.into()).unwrap();
+            }
+            let got = take(&mut net.clone(), pupil.weights().unwrap());
+            assert_eq!(got, Ok(()), "{name}");
+        }
+    }
 }
