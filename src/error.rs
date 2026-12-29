@@ -65,6 +65,8 @@ pub enum StatError {
     /// A model is valid but needs what ferrostat does not have: the name
     /// of an operation, a type or a feature.
     Unsupported(&'static str),
+    /// A [`Watcher`](crate::watch::Watcher) stopped the fit.
+    Stopped,
     /// Reading or writing a file failed.
     Io(std::io::ErrorKind),
     /// A value in a file of data cannot be used.
@@ -119,6 +121,7 @@ impl fmt::Display for StatError {
             StatError::Unsupported(what) => {
                 write!(f, "the model needs {what}, which is not supported")
             }
+            StatError::Stopped => write!(f, "the fit was stopped"),
             StatError::Io(kind) => write!(f, "input or output failed: {kind}"),
             StatError::BadData {
                 shard,

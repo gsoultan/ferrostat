@@ -6,6 +6,7 @@ use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{check_finite, check_len, check_predict, check_train, par, try_vec, Predict};
 use crate::random::Rng;
+use crate::watch::Steps;
 
 /// Isolation forest (Liu, Ting and Zhou, 2008), like scikit-learn's
 /// `IsolationForest`: each tree splits a random subsample on random
@@ -83,10 +84,13 @@ impl IsolationForest {
             .try_reserve_exact(self.n_trees)
             .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
         slots.resize_with(self.n_trees, || None);
+        let steps = Steps::new(self.n_trees);
         par::rows(&mut slots, 1, psi * d * 8, |first, block| {
             for (j, slot) in block.iter_mut().enumerate() {
                 let mut r = Rng::stream(key, (first + j) as u64);
-                *slot = Some(build(x, psi, height, &mut r));
+                let tree = steps.check().and_then(|()| build(x, psi, height, &mut r));
+                let on = steps.add(usize::from(tree.is_ok()));
+                *slot = Some(on.and(tree));
             }
         });
         let mut trees = Vec::with_capacity(self.n_trees);

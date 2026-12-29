@@ -10,6 +10,7 @@ use crate::ml::{
     GradientBoostingRegressor, Predict, PredictProba,
 };
 use crate::random::Rng;
+use crate::watch::Steps;
 
 /// One run of decisions, in order: one customer's journey, one machine's
 /// maintenance history.
@@ -283,6 +284,7 @@ fn every_action(obs: &[f64], n: usize, f: usize, k: usize) -> Result<Matrix> {
 /// (move by under a thousandth of their size) or `rounds` pass.
 #[allow(clippy::too_many_arguments)]
 fn iterate(
+    steps: &Steps,
     cfg: &OfflineConfig,
     sa: &Matrix,
     every: &Matrix,
@@ -303,6 +305,7 @@ fn iterate(
             &y,
             &mut Rng::seed_from_u64(seed.wrapping_add(round as u64)),
         )?;
+        steps.add(1)?;
         if round + 1 >= rounds {
             return Ok(m);
         }
@@ -336,6 +339,7 @@ fn iterate(
 pub fn fitted_q(log: &Log, cfg: &OfflineConfig) -> Result<Q> {
     log.check()?;
     cfg.check()?;
+    let steps = Steps::new(cfg.iterations);
     let (f, k) = (log.features, log.actions);
     let flat = flatten(log);
     let n = flat.acts.len();
@@ -372,6 +376,7 @@ pub fn fitted_q(log: &Log, cfg: &OfflineConfig) -> Result<Q> {
     }
     let gamma = cfg.gamma;
     let values = iterate(
+        &steps,
         cfg,
         &sa,
         &every,
@@ -700,6 +705,7 @@ fn evaluate_policy(
     let longest = l.episodes.iter().map(Episode::steps).max().unwrap_or(1);
     let cfg = OfflineConfig::default();
     iterate(
+        &Steps::new(longest.min(60)),
         &cfg,
         &sa,
         &every,

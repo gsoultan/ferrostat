@@ -17,6 +17,7 @@ use crate::ml::{
     Predict, PredictProba,
 };
 use crate::random::Rng;
+use crate::watch::{Here, Steps};
 use looma::prelude::*;
 
 /// The loss a [`GradientBoostingRegressor`] minimizes.
@@ -1506,11 +1507,12 @@ fn try_out(
             .map(|(f, &y)| obj.loss(f, y))
             .sum())
     };
+    let here = Here::now();
     let mut parts: [Result<f64>; 8] = [const { Ok(0.0) }; 8];
     parts[..plans.len() * ways]
         .par_iter_mut()
         .enumerate()
-        .for_each(|(i, part)| *part = loss(plans[i / ways], i % ways));
+        .for_each(|(i, part)| *part = here.run(|| loss(plans[i / ways], i % ways)));
     let mut losses = [0.0; 4];
     for (i, part) in parts.into_iter().take(plans.len() * ways).enumerate() {
         // Half of the rows may be too few, or all of one class.
@@ -1523,6 +1525,22 @@ fn try_out(
 type Validation<'a> = Option<(&'a Matrix, &'a [f64])>;
 
 fn boost(
+    params: &BoostParams,
+    obj: Obj,
+    x: &Matrix,
+    y: &[f64],
+    val: Validation<'_>,
+    rng: &mut Rng,
+    shared: Shared<'_>,
+) -> Result<Booster> {
+    let steps = Steps::new(params.n_rounds);
+    boost_in(&steps, params, obj, x, y, val, rng, shared)
+}
+
+/// [`boost`], each round a step of `steps`.
+#[allow(clippy::too_many_arguments)]
+fn boost_in(
+    steps: &Steps,
     params: &BoostParams,
     obj: Obj,
     x: &Matrix,
@@ -1821,6 +1839,7 @@ fn boost(
         }
     }
     for round in 0..params.n_rounds {
+        steps.agree(shared)?;
         if round == handed {
             let start = match &rounds {
                 Some(r) => r.scores(device.from)?,
@@ -1839,9 +1858,12 @@ fn boost(
                 params.n_rounds - round,
                 watch.is_some(),
                 &mut importance,
-                |later, trees| match &mut watch {
-                    Some(w) => w.stops(round + later, trees, false, obj, shared),
-                    None => Ok(false),
+                |later, trees| {
+                    steps.reach(round + later + 1)?;
+                    match &mut watch {
+                        Some(w) => w.stops(round + later, trees, false, obj, shared),
+                        None => Ok(false),
+                    }
                 },
             )?;
             let Some(mut grown) = grown else {
@@ -1850,7 +1872,7 @@ fn boost(
                     device: Device::Cpu,
                     ..params.clone()
                 };
-                return boost(&params, obj, x, y, given, rng, shared);
+                return boost_in(steps, &params, obj, x, y, given, rng, shared);
             };
             trees
                 .try_reserve(grown.len())
@@ -2122,6 +2144,7 @@ fn boost(
             .try_reserve(round_trees.len())
             .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
         trees.append(&mut round_trees);
+        steps.tell(round + 1);
         if stop {
             break;
         }

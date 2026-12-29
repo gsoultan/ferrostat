@@ -110,6 +110,20 @@ longer than XGBoost and LightGBM here, for the small models with which it choose
 its kind of trees, and its lines. The numbers that this choice goes by were set
 on these tables: expect a little less on others.
 
+`real.py forest` and `real_tables ... model=forest` grow 100 trees as each library
+does by default. Below, the errors are against scikit-learn's.
+
+| random forests | ferrostat | scikit-learn |
+| :--- | ---: | ---: |
+| amounts, 36 tables | **0.988** | 1 |
+| classes, 23 tables | **0.915** | 1 |
+| best on | **52** | 7 |
+| seconds | **67** | 228 |
+| processor seconds | **251** | 876 |
+
+On one table of amounts, 44056, ferrostat's forest errs a third more. What a
+forest chooses for itself was set on every other table.
+
 ### Pictures
 
 `pictures.py` trains one network, that of airbench94 (Jordan, 2024), with PyTorch
@@ -141,6 +155,17 @@ since its answers keep almost the precision of `f32`s: the same model file gives
 them on any processor. With `f32`s PyTorch takes 39 s to answer. Without matrix units ferrostat takes 462 s for the large
 network on this machine and 103 s for the small one.
 
+And on a MacBook Pro with an M5 Pro, on its processor, ferrostat with all cores and
+the others with the threads they choose: the share right, the seconds to train and
+the peak memory.
+
+| pictures, network | ferrostat | PyTorch | TensorFlow |
+| :--- | ---: | ---: | ---: |
+| CIFAR-10, large | **94.24%**, 232 s, 2.4 GB | 94.12%, 266 s, 4.6 GB | 94.00%, 391 s, 4.0 GB |
+| CIFAR-10, small | 91.19%, 44 s, 1.4 GB | 91.13%, 83 s, 3.6 GB | 90.97%, 89 s, 3.3 GB |
+| Fashion-MNIST, small | 94.26%, 51 s, 0.7 GB | 94.10%, 111 s, 1.5 GB | 93.97%, 62 s, 1.9 GB |
+| MNIST, small | 99.69%, 43 s, 0.7 GB | 99.73%, 112 s, 1.5 GB | 99.68%, 60 s, 1.9 GB |
+
 ### Classic classifiers
 
 `cargo run --release --example classify -- DIR`, `python classify.py DIR` and
@@ -156,8 +181,8 @@ unless said otherwise. mimir's linear SVM also fits probabilities.
 | logistic regression, three_classes | 0.17 s, 26.3% | 0.92 s, 26.3% | 0.30 s, 26.3% | 1.26 s, 26.3% |
 | naive Bayes, two_classes | 0.11 s, 17.6% | 0.31 s, 17.6% |  |  |
 | naive Bayes, three_classes | 0.08 s, 26.1% | 0.29 s, 26.1% |  |  |
-| random forest, 50 trees of depth 12, two_classes | 1.22 s, 7.2% | 68.15 s, 8.1% |  | 4.95 s, 8.2% |
-| random forest, 50 trees of depth 12, three_classes | 1.27 s, 14.0% | 66.61 s, 15.4% |  | 4.43 s, 15.7% |
+| random forest, 50 trees of depth 12, two_classes | 3.26 s, 5.2% | 68.15 s, 8.1% |  | 4.95 s, 8.2% |
+| random forest, 50 trees of depth 12, three_classes | 4.77 s, 10.8% | 66.61 s, 15.4% |  | 4.43 s, 15.7% |
 | linear SVM, two_classes | 0.21 s, 19.1% | 1.32 s, 19.1% |  | 19.48 s, 19.3% |
 | linear SVM, three_classes | 0.80 s, 26.5% | 4.63 s, 26.5% |  | 20.38 s, 30.6% |
 | kernel SVM, 20,000 rows, two_classes | 3.64 s, 9.6% | 18.09 s, 9.7% |  | 32.71 s, 9.6% |

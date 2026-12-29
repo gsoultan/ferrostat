@@ -133,6 +133,7 @@ pub mod tensor;
 pub mod text;
 pub mod train;
 pub mod vision;
+pub mod watch;
 
 pub use alternative::Alternative;
 pub use error::{Result, StatError};

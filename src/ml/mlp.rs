@@ -17,6 +17,7 @@ use crate::model::Model;
 use crate::nn::optim::schedule;
 use crate::random::Rng;
 use crate::tensor::gemm::{gemm, Mat};
+use crate::watch::Steps;
 use looma::prelude::*;
 use mim::Opcode;
 
@@ -995,7 +996,9 @@ fn train(
     if let Some(seed) = seeds.pop() {
         Rng::seed_from_u64(seed ^ stream(shared.rank())).shuffle(&mut order);
     }
+    let steps = Steps::new(networks.saturating_mul(epochs));
     let task = Task {
+        steps: &steps,
         order: &order,
         xs: &xs,
         target,
@@ -1058,6 +1061,8 @@ fn better(now: &[f64], then: &[f64], last: bool) -> bool {
 
 /// What all networks of a model train on, and how.
 struct Task<'a> {
+    /// The epochs of all networks.
+    steps: &'a Steps,
     /// The rows, those held back first.
     order: &'a [u32],
     xs: &'a [f32],
@@ -1134,14 +1139,15 @@ impl Task<'_> {
         }
     }
 
-    /// Trains `net` on `rows`, batch by batch, from step `at` of `steps`.
+    /// Trains `net` on `rows`, batch by batch, from step `at` of `steps`. The
+    /// members of a group stop together, those `alone` at any batch.
     fn learn(
         &self,
         net: &mut Dense,
         rows: &[u32],
         batch: &mut Batch,
-        at: usize,
-        steps: usize,
+        [at, steps]: [usize; 2],
+        alone: bool,
     ) -> Result<()> {
         let d = self.widths[0];
         for (k, rows) in rows.chunks(self.batch).enumerate() {
@@ -1150,6 +1156,9 @@ impl Task<'_> {
             net.grads(rows.len(), self.goal(rows, batch), fill)?;
             let rate = schedule::one_cycle(self.rate, steps, 0.3, at + k);
             net.step(rows.len(), rate, self.decay)?;
+            if alone {
+                self.steps.check()?;
+            }
         }
         Ok(())
     }
@@ -1201,11 +1210,12 @@ impl Task<'_> {
         for epoch in 1..=self.epochs {
             rng.shuffle(fit);
             let at = (epoch - 1) * each;
-            self.learn(&mut net, fit, &mut batch, at, self.epochs * each)?;
+            self.learn(&mut net, fit, &mut batch, [at, self.epochs * each], true)?;
             self.test(&mut net, held, part, &mut batch, &mut now)?;
             if !best.keep(&net, epoch, self.epochs, &now, &mut then) {
                 break;
             }
+            self.steps.add(1)?;
         }
         if best.kept == 0 {
             return Err(AWAY);
@@ -1266,6 +1276,7 @@ impl Task<'_> {
         let mut losses = try_vec(guests.len() * tests, 0.0)?;
         for epoch in 1..=self.epochs {
             for turn in 0..size {
+                self.steps.agree(shared)?;
                 guests
                     .par_iter_mut()
                     .zip(moving.par_chunks_mut(len))
@@ -1280,7 +1291,8 @@ impl Task<'_> {
                         let fit = &mut g.order[own..];
                         g.rng.shuffle(fit);
                         let at = (epoch - 1) * each + before;
-                        g.done = self.learn(&mut g.net, fit, &mut g.batch, at, self.epochs * each);
+                        let at = [at, self.epochs * each];
+                        g.done = self.learn(&mut g.net, fit, &mut g.batch, at, false);
                         g.net.save(moving);
                     });
                 for g in &mut guests {
@@ -1314,6 +1326,7 @@ impl Task<'_> {
             if !on {
                 break;
             }
+            self.steps.tell(epoch * guests.len());
         }
         if guests.iter().any(|g| g.best.kept == 0) {
             return Err(AWAY);

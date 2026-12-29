@@ -4,6 +4,7 @@ use super::bins::Bins;
 use super::category::{check_tree_predict, check_tree_rows, prepare, tag_widths, Category};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Tree};
 use super::packed::{self, Amounts, Classes, PackedGrower, Target};
+use super::tuned::{self, Grown, Truth};
 use super::walk::{each_leaf, with_block};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
@@ -11,6 +12,8 @@ use crate::ml::{
     argmax, check_finite, check_len, check_out, count_classes, par, try_vec, Predict, PredictProba,
 };
 use crate::random::Rng;
+use crate::watch::Steps;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // ---------------------------------------------------------------------------
@@ -131,10 +134,17 @@ impl Criterion for MseCrit {
 /// How many features a split considers, drawn afresh at every node.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum MaxFeatures {
-    /// Every feature (the default for trees and regression forests).
+    /// Every feature (the default for trees).
     #[default]
     All,
-    /// `⌈√d⌉` features (the default for classification forests).
+    /// What the rows that trees leave out say is best (the default for
+    /// forests). A forest of 32 trees or more grows its first eight with
+    /// every feature at a split, with 60% and with a third of them, as long as
+    /// fewer do better; one that tells classes starts from `⌈√d⌉` and tries
+    /// more. Smaller forests, those without a bootstrap and trees on their own
+    /// take the first of these.
+    Auto,
+    /// `⌈√d⌉` features.
     Sqrt,
     /// `⌈log₂ d⌉` features.
     Log2,
@@ -148,7 +158,7 @@ impl MaxFeatures {
     /// The number of features per node for `d` features; 0 means all.
     fn resolve(self, d: usize) -> Result<usize> {
         let k = match self {
-            Self::All => return Ok(0),
+            Self::All | Self::Auto => return Ok(0),
             Self::Sqrt => (d as f64).sqrt().ceil() as usize,
             Self::Log2 => (d as f64).log2().ceil() as usize,
             Self::Count(c) => {
@@ -182,6 +192,8 @@ struct TreeParams {
     max_features: MaxFeatures,
     max_bins: usize,
     cats: Vec<Category>,
+    /// How far a forest's leaves are shrunk; `None` for what is best.
+    shrinkage: Option<f64>,
 }
 
 impl TreeParams {
@@ -195,6 +207,7 @@ impl TreeParams {
             max_features,
             max_bins: 256,
             cats: Vec::new(),
+            shrinkage: None,
         }
     }
 
@@ -207,6 +220,11 @@ impl TreeParams {
         if !(self.min_impurity_decrease >= 0.0 && self.min_impurity_decrease.is_finite()) {
             return Err(StatError::InvalidParameter(
                 "min_impurity_decrease must be finite and >= 0",
+            ));
+        }
+        if (self.shrinkage).is_some_and(|s| !(s >= 0.0 && s.is_finite())) {
+            return Err(StatError::InvalidParameter(
+                "shrinkage must be finite and >= 0",
             ));
         }
         if self.max_leaves.is_some_and(|l| l < 2) {
@@ -284,64 +302,69 @@ macro_rules! tree_setters {
     };
 }
 
+macro_rules! forest_setters {
+    () => {
+        /// How strongly a leaf's answer is drawn towards those of the nodes
+        /// above it: from a node of `n` rows, the step to a child counts
+        /// `n / (n + strength)` (hierarchical shrinkage; Agarwal and others,
+        /// 2022). A leaf of one row then no longer answers as if that row were
+        /// all there is to know. At 0 it does, as in scikit-learn. By default
+        /// the best of 0, 1, 3, 10 and 30 for the rows that trees left out, or
+        /// 0 without a bootstrap.
+        pub fn shrinkage(mut self, strength: f64) -> Self {
+            self.params.shrinkage = Some(strength);
+            self
+        }
+    };
+}
+
 // ---------------------------------------------------------------------------
 // Growing one tree or a forest.
 
-/// A tree and its per-feature split gains.
-type GrownTree = (Tree, Vec<f64>);
-
-/// Grows `n_trees` trees in parallel. Tree `t` draws from
-/// `Rng::stream(key, t)`, so the forest does not depend on the thread
-/// count. Returns the trees and the mean of their normalized importances.
-fn grow_forest<C: Criterion>(
-    grower: &Grower<'_, C>,
-    features: &[u32],
-    cats: &[Category],
-    n_trees: usize,
-    bootstrap: bool,
+/// Grows the trees `which` in parallel with `one`, which may keep buffers
+/// from one tree to the next. Tree `t` draws from `Rng::stream(key, t)`, so
+/// the forest does not depend on the thread count. Trees that `count` are
+/// steps of the fit.
+fn grow_all<W>(
+    which: Range<usize>,
+    work: usize,
     key: u64,
-) -> Result<(Vec<Tree>, Vec<f64>)> {
-    let (n, d) = (grower.bins.n, grower.bins.d);
-    grow_all(n, d, cats, n_trees, key, |rng, work| {
-        grow_one(grower, features, bootstrap, rng, work)
-    })
+    steps: &Steps,
+    count: bool,
+    one: impl Fn(u64, Rng, &mut Option<W>, &Steps) -> Result<Grown> + Sync,
+) -> Result<Vec<Grown>> {
+    let mut slots: Vec<Option<Result<Grown>>> = Vec::new();
+    slots
+        .try_reserve_exact(which.len())
+        .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
+    slots.resize_with(which.len(), || None);
+    par::rows(&mut slots, 1, work.saturating_mul(16), |first, block| {
+        let mut work = None;
+        for (j, slot) in block.iter_mut().enumerate() {
+            let t = (which.start + first + j) as u64;
+            let tree = one(t, Rng::stream(key, t), &mut work, steps);
+            let on = steps.add(usize::from(count && tree.is_ok()));
+            *slot = Some(on.and(tree));
+        }
+    });
+    let grown = slots.into_iter();
+    grown
+        .map(|slot| slot.ok_or(StatError::InvalidParameter("tree not grown"))?)
+        .collect()
 }
 
-/// Grows `n_trees` trees in parallel with `one`, which may keep buffers
-/// from one tree to the next; see [`grow_forest`].
-fn grow_all<W>(
-    n: usize,
-    d: usize,
-    cats: &[Category],
-    n_trees: usize,
-    key: u64,
-    one: impl Fn(Rng, &mut Option<W>) -> Result<GrownTree> + Sync,
-) -> Result<(Vec<Tree>, Vec<f64>)> {
-    let mut slots: Vec<Option<Result<GrownTree>>> = Vec::new();
-    slots
-        .try_reserve_exact(n_trees)
-        .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
-    slots.resize_with(n_trees, || None);
-    par::rows(
-        &mut slots,
-        1,
-        n.saturating_mul(d).saturating_mul(16),
-        |first, block| {
-            let mut work = None;
-            for (j, slot) in block.iter_mut().enumerate() {
-                let t = (first + j) as u64;
-                *slot = Some(one(Rng::stream(key, t), &mut work));
-            }
-        },
-    );
-    let mut trees = Vec::with_capacity(n_trees);
+/// The trees and the mean of their normalized importances.
+fn finish(grown: Vec<Grown>, d: usize, cats: &[Category]) -> Result<(Vec<Tree>, Vec<f64>)> {
+    let mut trees = Vec::with_capacity(grown.len());
     let mut importance = try_vec(d, 0.0)?;
-    for slot in slots {
-        let (mut tree, imp) = slot.ok_or(StatError::InvalidParameter("tree not grown"))??;
+    for Grown {
+        mut tree, gains, ..
+    } in grown
+    {
         tag_widths(&mut tree, cats);
-        let total: f64 = imp.iter().sum();
+        let total: f64 = gains.iter().sum();
         if total > 0.0 {
-            for (a, v) in importance.iter_mut().zip(&imp) {
+            for (a, v) in importance.iter_mut().zip(&gains) {
                 *a += v / total;
             }
         }
@@ -351,9 +374,38 @@ fn grow_all<W>(
     Ok((trees, importance))
 }
 
+/// Grows a tree on all rows.
+fn grow_tree<C: Criterion>(
+    grower: &Grower<'_, C>,
+    features: &[u32],
+    cats: &[Category],
+    key: u64,
+) -> Result<(Tree, Vec<f64>)> {
+    let steps = Steps::new(1);
+    let mut rng = Rng::stream(key, 0);
+    steps.check()?;
+    let grown = grow_one(grower, features, None, &mut rng, &mut None)?;
+    steps.add(1)?;
+    let (mut trees, importance) = finish(vec![grown], grower.bins.d, cats)?;
+    let tree = trees.pop();
+    Ok((
+        tree.ok_or(StatError::InvalidParameter("tree not grown"))?,
+        importance,
+    ))
+}
+
 /// Forests of at least this many trees grow each from its own packed
 /// records; smaller ones share out the nodes of each tree instead.
 const PACKED_TREES: usize = 4;
+
+/// Trees grown to see how many features to look at at a split, and the least
+/// number of trees in a forest that is worth the while.
+const PILOTS: usize = 8;
+const WORTH: usize = 4 * PILOTS;
+
+/// The most rows that such a tree draws. What serves trees of so many serves
+/// those of more.
+const ENOUGH: usize = 1 << 16;
 
 /// What a forest is grown from, whatever its trees predict.
 struct Forest<'a> {
@@ -365,6 +417,7 @@ struct Forest<'a> {
     n_trees: usize,
     bootstrap: bool,
     key: u64,
+    truth: Truth<'a>,
 }
 
 impl Forest<'_> {
@@ -379,69 +432,138 @@ impl Forest<'_> {
             && self.params.max_leaves.is_none()
             && packed::fits::<T>(self.features.len(), self.bins.n);
         suits.then(|| {
-            let grower = PackedGrower {
-                bins: self.bins,
-                raw: self.raw,
-                crit,
-                target,
-                least: self.params.min_samples_leaf as f64,
-                config: self.config,
-                features: self.features,
-            };
-            let (n, d, cats) = (self.bins.n, self.bins.d, &self.params.cats);
-            grow_all(
-                n,
-                d,
-                cats,
-                self.n_trees,
-                self.key,
-                |mut rng, _: &mut Option<()>| grower.grow(self.bootstrap, &mut rng),
-            )
+            self.grow(|config, (t, draws), rng, _: &mut Option<()>, steps| {
+                let grower = PackedGrower {
+                    bins: self.bins,
+                    raw: self.raw,
+                    crit,
+                    target,
+                    least: self.params.min_samples_leaf as f64,
+                    config: *config,
+                    features: self.features,
+                };
+                grower.grow(self.bootstrap.then_some((t, draws)), rng, steps)
+            })
         })
     }
 
     /// Grows the forest from the rows' statistics.
     fn general<C: Criterion>(&self, crit: &C, stats: &[f64]) -> Result<(Vec<Tree>, Vec<f64>)> {
-        let grower = Grower {
-            bins: self.bins,
-            stats,
-            crit,
-            raw: Some(self.raw),
-            config: self.config,
-            shared: super::group::Shared(None),
+        self.grow(|config, drawn, rng, work, steps| {
+            steps.check()?;
+            let grower = Grower {
+                bins: self.bins,
+                stats,
+                crit,
+                raw: Some(self.raw),
+                config: *config,
+                shared: super::group::Shared(None),
+            };
+            let drawn = self.bootstrap.then_some(drawn);
+            grow_one(&grower, self.features, drawn, rng, work)
+        })
+    }
+
+    /// Grows the forest with `one`, which grows its `t`th tree from so many
+    /// draws.
+    fn grow<W>(
+        &self,
+        one: impl Fn(&GrowConfig, (u64, usize), &mut Rng, &mut Option<W>, &Steps) -> Result<Grown>
+            + Sync,
+    ) -> Result<(Vec<Tree>, Vec<f64>)> {
+        let (n, d) = (self.bins.n, self.bins.d);
+        let steps = Steps::new(self.n_trees);
+        let some = |config: GrowConfig, which: Range<usize>, draws: usize, count: bool| {
+            let one = |t, mut rng, work: &mut Option<W>, steps: &Steps| {
+                one(&config, (t, draws), &mut rng, work, steps)
+            };
+            let work = draws.saturating_mul(d);
+            grow_all(which, work, self.key, &steps, count, one)
         };
-        grow_forest(
-            &grower,
-            self.features,
-            &self.params.cats,
-            self.n_trees,
-            self.bootstrap,
-            self.key,
-        )
+        let mut config = self.config;
+        let mut sizes = self.sizes().into_iter();
+        config.node_features = sizes.next().unwrap_or(config.node_features);
+        let mut grown = Vec::new();
+        if sizes.len() > 0 {
+            let draws = n.min(ENOUGH);
+            // Trees like the forest's are its first.
+            let count = draws == n;
+            let judge = |g: &[Grown]| tuned::promise(g, self.truth, n, self.n_trees);
+            grown = some(config, 0..PILOTS, draws, count)?;
+            let mut error = judge(&grown)?;
+            for node_features in sizes {
+                let next = GrowConfig {
+                    node_features,
+                    ..config
+                };
+                let others = some(next, 0..PILOTS, draws, false)?;
+                let other = judge(&others)?;
+                // Not when neither can be told, nor when both are infinite.
+                if other.partial_cmp(&error) != Some(std::cmp::Ordering::Less) {
+                    break;
+                }
+                (config, grown, error) = (next, others, other);
+            }
+            if !count {
+                grown.clear();
+            }
+        }
+        grown.extend(some(config, grown.len()..self.n_trees, n, true)?);
+        tuned::shrink(&mut grown, self.truth, n, self.params.shrinkage)?;
+        finish(grown, d, &self.params.cats)
+    }
+
+    /// The numbers of features to look at at a split, in the order to try
+    /// them.
+    fn sizes(&self) -> Vec<usize> {
+        let d = self.features.len();
+        if self.params.max_features != MaxFeatures::Auto {
+            return Vec::new();
+        }
+        let part = |f: f64| ((f * d as f64).ceil() as usize).clamp(1, d);
+        let mut sizes = match self.truth {
+            Truth::Amounts(_) => vec![d, part(0.6), part(1.0 / 3.0)],
+            Truth::Classes(..) => vec![
+                ((d as f64).sqrt().ceil() as usize).clamp(1, d),
+                part(1.0 / 3.0),
+                part(0.6),
+            ],
+        };
+        match self.truth {
+            Truth::Amounts(_) => sizes.dedup_by(|b, a| b >= a),
+            Truth::Classes(..) => sizes.dedup_by(|b, a| b <= a),
+        }
+        if !self.bootstrap || self.n_trees < WORTH {
+            sizes.truncate(1);
+        }
+        sizes
     }
 }
 
+/// Grows a tree on all rows, or as the `drawn`th of a forest on so many draws
+/// of them.
 fn grow_one<C: Criterion>(
     grower: &Grower<'_, C>,
     features: &[u32],
-    bootstrap: bool,
-    mut rng: Rng,
+    drawn: Option<(u64, usize)>,
+    rng: &mut Rng,
     work: &mut Option<GrowWork>,
-) -> Result<(Tree, Vec<f64>)> {
+) -> Result<Grown> {
     let (n, d) = (grower.bins.n, grower.bins.d);
     let w = match work {
         Some(w) => w,
         None => work.insert(GrowWork::new(n, d)?),
     };
-    let rows = if bootstrap {
-        // n draws with replacement, listed in row order (duplicates
+    let mut out = Vec::new();
+    let rows = if let Some((t, draws)) = drawn {
+        // Drawn with replacement, and listed in row order (duplicates
         // repeated) so histogram passes read the codes sequentially.
         let mut counts = try_vec(n, 0u32)?;
-        for _ in 0..n {
+        for _ in 0..draws {
             let i = rng.below(n as u64)? as usize;
             counts[i] += 1;
         }
-        let mut rows = try_vec(n, 0u32)?;
+        let mut rows = try_vec(draws, 0u32)?;
         let mut k = 0;
         for (i, &c) in counts.iter().enumerate() {
             for _ in 0..c {
@@ -449,13 +571,23 @@ fn grow_one<C: Criterion>(
                 k += 1;
             }
         }
+        out = tuned::left_out(&counts, t);
         rows
     } else {
         (0..n as u32).collect()
     };
-    let mut importance = try_vec(d, 0.0)?;
-    let grown = grower.grow(&rows, features, &mut rng, &mut importance, w)?;
-    Ok((grown.tree, importance))
+    let mut gains = try_vec(d, 0.0)?;
+    let grown = grower.grow(&rows, features, rng, &mut gains, w)?;
+    let sizes = grown.leaf_rows.iter().map(|&(a, b)| (b - a) as f32);
+    Ok(Grown {
+        sizes: sizes.collect(),
+        away: match grower.raw {
+            Some(x) => tuned::leaves(&grown.tree, x, out),
+            None => Vec::new(),
+        },
+        tree: grown.tree,
+        gains,
+    })
 }
 
 fn normalize(v: &mut [f64]) {
@@ -731,17 +863,7 @@ impl DecisionTreeClassifier {
             config,
             shared: super::group::Shared(None),
         };
-        let (mut trees, importances) = grow_forest(
-            &grower,
-            &prep.features,
-            &self.params.cats,
-            1,
-            false,
-            self.seed,
-        )?;
-        let tree = trees
-            .pop()
-            .ok_or(StatError::InvalidParameter("tree not grown"))?;
+        let (tree, importances) = grow_tree(&grower, &prep.features, &self.params.cats, self.seed)?;
         Ok(FittedDecisionTreeClassifier {
             tree: [tree],
             n_classes: k,
@@ -838,17 +960,7 @@ impl DecisionTreeRegressor {
             config,
             shared: super::group::Shared(None),
         };
-        let (mut trees, importances) = grow_forest(
-            &grower,
-            &prep.features,
-            &self.params.cats,
-            1,
-            false,
-            self.seed,
-        )?;
-        let tree = trees
-            .pop()
-            .ok_or(StatError::InvalidParameter("tree not grown"))?;
+        let (tree, importances) = grow_tree(&grower, &prep.features, &self.params.cats, self.seed)?;
         Ok(FittedDecisionTreeRegressor {
             tree: [tree],
             n_features: d,
@@ -919,7 +1031,7 @@ impl RandomForestClassifier {
     /// `n_trees` Gini trees on bootstrap samples, `√d` features per split.
     pub const fn new(n_trees: usize) -> Self {
         Self {
-            params: TreeParams::new(MaxFeatures::Sqrt),
+            params: TreeParams::new(MaxFeatures::Auto),
             criterion: ClassCriterion::Gini,
             n_trees,
             bootstrap: true,
@@ -927,6 +1039,7 @@ impl RandomForestClassifier {
     }
 
     tree_setters!();
+    forest_setters!();
 
     /// The impurity measure.
     pub fn criterion(mut self, c: ClassCriterion) -> Self {
@@ -971,6 +1084,7 @@ impl RandomForestClassifier {
             n_trees: self.n_trees,
             bootstrap: self.bootstrap,
             key: rng.next_u64(),
+            truth: Truth::Classes(y, k),
         };
         let entropy = self.criterion == ClassCriterion::Entropy;
         let packed = match k {
@@ -1041,13 +1155,14 @@ impl RandomForestRegressor {
     /// `n_trees` squared-error trees on bootstrap samples.
     pub const fn new(n_trees: usize) -> Self {
         Self {
-            params: TreeParams::new(MaxFeatures::All),
+            params: TreeParams::new(MaxFeatures::Auto),
             n_trees,
             bootstrap: true,
         }
     }
 
     tree_setters!();
+    forest_setters!();
 
     /// Whether each tree grows on a bootstrap sample (default `true`).
     pub fn bootstrap(mut self, on: bool) -> Self {
@@ -1079,6 +1194,7 @@ impl RandomForestRegressor {
             n_trees: self.n_trees,
             bootstrap: self.bootstrap,
             key: rng.next_u64(),
+            truth: Truth::Amounts(y),
         };
         let (trees, importances) = match forest.packed(&crit, &Amounts { y, mean }) {
             Some(grown) => grown?,
@@ -1204,11 +1320,11 @@ mod tests {
                 shared: crate::ml::tree::group::Shared(None),
             };
             let features: Vec<u32> = (0..d as u32).collect();
-            grow_forest(&grower, &features, &[], 1, false, 1).unwrap().0
+            grow_tree(&grower, &features, &[], 1).unwrap().0
         };
         let full = grow(super::super::grow::HIST_BUDGET);
         let tight = grow(1);
-        assert!(full[0].nodes.len() > 1000);
+        assert!(full.nodes.len() > 1000);
         assert_eq!(full, tight);
     }
 }

@@ -12,6 +12,7 @@ use crate::linalg::Matrix;
 use crate::ml::saved::{self, Builder, Describe, Restore, Scaling, Tables, DAMAGED, OTHER, V};
 use crate::model::Model;
 use crate::random::Rng;
+use crate::watch::{Here, Steps};
 use looma::prelude::*;
 use mim::Opcode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -326,7 +327,11 @@ impl<T: Cached> Smo<'_, '_, T> {
         }
         let mut iterations = 0;
         let mut converged = false;
+        let here = Here::now();
         while iterations < max_iter {
+            if iterations % 64 == 0 {
+                here.check()?;
+            }
             let Some((i, j)) = self.pair(first, tol)? else {
                 converged = true;
                 break;
@@ -830,6 +835,7 @@ impl Svc {
         let (mut prob_a, mut prob_b) = (Vec::new(), Vec::new());
         let mut iterations = 0;
         let mut converged = true;
+        let steps = Steps::new(k * (k - 1) / 2);
         for a in 0..k {
             for b in a + 1..k {
                 let rows: Vec<u32> = by_class[a].iter().chain(&by_class[b]).copied().collect();
@@ -873,6 +879,7 @@ impl Svc {
                         coef[row * (k - 1) + col] = sign * al;
                     }
                 }
+                steps.add(1)?;
             }
         }
         // Gather the support vectors, grouped by class.
@@ -1372,6 +1379,7 @@ impl Svr {
                 }
             })
             .collect();
+        let steps = Steps::new(1);
         let r = smo(
             x,
             &rows,
@@ -1385,6 +1393,7 @@ impl Svr {
             self.params.tol,
             self.params.max_iter(l),
         )?;
+        steps.add(1)?;
         let mut support = Vec::new();
         let mut coef = Vec::new();
         for i in 0..n {
@@ -1652,7 +1661,9 @@ impl LinearSvc {
         };
         let problems = if k == 2 { 1 } else { k };
         let key = rng.next_u64();
+        let steps = Steps::new(problems);
         let job = Linear {
+            here: steps.inside(),
             x,
             y,
             bias,
@@ -1671,6 +1682,7 @@ impl LinearSvc {
             let mut work = PrimalWork::new(n, m)?;
             for p in 0..problems {
                 let (it, done) = job.primal(p, &mut work, &mut w)?;
+                steps.tell(p + 1);
                 epochs += it;
                 converged &= done;
                 coef.row_mut(p).copy_from_slice(&w[..d]);
@@ -1696,10 +1708,13 @@ impl LinearSvc {
                 let mut p = j;
                 while p < problems {
                     let (it, done) = job.dual(p, loss, qd, work, Rng::stream(key, p as u64));
+                    // Told to stop, the rest end at once too.
+                    let _ = steps.add(1);
                     work.results.push((p, it, done, work.w.clone()));
                     p += workers;
                 }
             });
+            job.here.check()?;
             for work in &slots {
                 for (p, it, done, w) in &work.results {
                     epochs += it;
@@ -1726,6 +1741,7 @@ const PRIMAL_MAX_FEATURES: usize = 512;
 
 /// One linear SVM training set.
 struct Linear<'a> {
+    here: Here,
     x: &'a Matrix,
     y: &'a [usize],
     bias: f64,
@@ -1834,6 +1850,9 @@ impl Linear<'_> {
         let mut active = n;
         let (mut pg_max_old, mut pg_min_old) = (f64::INFINITY, f64::NEG_INFINITY);
         for epoch in 1..=self.max_iter {
+            if self.here.check().is_err() {
+                break;
+            }
             rng.shuffle(&mut order[..active]);
             let (mut pg_max, mut pg_min) = (f64::NEG_INFINITY, f64::INFINITY);
             let mut s = 0;
@@ -1930,6 +1949,7 @@ impl Linear<'_> {
         let two_c = 2.0 * self.c;
         let mut g0 = 0.0;
         for iter in 0..=self.max_iter {
+            self.here.check()?;
             // Gradient and Hessian of the active rows, in fixed blocks.
             let o = &work.o;
             par::blocks(&mut states, n, m * m / 2 + m, |range, acc| {

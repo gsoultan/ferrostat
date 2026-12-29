@@ -1,11 +1,16 @@
-"""Boosted trees on 59 real tables: those of OpenML's tabular benchmark
-(Grinsztajn et al., 2022; suites 334 to 337).
+"""Boosted trees, random forests and networks on 59 real tables: those of
+OpenML's tabular benchmark (Grinsztajn et al., 2022; suites 334 to 337).
 
-    pip install numpy xgboost lightgbm catboost
+    pip install numpy xgboost lightgbm catboost scikit-learn torch
     python real.py make DIR                      # downloads about 1 GB
     python real.py run DIR LIBRARY ... > a.txt   # xgboost, lightgbm, catboost
     cargo run --release --example real_tables -- DIR > b.txt
     python real.py compare a.txt b.txt ...
+
+    python real.py run DIR forest > c.txt        # scikit-learn's
+    cargo run --release --example real_tables -- DIR model=forest > d.txt
+    python real.py run DIR pytorch pytorch_ranks > e.txt
+    cargo run --release --example real_tables -- DIR model=networks > f.txt
 
 The rows are shuffled once: 60% to train (50,000 at most), 20% to tell when to
 stop (20,000 at most) and up to 50,000 of the rest to measure. Every library
@@ -14,6 +19,14 @@ don't help; all else is as each library has it. A line is the table, amounts or
 classes, the library, the error (root mean squared, or log loss), the seconds
 and the processor seconds of the fit and its answers, and the trees kept.
 `ROUNDS`, `RATE` and `PATIENCE` in the environment change the settings.
+
+Forests have 100 trees and are otherwise as they come; they and networks learn
+from the rows to stop by too. PyTorch's network has three layers of 256 units
+with SiLU between them, trained by AdamW for 30 passes at a rate that rises to
+0.002 and falls again; of a tenth of the rows, held back, it keeps the best pass.
+Its inputs are scaled to mean 0 and variance 1 or, for `pytorch_ranks`, turned
+into normal ones by their ranks, and categories are columns of ones and zeros.
+Small batches are fastest on one thread: set `OMP_NUM_THREADS=1`.
 """
 
 import csv
@@ -132,6 +145,70 @@ def catboost(x, y, categories, a, b, two):
     return m.predict_proba(test)[:, 1] if two else m.predict(test), m.tree_count_
 
 
+def forest(x, y, categories, a, b, two):
+    from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+
+    kind = RandomForestClassifier if two else RandomForestRegressor
+    m = kind(100, n_jobs=-1, random_state=1).fit(x[:b], y[:b])
+    return m.predict_proba(x[b:])[:, 1] if two else m.predict(x[b:]), 100
+
+
+def pytorch(x, y, categories, a, b, two, ranks=False):
+    import torch
+    from torch import nn
+
+    columns = []
+    for j in range(x.shape[1]):
+        k = int(x[:, j].max()) + 1
+        if categories[j] and 3 <= k <= 100:
+            columns.append((x[:, j].astype(int)[:, None] == np.arange(k)).astype(float))
+        else:
+            columns.append(x[:, j : j + 1])
+    x = np.concatenate(columns, 1)
+    if ranks:
+        from sklearn.preprocessing import QuantileTransformer
+
+        q = QuantileTransformer(output_distribution="normal", subsample=10**9, random_state=0)
+        x = np.concatenate([q.fit_transform(x[:b]), q.transform(x[b:])])
+    else:
+        spread = x[:b].std(0)
+        x = (x - x[:b].mean(0)) / np.where(spread > 0, spread, 1)
+    x, t = torch.from_numpy(x.astype(np.float32)), torch.from_numpy(y[:b].astype(np.float32))
+    mean, std = (0.0, 1.0) if two else (t.mean(), t.std())
+    t = (t - mean) / std
+    torch.manual_seed(1)
+    held, rows = torch.randperm(b).split([b // 10, b - b // 10])
+    layers, width = [], x.shape[1]
+    for _ in range(3):
+        layers += [nn.Linear(width, 256), nn.SiLU()]
+        width = 256
+    net = nn.Sequential(*layers, nn.Linear(width, 1))
+    loss = nn.BCEWithLogitsLoss() if two else nn.MSELoss()
+    batch, passes = 256 if len(rows) >= 10_000 else 64, 30
+    move = torch.optim.AdamW(net.parameters(), weight_decay=1e-2)
+    steps = passes * -(-len(rows) // batch)
+    rate = torch.optim.lr_scheduler.OneCycleLR(move, 2e-3, total_steps=steps)
+    best, kept = math.inf, None
+    for _ in range(passes):
+        for i in rows[torch.randperm(len(rows))].split(batch):
+            move.zero_grad()
+            loss(net(x[i])[:, 0], t[i]).backward()
+            move.step()
+            rate.step()
+        with torch.no_grad():
+            now = loss(net(x[held])[:, 0], t[held]).item()
+        if now < best:
+            best, kept = now, {k: v.clone() for k, v in net.state_dict().items()}
+    net.load_state_dict(kept)
+    with torch.no_grad():
+        p = net(x[b:])[:, 0].double()
+    return (p.sigmoid() if two else p * std + mean).numpy(), passes
+
+
+def pytorch_ranks(*table):
+    return pytorch(*table, ranks=True)
+
+
 def run(folder, libraries):
     for name in sorted(f for f in os.listdir(folder) if f.endswith(".bin")):
         x, y, categories, a, b, two = read(f"{folder}/{name}")
@@ -166,7 +243,7 @@ def compare(files):
         ]
         best = sum(r[t][0] == min(o[t][0] for o in runs.values()) for t in tables)
         cpu = sum(r[t][1] for t in tables)
-        print(f"{library:10} amounts {shares[0]:.3f}  classes {shares[1]:.3f}  best on {best}  {cpu:.0f} s of processor time")
+        print(f"{library:18} amounts {shares[0]:.3f}  classes {shares[1]:.3f}  best on {best}  {cpu:.0f} s of processor time")
 
 
 if __name__ == "__main__":

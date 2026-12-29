@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased: networks for pictures learn on a GPU
+
+- `ConvClassifier::device` trains on the GPU of a Mac, or one of NVIDIA or AMD.
+  A whole step runs there, from moving the pictures about to moving the weights;
+  the processor only says which pictures come next. Its convolutions are products
+  of matrices at the 36 points of Winograd's F(4 × 4, 3 × 3), which the vendors'
+  libraries compute, on a Mac with numbers of 16 bits. The points lie at 0, ±√½,
+  ±√2 and infinity: rounding costs half as much there as at the usual ones.
+- After three steps every weight is within a part in 10,000 of the processor's
+  where a GPU computes with `f32`s.
+
+## Unreleased: forests that set themselves, and fits that can be watched
+
+- Random forests choose by the rows that their trees left out how many features
+  a split looks at (`MaxFeatures::Auto`, the new default) and how far the leaves
+  are drawn towards the nodes above them (`shrinkage`, hierarchical shrinkage).
+  `max_features(MaxFeatures::All)`, or `Sqrt` for classes, and `shrinkage(0.0)`
+  give the forests there were.
+- Below 4,096 rows a node's values get bins of their own where the table's are too
+  coarse for them, so that splits far down are nearly as fine as those of exact
+  trees. Features that can't split a node no longer count towards those it looks
+  at. Tables of 116 to about 500 columns grow from packed rows as narrower ones
+  do, five to ten times as fast.
+- On the 59 real tables 100 trees err less than before on 53, by 3.9% on average
+  for amounts and 5.6% of the log loss for classes (4.0% and 4.4% on the 29 by
+  which nothing was set). That is 1.2% and 8.5% less than scikit-learn's forests,
+  which take 228 s for all of them in place of 67 s.
+- With 1,000,000 rows of `two_classes` 50 trees of depth 12 are wrong about 5.2%
+  in place of 7.2% and take 3.3 s in place of 1.2 s, for the trees that settle
+  the rest; scikit-learn's take 68 s and are wrong about 8.1%.
+- `ferrostat::watch::with(watcher, || model.fit(..))` tells a `Watcher` how far a
+  fit is, and ends it with `StatError::Stopped` when the watcher says so: boosted
+  trees, forests, networks for tables and pictures, support vector machines,
+  AutoML, ALS, fitted Q iteration and forecasters. It changes no result, and the
+  members of a group stop together.
+
 ## Unreleased: networks for pictures
 
 - `ConvClassifier` learns what is on a picture: the network of airbench94

@@ -15,7 +15,9 @@
 //! subtracting the smaller child's from the parent's, so each level costs
 //! one pass over half the rows. Histograms are built and searched in
 //! parallel across features, and forests grow their trees in parallel, each
-//! from its own packed rows (see `packed`).
+//! from its own packed rows, whose values get finer bins as nodes get smaller
+//! (see `packed`). The rows that a forest's trees leave out tell how many
+//! features a split should look at and how far to trust a leaf (see `tuned`).
 //!
 //! Fitted trees predict from raw rows (`value ≤ threshold` goes left), in
 //! parallel over rows, and the `*_into` forms never allocate. Results are
@@ -36,6 +38,7 @@ mod quant;
 mod sampled;
 mod saved;
 pub(crate) mod simd;
+mod tuned;
 mod walk;
 mod xgboost;
 

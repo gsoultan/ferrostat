@@ -30,6 +30,7 @@ use crate::ml::{
     RandomForestClassifier, RandomForestRegressor, Svc, Svr, Weights,
 };
 use crate::random::Rng;
+use crate::watch::Steps;
 use std::time::{Duration, Instant};
 
 /// Most rows support vector machines are tried on (a kernel machine's
@@ -392,6 +393,7 @@ impl AutoMl {
         }
         let start = Instant::now();
         let mut trials = Vec::with_capacity(cands.len());
+        let steps = Steps::new(cands.len() + 1);
         for (i, cand) in cands.into_iter().enumerate() {
             if let Some(b) = self.budget {
                 if i > 0 && start.elapsed() > b {
@@ -415,8 +417,10 @@ impl AutoMl {
                         trial.oof = Some(oof);
                     }
                 }
+                Err(StatError::Stopped) => return Err(StatError::Stopped),
                 Err(e) => trial.error = Some(e),
             }
+            steps.add(1)?;
             trial.millis = t0.elapsed().as_millis();
             trials.push(trial);
         }
@@ -439,6 +443,7 @@ impl AutoMl {
         if self.stack > 1 {
             self.blend(x, target, &mut result)?;
         }
+        steps.tell(usize::MAX);
         result.winner.oof = None;
         for t in &mut result.trials {
             t.oof = None;

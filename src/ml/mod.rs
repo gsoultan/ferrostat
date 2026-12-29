@@ -105,6 +105,7 @@ pub use svm::{
 };
 pub use table::{Answers, TableModel};
 pub use tcp::TcpGroup;
+pub(crate) use tree::Shared;
 pub use tree::{
     load_xgboost, xgboost_params, Category, ClassCriterion, DecisionTreeClassifier,
     DecisionTreeRegressor, FittedDecisionTreeClassifier, FittedDecisionTreeRegressor,
