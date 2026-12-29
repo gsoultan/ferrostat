@@ -40,6 +40,14 @@ const FEW: u8 = 8;
 const FAR: f64 = 2.0;
 /// The most steps that a feature's line is tried against.
 const STEPS: usize = 32;
+/// Differences between a feature's values, as a share of how far all are apart
+/// and of the values themselves, that are rounding: the sine of half a turn is
+/// 1e-16 rather than 0. A line that told such values apart would be of a slope
+/// of 1e16, and what is left of it anywhere else a wild answer.
+const ROUND: [f64; 2] = [1e-9, 1e-12];
+/// What the features before it leave of a feature's variance, at least, for
+/// them not to say the same.
+const OWN: f64 = 1e-6;
 /// Rows taken together when the line over all rows is fitted.
 const CHUNK: usize = 1024;
 
@@ -152,6 +160,8 @@ pub(super) struct Liner<'a> {
     at: Values<'a>,
     /// Each feature's least and largest value.
     ends: Vec<[f64; 2]>,
+    /// The variance of each that is but rounding.
+    least: Vec<f64>,
     /// Every row's leaf in the last tree, if it has at most 256, and if it
     /// has more.
     leaves: Vec<u8>,
@@ -457,8 +467,9 @@ impl Sums {
 
     /// The least squares' solution with a penalty of `lambda` on the value
     /// and on each slope, for features in units of their spread: the value
-    /// at the features' means, and the slopes and means.
-    fn solve(&self, m: usize, lambda: f64) -> Option<([f64; D], [f64; D])> {
+    /// at the features' means, and the slopes and means. A feature of no more
+    /// variance than its `least` counts as one that does not vary.
+    fn solve(&self, m: usize, lambda: f64, least: &[f64; D]) -> Option<([f64; D], [f64; D])> {
         let weight = self.square[0][0];
         if !(weight + lambda > 0.0) {
             return None;
@@ -491,7 +502,8 @@ impl Sums {
                 a[i][j] = if used[j] { v / a[j][j] } else { 0.0 };
             }
             let left = own - a[i][1..i].iter().map(|v| v * v).sum::<f64>();
-            used[i] = left > 1e-6 * own && own > 1e-12 * self.square[i][i];
+            let least = (1e-12 * self.square[i][i]).max(least[i] * weight);
+            used[i] = left > OWN * own && own > least;
             if used[i] {
                 a[i][i] = (left + own * lambda / weight).sqrt();
                 let v = b[i] - (1..i).map(|c| a[i][c] * w[c]).sum::<f64>();
@@ -826,6 +838,9 @@ impl<'a> Liner<'a> {
                 }
             }
         }
+        let least = (ends.iter().zip(&mids))
+            .map(|([lo, hi], mid)| (ROUND[0] * (hi - lo) + ROUND[1] * mid.abs()).powi(2))
+            .collect();
         Ok(Self {
             at: Values {
                 x,
@@ -837,6 +852,7 @@ impl<'a> Liner<'a> {
                 exact,
             },
             ends,
+            least,
             leaves: try_vec(n, 0u8)?,
             many: Vec::new(),
             sums: Vec::new(),
@@ -868,7 +884,7 @@ impl<'a> Liner<'a> {
         }
         let rows = full[m * m];
         // 1 and the features left. Those whose slope may be noise go, twice.
-        let mut idx: Vec<usize> = (0..m - 1).filter(|&i| full[i * m + i] > 0.0).collect();
+        let mut idx = self.apart(&full, m, &on)?;
         let mut w = Vec::new();
         for last in [false, false, true] {
             let k = idx.len();
@@ -943,6 +959,30 @@ impl<'a> Liner<'a> {
             });
         }
         Ok(line)
+    }
+
+    /// 1 and the features `on` that vary and don't just say what those before
+    /// them do, by their place in the `m` columns whose products are `full`.
+    fn apart(&self, full: &[f64], m: usize, on: &[usize]) -> Result<Vec<usize>> {
+        let mut idx: Vec<usize> = Vec::with_capacity(m - 1);
+        // Cholesky's method, over those kept so far.
+        let mut c = try_vec(m * m, 0.0)?;
+        for i in 0..m - 1 {
+            let own = full[i * m + i];
+            let least = i.checked_sub(1).map_or(0.0, |q| self.least[on[q]]);
+            let (above, row) = c.split_at_mut(idx.len() * m);
+            for (k, &j) in idx.iter().enumerate() {
+                let to = &above[k * m..=k * m + k];
+                let v: f64 = row.iter().zip(&to[..k]).map(|(a, b)| a * b).sum();
+                row[k] = (full[i * m + j] - v) / to[k];
+            }
+            let left = own - row[..idx.len()].iter().map(|v| v * v).sum::<f64>();
+            if own > least * full[0] && left > OWN * own {
+                row[idx.len()] = left.sqrt();
+                idx.push(i);
+            }
+        }
+        Ok(idx)
     }
 
     /// The features that a line over all rows may take: amounts along which
@@ -1163,13 +1203,15 @@ impl<'a> Liner<'a> {
         };
         lines.starts.push(0);
         for (l, ((path, m), s)) in paths.iter().zip(all).enumerate() {
+            let mut least = [0.0; D];
             for (q, &f) in path[..*m].iter().enumerate() {
                 let across = s.hi[q].saturating_sub(s.lo[q]);
                 if self.logs && across < FEW && !self.at.exact[f as usize] {
                     s.leave_out(q + 1);
                 }
+                least[q + 1] = self.least[f as usize];
             }
-            if let Some((w, mean)) = s.solve(m + 1, lambda) {
+            if let Some((w, mean)) = s.solve(m + 1, lambda, &least) {
                 // The furthest from 0 that the line may be in the leaf's bins.
                 let mut far = w[0].abs();
                 for (q, &f) in path[..*m].iter().enumerate() {

@@ -1817,6 +1817,40 @@ fn linear_leaves_take_hard_tables() {
 }
 
 #[test]
+fn linear_leaves_see_no_lines_in_rounding() {
+    // Quarters as the sine and cosine of a turn, where that of half a turn is
+    // 1e-16, not 0. A line that told the first and third quarter apart by it
+    // would be wild in the second, of which there are rows for small values of
+    // the last column only.
+    let quarter = |t: usize| {
+        let a = 2.0 * std::f64::consts::PI * t as f64 / 4.0;
+        (a.sin(), a.cos())
+    };
+    let truth = |sin: f64, cos: f64, v: f64| 1.0 + v + 0.3 * sin + 0.2 * cos;
+    for seed in 0..10 {
+        let mut r = Rng::seed_from_u64(seed);
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        for t in 0..200 {
+            let (sin, cos) = quarter(t % 4);
+            let v = r.next_f64() * if t % 4 == 1 { 0.4 } else { 1.0 };
+            x.extend([sin, cos, v]);
+            y.push(truth(sin, cos, v) + 0.05 * r.standard_normal());
+        }
+        let x = Matrix::from_vec(200, 3, x).unwrap();
+        let m = GradientBoostingRegressor::new(100)
+            .linear_leaves(true)
+            .fit(&x, &y, &mut Rng::seed_from_u64(seed))
+            .unwrap();
+        for t in 0..400 {
+            let ((sin, cos), v) = (quarter(t % 4), r.next_f64());
+            let p = m.predict_one(&[sin, cos, v]).unwrap();
+            let off = (p - truth(sin, cos, v)).abs();
+            assert!(off < 1.0, "seed {seed}: {off} off");
+        }
+    }
+}
+
+#[test]
 fn steps_that_leave_one_class_far_behind_are_kept_short() {
     // One row in 200 or so is of the second class, nearly all where the
     // first column is large.
