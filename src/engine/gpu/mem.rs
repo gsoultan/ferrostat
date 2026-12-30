@@ -4,9 +4,12 @@
 //! and are checked against the sizes it was asked for.
 #![allow(unsafe_code)]
 
+use super::dialect::GROUP;
 use super::Driver;
 use crate::error::{Result, StatError};
 use crate::map::bytes_of;
+use crate::ml::try_vec;
+use looma::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -88,7 +91,7 @@ impl Mem {
         if n > 0 {
             let v = self.host.get().and_then(|v| v.get(..n)).ok_or(SHORT)?;
             // SAFETY: `ptr` has room for the `words ≥ n` words of `host`.
-            unsafe { self.dev.upload(self.ptr, bytes_of(v))? };
+            unsafe { self.dev.upload(self.ptr, 0, bytes_of(v))? };
         }
         Ok(self.ptr)
     }
@@ -108,6 +111,20 @@ impl Mem {
         Ok(self.written())
     }
 
+    /// Reads the first elements into `to`, once the kernels queued so far have
+    /// run, and keeps no copy.
+    pub(super) fn peek(&self, to: &mut [f32]) -> Result<()> {
+        if to.len() > self.words {
+            return Err(SHORT);
+        }
+        let ptr = self.device()?;
+        if to.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `ptr` has room for `words` words, no fewer than `to`.
+        unsafe { self.dev.download(to, ptr) }
+    }
+
     /// The first word, which kernels may have written, and clears it.
     pub(super) fn look(&self) -> Result<u32> {
         let mut w = [0.0f32];
@@ -115,7 +132,7 @@ impl Mem {
         unsafe {
             self.dev.download(&mut w, self.ptr)?;
             if w[0].to_bits() != 0 {
-                self.dev.upload(self.ptr, &[0; 4])?;
+                self.dev.upload(self.ptr, 0, &[0; 4])?;
             }
         }
         Ok(w[0].to_bits())
@@ -123,7 +140,12 @@ impl Mem {
 
     /// Writes `v` to the first bytes, without a copy.
     pub(in crate::engine) fn write(&mut self, v: &[u8]) -> Result<()> {
-        if v.len() > self.words * 4 {
+        self.write_at(0, v)
+    }
+
+    /// Writes `v` from word `at` on, without a copy.
+    pub(super) fn write_at(&mut self, at: usize, v: &[u8]) -> Result<()> {
+        if at > self.words || v.len() > (self.words - at) * 4 {
             return Err(SHORT);
         }
         self.written();
@@ -131,7 +153,7 @@ impl Mem {
             return Ok(());
         }
         // SAFETY: `v` fits, as was checked.
-        unsafe { self.dev.upload(self.ptr, v) }
+        unsafe { self.dev.upload(self.ptr, at * 4, v) }
     }
 }
 
@@ -152,9 +174,45 @@ pub(super) fn launch(
     params: &[i32],
     errors: &Mem,
 ) -> Result<()> {
+    launch_of(dev, kernel, groups, GROUP, bufs, params, errors)
+}
+
+/// The same for groups of `threads` threads.
+pub(super) fn launch_of(
+    dev: &dyn Driver,
+    kernel: u64,
+    groups: u32,
+    threads: usize,
+    bufs: &[u64],
+    params: &[i32],
+    errors: &Mem,
+) -> Result<()> {
     // SAFETY: the kernels of `gen` stay within the elements of their
     // views, which the caller has compared with the sizes of the buffers.
-    unsafe { dev.launch(kernel, groups, bufs, params, errors.ptr) }
+    unsafe { dev.launch(kernel, groups, threads, bufs, params, errors.ptr) }
+}
+
+/// The most rows that [`bring`] brings at a time.
+pub(super) const MANY: usize = 1 << 16;
+
+/// Has `fill` write `rows` rows of `wide` numbers each, and `take` take them, some
+/// at a time, so that a large table need not lie in this machine's memory once
+/// more. Both are given the first of some rows; many threads fill at once.
+pub(super) fn bring(
+    [rows, wide]: [usize; 2],
+    fill: impl Fn(usize, &mut [f32]) + Sync,
+    mut take: impl FnMut(usize, &[f32]) -> Result<()>,
+) -> Result<()> {
+    /// The rows of one thread.
+    const SOME: usize = 1 << 10;
+    let mut room = try_vec(MANY.min(rows) * wide, 0.0)?;
+    for from in (0..rows).step_by(MANY) {
+        let room = &mut room[..MANY.min(rows - from) * wide];
+        (room.par_chunks_mut(SOME * wide).enumerate())
+            .for_each(|(i, to)| fill(from + i * SOME, to));
+        take(from, room)?;
+    }
+    Ok(())
 }
 
 /// The same for a library's product, of an output and two inputs.

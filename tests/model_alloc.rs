@@ -309,30 +309,46 @@ fn any_table_model_answers_without_allocating() {
 
 #[test]
 fn a_network_for_pictures_allocates_nothing_by_the_step_or_answer() {
-    use ferrostat::ml::{ConvClassifier, Pictures};
+    use ferrostat::ml::{ConvClassifier, PictureFiles, Pictures};
     use ferrostat::random::Rng;
     let mut r = Rng::seed_from_u64(1);
     let x: Vec<u8> = (0..600 * 12 * 12).map(|_| r.next_u64() as u8).collect();
     let y: Vec<usize> = (0..600)
         .map(|_| (r.next_u64() >> 40) as usize % 3)
         .collect();
+    let path = std::env::temp_dir().join(format!("ferrostat-steps-{}", std::process::id()));
+    std::fs::write(&path, &x).unwrap();
+    // Each half of the memory has about a third.
+    let files = PictureFiles::open(&[&path], [12, 12, 1]).unwrap().memory(0);
     let x = Pictures::new(&x, [12, 12, 1]).unwrap();
-    let fit = |epochs: f64| {
+    let fit = |epochs: f64, from_files: bool| {
         let m = ConvClassifier::new().widths(&[8, 20]).batch_size(200);
-        let m = m.epochs(epochs);
-        m.fit(&x, &y, &mut Rng::seed_from_u64(1)).unwrap()
+        let (m, mut rng) = (m.epochs(epochs), Rng::seed_from_u64(1));
+        if from_files {
+            m.fit_files(&files, &y, &mut rng).unwrap()
+        } else {
+            m.fit(&x, &y, &mut rng).unwrap()
+        }
     };
-    let count = |epochs: f64| {
-        let _turn = TURN.lock().unwrap();
-        let before = ALLOCS.load(Relaxed);
-        fit(epochs);
-        ALLOCS.load(Relaxed) - before
-    };
-    // As many for 9 more steps, whatever the pool's threads need at first.
-    let more = (0..50).any(|_| count(1.0) == count(4.0));
-    assert!(more, "{} for 3 steps, {} for 12", count(1.0), count(4.0));
+    for from_files in [false, true] {
+        let count = |epochs: f64| {
+            let _turn = TURN.lock().unwrap();
+            let before = ALLOCS.load(Relaxed);
+            fit(epochs, from_files);
+            ALLOCS.load(Relaxed) - before
+        };
+        // As many for 9 more steps, whatever the pool's threads need at first.
+        let more = (0..50).any(|_| count(1.0) == count(4.0));
+        assert!(
+            more,
+            "{} for 3 steps, {} for 12, files: {from_files}",
+            count(1.0),
+            count(4.0)
+        );
+    }
+    std::fs::remove_file(&path).unwrap();
 
-    let m = fit(1.0);
+    let m = fit(1.0, false);
     let mut p = vec![0.0; 600 * 3];
     settles("pictures", || m.predict_proba_into(&x, &mut p).unwrap());
 }

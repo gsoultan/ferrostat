@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use super::dense::{offset, silu, Dense, Goal};
 use super::knots::{Basis, Knots, Lined, SAMPLE};
+use super::par;
 use super::tree::{Group, Shared};
 use super::{
     check_len, check_out, check_predict, check_train, classes_of, softmax_in_place, try_vec,
@@ -393,7 +394,7 @@ impl MlpRegressor {
         check_train(x)?;
         check_len(x.rows(), y.len())?;
         super::check_finite(y)?;
-        let mut sums = [y.iter().sum::<f64>(), y.len() as f64];
+        let mut sums = [par::sum(y, |v| v), y.len() as f64];
         shared.sum(&mut sums)?;
         let n = sums[1];
         let mean = sums[0] / n;
@@ -405,12 +406,17 @@ impl MlpRegressor {
             }
             (0.0, mean)
         } else {
-            let mut square = [y.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>()];
+            let mut square = [par::sum(y, |v| (v - mean) * (v - mean))];
             shared.sum(&mut square)?;
             let sd = (square[0] / n).sqrt();
             (mean, if sd > 0.0 { sd } else { 1.0 })
         };
-        let z: Vec<f32> = y.iter().map(|v| ((v - shift) / scale) as f32).collect();
+        let mut z = try_vec(y.len(), 0.0f32)?;
+        par::rows(&mut z, 1, 4, |from, z| {
+            for (z, v) in z.iter_mut().zip(&y[from..]) {
+                *z = ((v - shift) / scale) as f32;
+            }
+        });
         let target = if self.counts {
             Target::Counts(&z)
         } else {
@@ -933,9 +939,10 @@ impl Nets {
     /// of them held back, by more than chance: such as got stuck in training.
     /// Then gives the first `bent`, those with bends, and the others what they
     /// are to count for by these rows, which are those of `task`, and the
-    /// group's.
-    fn weigh(&mut self, task: &Task<'_>, bent: usize, shared: Shared<'_>) -> Result<()> {
-        let told = self.told(task)?;
+    /// group's. `said` is what a device says that they say of them, if it does.
+    fn weigh(&mut self, task: &Task<'_>, said: Option<&[f32]>, shared: Shared<'_>) -> Result<()> {
+        let bent = task.bent;
+        let told = self.told(task, said)?;
         let rows = &task.order[..task.held];
         let loss = |i: usize, v: f64| task.off(rows[i], v);
         // What each kind says of each row, by the networks kept.
@@ -977,13 +984,17 @@ impl Nets {
     }
 
     /// What each network says of each row held back: its value, or how likely
-    /// it finds the class that the row is of.
-    fn told(&mut self, task: &Task<'_>) -> Result<Vec<Vec<f32>>> {
+    /// it finds the class that the row is of. Of those kept as they were at the
+    /// end, `said` may have it.
+    fn told(&mut self, task: &Task<'_>, said: Option<&[f32]>) -> Result<Vec<Vec<f32>>> {
         let rows = &task.order[..task.held];
-        let (d, k) = (self.inputs(), *self.widths.last().unwrap_or(&1));
+        let k = *self.widths.last().unwrap_or(&1);
         let mut told = try_vec(self.each.len(), Vec::new())?;
-        for t in &mut told {
+        for (j, t) in told.iter_mut().enumerate() {
             *t = try_vec(rows.len(), 0.0f32)?;
+            if let Some(said) = said.and_then(|s| s.get(j * rows.len()..)) {
+                t.iter_mut().zip(said).for_each(|(t, &s)| *t = s);
+            }
         }
         let mut lanes = std::mem::take(&mut self.lanes)
             .into_inner()
@@ -993,12 +1004,11 @@ impl Nets {
                 .zip(told.par_iter_mut())
                 .zip(lanes.par_iter_mut())
                 .for_each(|((net, told), lane)| {
+                    if said.is_some() && net.kept == task.epochs {
+                        return;
+                    }
                     for (rows, told) in rows.chunks(CHUNK).zip(told.chunks_mut(CHUNK)) {
-                        let fill = |o: &mut [f32]| {
-                            for (o, &r) in o.chunks_exact_mut(d).zip(rows) {
-                                o.copy_from_slice(&task.xs[r as usize * d..][..d]);
-                            }
-                        };
+                        let fill = |o: &mut [f32]| task.enter(rows, o);
                         let last = |v: &mut [f64]| match task.target {
                             Target::Classes(_) => softmax_in_place(v),
                             Target::Counts(_) => v.iter_mut().for_each(|v| *v = v.exp()),
@@ -1165,12 +1175,14 @@ fn train(
         Basis::new(x)
     };
     let knots = Arc::clone(bases[0].knots());
-    let mut xs = try_vec(n * d, 0.0f32)?;
-    super::par::rows(&mut xs, d, 8 * d, |from, block| {
+    let (hidden, networks) = c.shape(total, d);
+    // A device is given the rows as it takes them.
+    let away = !shared.on() && c.device != Device::Cpu && !hidden.is_empty();
+    let mut xs = try_vec(if away { 0 } else { n * d }, 0.0f32)?;
+    par::rows(&mut xs, d, 8 * d, |from, block| {
         knots.place(&x.as_slice()[from * d..], block);
     });
 
-    let (hidden, networks) = c.shape(total, d);
     let mut widths = vec![d];
     widths.extend_from_slice(&hidden);
     widths.push(out);
@@ -1193,20 +1205,28 @@ fn train(
     let mut order = try_vec(n, 0u32)?;
     let last = u32::try_from(n).map_err(|_| StatError::InvalidParameter("too many rows"))?;
     order.iter_mut().zip(0..last).for_each(|(o, i)| *o = i);
+    // This member's share of those held back.
+    let own = (held as u128 * n as u128 / total.max(1) as u128) as usize;
     if let Some(seed) = seeds.pop() {
-        Rng::seed_from_u64(seed ^ stream(shared.rank())).shuffle(&mut order);
+        // Chance chooses them. The others get orders of each network's own.
+        let mut rng = Rng::seed_from_u64(seed ^ stream(shared.rank()));
+        for i in 0..own {
+            if let Some(j) = rng.index(n - i) {
+                order.swap(i, i + j);
+            }
+        }
     }
     let steps = Steps::new(networks.saturating_mul(epochs));
     let task = Task {
         steps: &steps,
         order: &order,
+        x,
         xs: &xs,
         target,
         bases: &bases,
         bent: networks - networks / 2,
         widths: &widths,
-        // This member's share.
-        held: (held as u128 * n as u128 / total.max(1) as u128) as usize,
+        held: own,
         batch,
         epochs,
         rate: c.learning_rate,
@@ -1218,10 +1238,13 @@ fn train(
             }
         },
     };
+    let mut said = None;
     let mut each = if shared.on() {
         task.around(seeds, held, total, shared)?
-    } else if c.device != Device::Cpu && !hidden.is_empty() {
-        task.afar(c.device, &seeds)?
+    } else if away {
+        let (each, last) = task.afar(c.device, &seeds)?;
+        said = last;
+        each
     } else {
         seeds
             .par_iter()
@@ -1244,7 +1267,7 @@ fn train(
         lanes: Mutex::new(lanes),
     };
     if held > 0 && networks > 1 {
-        nets.weigh(&task, task.bent, shared)?;
+        nets.weigh(&task, said.as_deref(), shared)?;
     }
     Ok(nets)
 }
@@ -1273,6 +1296,8 @@ struct Task<'a> {
     steps: &'a Steps,
     /// The rows, those held back first.
     order: &'a [u32],
+    /// The table, and how its rows enter unless only a device takes them.
+    x: &'a Matrix,
     xs: &'a [f32],
     target: Target<'a>,
     /// How rows enter networks with bends, and those without.
@@ -1313,6 +1338,17 @@ const AWAY: StatError =
     StatError::InvalidParameter("the network's training ran away; lower the learning rate");
 
 impl Task<'_> {
+    /// Writes how some `rows` enter.
+    fn enter(&self, rows: &[u32], to: &mut [f32]) {
+        let d = self.widths[0];
+        if self.xs.is_empty() {
+            return self.bases[0].knots().pick(self.x, rows, to);
+        }
+        for (to, &r) in to.chunks_exact_mut(d).zip(rows) {
+            to.copy_from_slice(&self.xs[r as usize * d..][..d]);
+        }
+    }
+
     /// How rows enter network `j`.
     fn basis(&self, j: usize) -> &Arc<Basis> {
         let [bent, straight] = self.bases;

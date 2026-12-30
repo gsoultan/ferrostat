@@ -1,8 +1,8 @@
 //! Every kernel on every kind of device against the CPU.
 //!
-//! On Linux the devices are those of `tests/fake_gpu/device.cpp`, which
-//! compiles the kernels with the system's C++ compiler and runs them on
-//! the CPU, and a real one if there is one. On a Mac it is its GPU.
+//! The device is the system's GPU. On Linux without one, those of
+//! `tests/fake_gpu/device.cpp` stand in for it, which compiles the kernels with
+//! the system's C++ compiler and runs them on the CPU.
 #![allow(
     clippy::unwrap_used,
     clippy::panic,
@@ -43,7 +43,9 @@ pub(super) fn devices() -> &'static Devices {
             }
         }
         #[cfg(target_os = "linux")]
-        fake(&mut all);
+        if all.is_empty() {
+            fake(&mut all);
+        }
         if all.is_empty() {
             eprintln!("no device to test, and no C++ compiler to make one");
         }
@@ -861,6 +863,33 @@ fn errors_change_nothing() {
         let i = g.data_i32(&[2, 0], &[2]).unwrap();
         let y = g.gather(x, 0, i).unwrap();
         assert_eq!(values(&mut g, &[y]).unwrap(), [[3.0, 1.0]], "{name}");
+    }
+}
+
+/// However many kernels wait for one another, the queue stays short enough that the
+/// processor can sleep: the stand-in for a device refuses more.
+#[test]
+fn a_long_queue() {
+    use super::dialect::{Ty, GROUP};
+    use super::text::{bytes, source, Text};
+    use super::Mem;
+    const LAUNCHES: u32 = 3000;
+    for (name, d) in devices() {
+        let text = Text {
+            outs: &[Ty::I],
+            ins: &[],
+            params: &["by"],
+            body: "\to0[gid] += @by;\n",
+        };
+        let kernel = d.compile(&source(d.dialect(), &[], &text)).unwrap();
+        let (mut sums, mut errors) = (Mem::new(d, GROUP).unwrap(), Mem::new(d, 1).unwrap());
+        sums.write(bytes(&[0; GROUP])).unwrap();
+        errors.write(&[0; 4]).unwrap();
+        for _ in 0..LAUNCHES {
+            super::mem::launch(&**d, kernel, 1, &[sums.written()], &[2], &errors).unwrap();
+        }
+        let all = sums.host().unwrap();
+        assert!(all.iter().all(|v| v.to_bits() == 2 * LAUNCHES), "{name}");
     }
 }
 

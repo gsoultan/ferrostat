@@ -3,12 +3,12 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ferrostat::engine::{default_device, set_default_device, Device, Engine};
+use ferrostat::engine::{default_device, device_clock, set_default_device, Device, Engine};
 use ferrostat::linalg::Matrix;
 use ferrostat::llm::Pretrained;
 use ferrostat::ml::{
-    ConvClassifier, GradientBoostingClassifier, GradientBoostingRegressor, Loss, Pictures, Predict,
-    PredictProba,
+    ConvClassifier, GradientBoostingClassifier, GradientBoostingRegressor, Loss, MlpClassifier,
+    MlpRegressor, PictureFiles, Pictures, Predict, PredictProba,
 };
 use ferrostat::random::Rng;
 use ferrostat::StatError;
@@ -68,7 +68,7 @@ fn boosters(d: Device) {
         assert!(got < want * 1.05 + 0.002, "{d:?} {what}: {got}, not {want}");
     };
 
-    // A device's trees have no lines.
+    // Without lines in the leaves.
     let m = GradientBoostingRegressor::new(30).linear_leaves(false);
     let cpu = m.clone().fit(&x, &y, &mut rng()).unwrap();
     let on = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
@@ -81,14 +81,21 @@ fn boosters(d: Device) {
         assert!((a - b).abs() < 0.03, "importance {a}, not {b}");
     }
 
-    // As it comes, the CPU gives the first trees lines and the device goes on.
-    let first = GradientBoostingRegressor::new(30).device(d);
-    let on = first.clone().fit(&x, &y, &mut rng()).unwrap();
-    assert_eq!(on, first.clone().fit(&x, &y, &mut rng()).unwrap());
-    assert!(rmse(&on) < rmse(&cpu), "{} {}", rmse(&on), rmse(&cpu));
-    assert_eq!(on.n_rounds(), 30);
-    let all = GradientBoostingRegressor::new(30).fit(&x, &y, &mut rng());
-    near(rmse(&on), rmse(&all.unwrap()), "after lines");
+    // As it comes, the first trees have lines, and with `true` all have.
+    for m in [
+        GradientBoostingRegressor::new(40),
+        GradientBoostingRegressor::new(40).linear_leaves(true),
+    ] {
+        let lined = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
+        assert_eq!(lined, m.clone().device(d).fit(&x, &y, &mut rng()).unwrap());
+        assert_eq!(lined.n_rounds(), 40);
+        assert!(rmse(&lined) < rmse(&on), "{}, {}", rmse(&lined), rmse(&on));
+        near(
+            rmse(&lined),
+            rmse(&m.fit(&x, &y, &mut rng()).unwrap()),
+            "lines",
+        );
+    }
 
     let up: Vec<f64> = y.iter().map(|v| v.abs() + 0.1).collect();
     let up_t: Vec<f64> = yt.iter().map(|v| v.abs() + 0.1).collect();
@@ -124,7 +131,7 @@ fn boosters(d: Device) {
         near(
             fit(m.clone().device(d)),
             fit(m),
-            &format!("{k} classes after lines"),
+            &format!("{k} classes with lines"),
         );
     }
 
@@ -187,23 +194,84 @@ fn bars(n: usize, seed: u64) -> (Vec<u8>, Vec<usize>) {
 
 /// The device's networks for pictures tell them apart, too.
 fn pictures(d: Device) {
-    let ((x, y), (xt, yt)) = (bars(320, 1), bars(200, 2));
-    let x = Pictures::new(&x, [12, 12, 1]).unwrap();
+    let ((bytes, y), (xt, yt)) = (bars(320, 1), bars(200, 2));
+    let x = Pictures::new(&bytes, [12, 12, 1]).unwrap();
     let xt = Pictures::new(&xt, [12, 12, 1]).unwrap();
-    let m = ConvClassifier::new()
-        .widths(&[8, 12])
-        .epochs(10.0)
-        .device(d);
+    let all = ConvClassifier::new().widths(&[8, 12]).epochs(10.0);
+    let m = all.clone().device(d);
     let fit = || m.clone().fit(&x, &y, &mut Rng::seed_from_u64(3)).unwrap();
     let on = fit();
     assert_eq!(on, fit());
     let share = wrong(&on.predict(&xt).unwrap(), &yt);
     assert!(share < 0.03, "{d:?}: {share}");
+    // From files that don't all fit it learns what the CPU does. At the usual rate
+    // what is rounded would grow too much to tell.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("device_pictures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = [dir.join("0"), dir.join("1")];
+    let (first, rest) = bytes.split_at(130 * 144);
+    std::fs::write(&paths[0], first).unwrap();
+    std::fs::write(&paths[1], rest).unwrap();
+    let files = PictureFiles::open(&paths, [12, 12, 1]).unwrap().memory(0);
+    let [on, cpu] = [d, Device::Cpu].map(|d| {
+        let m = all.clone().learning_rate(0.002).epochs(4.0).device(d);
+        let m = m.fit_files(&files, &y, &mut Rng::seed_from_u64(3)).unwrap();
+        let mut p = vec![0.0; 200 * 2];
+        m.predict_proba_into(&xt, &mut p).unwrap();
+        p
+    });
+    let off = |(a, b): (&f32, &f32)| (a - b).abs();
+    let most = on.iter().zip(&cpu).map(off).fold(0.0, f32::max);
+    assert!(most < 0.01, "{d:?}: {most}");
+    let large = PictureFiles::open(&paths[..1], [130, 144, 1]).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
     // Too large for a device.
     let wide = vec![0u8; 100 * 80 * 4];
     let wide = Pictures::new(&wide, [100, 80, 1]).unwrap();
     let r = m.fit(&wide, &[0, 1, 0, 1], &mut Rng::seed_from_u64(0));
     assert!(matches!(r, Err(StatError::Unsupported(_))));
+    // It says so before it looks for the file, which is gone.
+    let r = m.fit_files(&large, &[1], &mut Rng::seed_from_u64(0));
+    assert!(matches!(r, Err(StatError::Unsupported(_))));
+}
+
+/// The device's networks for tables predict new rows as well as the CPU's, of
+/// widths that small matrices of its own take and others.
+fn networks(d: Device) {
+    let full = |n: usize, seed: u64| {
+        let (x, y) = table(n, seed);
+        let x = x
+            .as_slice()
+            .iter()
+            .map(|v| if v.is_nan() { 1.0 } else { *v });
+        (Matrix::from_vec(n, 6, x.collect()).unwrap(), y)
+    };
+    let ((x, y), (new, truth)) = (full(3000, 5), full(1000, 6));
+    let rng = || Rng::seed_from_u64(2);
+    // A few hundred steps, for what stands in for a GPU takes its time.
+    let (batch, epochs) = (64, 7);
+    for width in [32, 24] {
+        let m = MlpRegressor::new().hidden_layers(&[width; 2]).networks(4);
+        let m = m.batch_size(batch).max_epochs(epochs);
+        let on = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
+        let again = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
+        let p = on.predict(&new).unwrap();
+        assert_eq!(p, again.predict(&new).unwrap());
+        let cpu = m.fit(&x, &y, &mut rng()).unwrap().predict(&new).unwrap();
+        let (on, cpu) = (error(&p, &truth), error(&cpu, &truth));
+        assert!(
+            (on - cpu).abs() < 0.01,
+            "{d:?}, {width} wide: {on}, not {cpu}"
+        );
+    }
+    let classes = |y: &[f64]| y.iter().map(|v| (v * 1.5) as usize).collect::<Vec<_>>();
+    let (y, truth) = (classes(&y), classes(&truth));
+    let m = MlpClassifier::new().hidden_layers(&[32; 2]).networks(4);
+    let m = m.batch_size(batch).max_epochs(epochs);
+    let on = m.clone().device(d).fit(&x, &y, &mut rng()).unwrap();
+    let cpu = m.fit(&x, &y, &mut rng()).unwrap();
+    let [on, cpu] = [on, cpu].map(|m| wrong(&m.predict(&new).unwrap(), &truth));
+    assert!((on - cpu).abs() < 0.02, "{d:?}: {on} are wrong, not {cpu}");
 }
 
 /// One test: the default device is the whole program's.
@@ -230,8 +298,27 @@ fn a_device_is_chosen() {
         return;
     };
     for d in [Device::Cuda(0), Device::Rocm(1)] {
+        // One of them measures what its kernels take.
+        let timed = d == Device::Cuda(0);
+        if timed {
+            std::env::set_var("FERROSTAT_CLOCK", "1");
+        }
         boosters(d);
+        std::env::remove_var("FERROSTAT_CLOCK");
+        let times = device_clock(d);
+        assert_eq!(times.is_some(), timed);
+        if let Some(times) = times {
+            // A line for each kernel, and one for each thing the processor did.
+            let kernels = |t: &str| {
+                let of = |l: &&str| l.contains(" us  ") && !l.contains(" processor: ");
+                t.lines().filter(of).count()
+            };
+            let compiled = times.contains(" processor: compile");
+            assert!(kernels(&times) > 10 && compiled, "{times}");
+            assert_eq!(kernels(&device_clock(d).unwrap()), 0);
+        }
         pictures(d);
+        networks(d);
         assert!(matches!(
             Engine::on(Device::Rocm(9)),
             Err(StatError::Unsupported(_))

@@ -10,6 +10,7 @@
 //! for, and a program that uses none runs where there are none.
 
 mod attention;
+mod cores;
 #[cfg(target_os = "linux")]
 mod cu;
 mod dialect;
@@ -32,15 +33,16 @@ pub(super) use mem::Mem;
 #[cfg(test)]
 pub(crate) use nets::{school, school_names};
 pub(crate) use nets::{
-    Goal as NetGoal, Nets, Plan as NetPlan, Rates as NetRates, Ways as NetWays, KNOTS,
+    Enter as NetEnter, Goal as NetGoal, Marks as NetMarks, Nets, Plan as NetPlan,
+    Rates as NetRates, Ways as NetWays, KNOTS,
 };
 #[cfg(test)]
-pub(crate) use pictures::{pupils, seers};
+pub(crate) use pictures::{pupils, seers, twins};
 pub(crate) use pictures::{
-    Layer as PictureLayer, Pixels, Plan as PicturePlan, Pupil, Rates as PictureRates, Seer, Take,
-    Weights as PictureWeights, SHARD as PICTURE_SHARD,
+    takes_pictures, Layer as PictureLayer, Pixels, Plan as PicturePlan, Pupil,
+    Rates as PictureRates, Seer, Take, Weights as PictureWeights, SHARD as PICTURE_SHARD,
 };
-pub(crate) use trees::{Forge, Grad, Grown, Plan as TreePlan, BATCH, MAX_DEPTH};
+pub(crate) use trees::{Forge, Grad, Grown, LeafSums, Plan as TreePlan, BATCH, MAX_DEPTH};
 
 use super::backend::{Arg, Back, Backend, Buf, Cpu, Kernel, KernelOp};
 use super::eval::{EOp, Src, MAX_OUTS};
@@ -84,25 +86,36 @@ trait Driver: Send + Sync {
     fn dialect(&self) -> Dialect;
     fn alloc(&self, bytes: usize) -> Result<u64>;
     unsafe fn free(&self, ptr: u64);
-    /// Copies `from`, once no kernel queued so far uses `to`; `from` may be
-    /// gone once this returns.
-    unsafe fn upload(&self, to: u64, from: &[u8]) -> Result<()>;
+    /// Copies `from` to the bytes of `to` from `at`, once no kernel queued so
+    /// far uses `to`; `from` may be gone once this returns.
+    unsafe fn upload(&self, to: u64, at: usize, from: &[u8]) -> Result<()>;
     /// Waits for the kernels queued so far that use `from`, and copies it.
     unsafe fn download(&self, to: &mut [f32], from: u64) -> Result<()>;
     /// The kernel of a source, compiled the first time.
     fn compile(&self, src: &str) -> Result<u64>;
+    /// Runs a kernel in that many groups of `threads` threads.
     unsafe fn launch(
         &self,
         kernel: u64,
         groups: u32,
+        threads: usize,
         bufs: &[u64],
         params: &[i32],
         errors: u64,
     ) -> Result<()>;
+    /// How many processors it has that multiply small matrices of 19 bits, as
+    /// NVIDIA's have since Ampere.
+    fn cores(&self) -> usize {
+        0
+    }
     /// Whether the vendor's library does a product faster than a kernel.
     fn library(&self, g: &Gemm) -> bool;
     /// Computes `g` into the first of `bufs`.
     unsafe fn product(&self, g: &Gemm, bufs: [u64; 3]) -> Result<()>;
+    /// Where its time went since this was last asked, if it has a clock.
+    fn clock(&self) -> Option<String> {
+        None
+    }
 }
 
 const SHORT: StatError = StatError::InvalidParameter("kernel input missing");
@@ -148,6 +161,26 @@ pub fn set_default_device(device: Device) -> Result<Device> {
 pub fn default_device() -> Device {
     let now = DEFAULT.read().unwrap_or_else(PoisonError::into_inner);
     now.as_ref().map_or(Device::Cpu, |d| d.0)
+}
+
+/// Where the time of `device` went since this was last asked, kernel by kernel,
+/// to find out what to make faster: how long each took, how often it ran, and the
+/// first words of its body. Only CUDA and ROCm devices tell, and only if the
+/// environment had the variable `FERROSTAT_CLOCK` when the device was first used,
+/// for keeping the times costs some. If it was `each`, the last launches follow one
+/// by one.
+///
+/// ```no_run
+/// use ferrostat::engine::{device_clock, Device};
+///
+/// if let Some(times) = device_clock(Device::Cuda(0)) {
+///     eprintln!("{times}");
+/// }
+/// ```
+#[must_use]
+pub fn device_clock(device: Device) -> Option<String> {
+    let all = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+    all.iter().find(|d| d.0 == device)?.1.clock()
 }
 
 /// The backend for the default device.

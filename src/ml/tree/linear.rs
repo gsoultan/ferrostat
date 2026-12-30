@@ -15,6 +15,7 @@ use super::group::Shared;
 use super::grow::{Tree, LEAF, NO_SET};
 use super::quant::TOO_LARGE;
 use super::sampled::{descend, BLOCK};
+use crate::engine::LeafSums;
 use crate::error::Result;
 use crate::linalg::Matrix;
 use crate::ml::{par, try_vec};
@@ -127,6 +128,16 @@ impl Lines {
         sum
     }
 
+    /// Room for the terms of `leaves`, which are pushed leaf by leaf.
+    fn empty(leaves: usize) -> Self {
+        let mut starts = Vec::with_capacity(leaves + 1);
+        starts.push(0);
+        Self {
+            starts,
+            terms: Vec::with_capacity(leaves * MOST.min(4)),
+        }
+    }
+
     /// No terms for each of `leaves`.
     fn none(leaves: usize) -> Self {
         Self {
@@ -195,7 +206,7 @@ struct Values<'a> {
 /// A leaf's least squares: weights times products of 1 and the features,
 /// and what is on the right.
 #[derive(Clone, Copy)]
-struct Sums {
+pub(super) struct Sums {
     square: [[f64; D]; D],
     right: [f64; D],
     /// Over all rows, the weights and what is on the right of 1; over those
@@ -205,6 +216,9 @@ struct Sums {
     /// The least and largest code of each feature but the missing one.
     lo: [u8; D],
     hi: [u8; D],
+    /// How far off the sums are: that of the products of two columns by as
+    /// much as the product of theirs.
+    off: [f64; D],
 }
 
 const NONE: Sums = Sums {
@@ -213,7 +227,12 @@ const NONE: Sums = Sums {
     all: [0.0; 4],
     lo: [u8::MAX; D],
     hi: [0; D],
+    off: [0.0; D],
 };
+
+/// A leaf's line: its value at the features' means over the leaf and its
+/// slopes, and those means.
+type Solution = ([f64; D], [f64; D]);
 
 /// A leaf's number.
 trait Id: Copy + Send + Sync {
@@ -436,6 +455,27 @@ impl Fit<'_> {
 }
 
 impl Sums {
+    /// What a device found for a leaf whose path splits on `path`, with every
+    /// feature as a share of its `tops`.
+    pub fn of(s: &LeafSums, path: &[u32], tops: &[f64]) -> Self {
+        let mut out = NONE;
+        (out.square[0][0], out.right[0], out.all) = (s.all[0], s.all[1], s.all);
+        // Errors of either sign mostly undo each other. This is a dozen of
+        // their sum's standard deviations.
+        let off = (7.0 * s.unit * s.all[3].sqrt()).sqrt();
+        let top = |q: usize| tops[path[q] as usize];
+        for q in 0..path.len().min(MOST) {
+            out.square[q + 1][0] = s.h[q] * top(q);
+            out.right[q + 1] = s.g[q] * top(q);
+            for e in 0..=q {
+                out.square[q + 1][e + 1] = s.square[q][e] * top(q) * top(e);
+            }
+            out.off[q + 1] = off * top(q);
+            (out.lo[q], out.hi[q]) = (s.lo[q], s.hi[q]);
+        }
+        out
+    }
+
     /// Makes column `i` one that doesn't vary, which gets no slope.
     fn leave_out(&mut self, i: usize) {
         self.square[i] = [0.0; D];
@@ -469,7 +509,7 @@ impl Sums {
     /// and on each slope, for features in units of their spread: the value
     /// at the features' means, and the slopes and means. A feature of no more
     /// variance than its `least` counts as one that does not vary.
-    fn solve(&self, m: usize, lambda: f64, least: &[f64; D]) -> Option<([f64; D], [f64; D])> {
+    fn solve(&self, m: usize, lambda: f64, least: &[f64; D]) -> Option<Solution> {
         let weight = self.square[0][0];
         if !(weight + lambda > 0.0) {
             return None;
@@ -494,16 +534,21 @@ impl Sums {
         let mut used = [false; D];
         for i in 1..m {
             let own = a[i][i];
+            // How far off what is left of the feature may be.
+            let mut off = self.off[i];
             for j in 1..i {
                 let mut v = a[i][j];
                 for c in 1..j {
                     v -= a[i][c] * a[j][c];
                 }
                 a[i][j] = if used[j] { v / a[j][j] } else { 0.0 };
+                if used[j] {
+                    off += (a[i][j] / a[j][j]).abs() * self.off[j];
+                }
             }
             let left = own - a[i][1..i].iter().map(|v| v * v).sum::<f64>();
             let least = (1e-12 * self.square[i][i]).max(least[i] * weight);
-            used[i] = left > OWN * own && own > least;
+            used[i] = left > (OWN * own).max(off * off) && own > least.max(off * off);
             if used[i] {
                 a[i][i] = (left + own * lambda / weight).sqrt();
                 let v = b[i] - (1..i).map(|c| a[i][c] * w[c]).sum::<f64>();
@@ -1197,58 +1242,156 @@ impl<'a> Liner<'a> {
         if shared.on() {
             share(all, shared)?;
         }
-        let mut lines = Lines {
-            starts: Vec::with_capacity(count + 1),
-            terms: Vec::with_capacity(count * MOST.min(4)),
-        };
-        lines.starts.push(0);
-        for (l, ((path, m), s)) in paths.iter().zip(all).enumerate() {
-            let mut least = [0.0; D];
-            for (q, &f) in path[..*m].iter().enumerate() {
-                let across = s.hi[q].saturating_sub(s.lo[q]);
-                if self.logs && across < FEW && !self.at.exact[f as usize] {
-                    s.leave_out(q + 1);
-                }
-                least[q + 1] = self.least[f as usize];
-            }
-            if let Some((w, mean)) = s.solve(m + 1, lambda, &least) {
-                // The furthest from 0 that the line may be in the leaf's bins.
-                let mut far = w[0].abs();
-                for (q, &f) in path[..*m].iter().enumerate() {
-                    let of = |c: u8| f64::from(self.at.means[f as usize][usize::from(c)]);
-                    let side = |c: u8| (of(c) - mean[q + 1]).abs();
-                    far += w[q + 1].abs() * side(s.lo[q]).max(side(s.hi[q]));
-                }
-                let less = if cap > 0.0 && far > cap {
-                    cap / far
-                } else {
-                    1.0
-                };
-                t.values[l] = w[0] * less;
-                for (q, &f) in path[..*m].iter().enumerate() {
-                    let slope = w[q + 1] * less;
-                    if slope == 0.0 {
-                        continue;
-                    }
-                    let f_ = f as usize;
-                    let (mid, cuts, ends) = (self.at.mids[f_], &bins.cuts[f_], self.ends[f_]);
-                    let cap = self.at.caps[f_];
-                    let counts = |v: f64| v.max(cap[0]).min(cap[1]);
-                    let (lo, hi) = (usize::from(s.lo[q]), usize::from(s.hi[q]));
-                    lines.terms.push(Term {
-                        feature: f,
-                        slope,
-                        mid: mid + mean[q + 1],
-                        lo: counts(lo.checked_sub(1).map_or(ends[0], |c| cuts[c])),
-                        hi: counts(cuts.get(hi).copied().unwrap_or(ends[1])),
-                        none: mid,
-                    });
-                }
-            }
-            lines.starts.push(lines.terms.len() as u32);
+        let mut lines = Lines::empty(count);
+        let mut sums = std::mem::take(&mut self.sums);
+        for (l, ((path, m), s)) in paths.iter().zip(&mut sums).enumerate() {
+            self.line(t, &mut lines, bins, l, &path[..*m], s, [lambda, cap]);
         }
+        self.sums = sums;
         t.lines = Some(lines);
         Ok(())
+    }
+
+    /// The same where a device added the rows up: `sums` gives each leaf's sums
+    /// for the features of its path, and `told` gets its line for them, as its
+    /// value at the features' means over all rows and its slopes.
+    pub fn fit_from(
+        &self,
+        t: &mut Tree,
+        bins: &Bins,
+        lambda: f64,
+        cap: f64,
+        mut sums: impl FnMut(usize, &[u32]) -> Sums,
+        mut told: impl FnMut(usize, &[u32], f64, &[f64]),
+    ) {
+        let paths = paths(t);
+        let mut lines = Lines::empty(paths.len());
+        for (l, (path, m)) in paths.iter().enumerate() {
+            let path = &path[..*m];
+            let mut s = sums(l, path);
+            let (w, mean) = self.line(t, &mut lines, bins, l, path, &mut s, [lambda, cap]);
+            let slopes = &w[1..=path.len()];
+            let off: f64 = slopes.iter().zip(&mean[1..]).map(|(w, m)| w * m).sum();
+            told(l, path, w[0] - off, slopes);
+        }
+        t.lines = Some(lines);
+    }
+
+    /// Solves for the line of leaf `l`, whose path splits on `path`, and gives
+    /// it to the tree and to `lines`.
+    #[allow(clippy::too_many_arguments)]
+    fn line(
+        &self,
+        t: &mut Tree,
+        lines: &mut Lines,
+        bins: &Bins,
+        l: usize,
+        path: &[u32],
+        s: &mut Sums,
+        [lambda, cap]: [f64; 2],
+    ) -> Solution {
+        let mut least = [0.0; D];
+        for (q, &f) in path.iter().enumerate() {
+            let across = s.hi[q].saturating_sub(s.lo[q]);
+            if self.logs && across < FEW && !self.at.exact[f as usize] {
+                s.leave_out(q + 1);
+            }
+            least[q + 1] = self.least[f as usize];
+        }
+        let mut found = ([0.0; D], [0.0; D]);
+        found.0[0] = t.values[l];
+        if let Some((mut w, mean)) = s.solve(path.len() + 1, lambda, &least) {
+            // The furthest from 0 that the line may be in the leaf's bins.
+            let mut far = w[0].abs();
+            for (q, &f) in path.iter().enumerate() {
+                let of = |c: u8| f64::from(self.at.means[f as usize][usize::from(c)]);
+                let side = |c: u8| (of(c) - mean[q + 1]).abs();
+                far += w[q + 1].abs() * side(s.lo[q]).max(side(s.hi[q]));
+            }
+            if cap > 0.0 && far > cap {
+                w.iter_mut().for_each(|w| *w *= cap / far);
+            }
+            t.values[l] = w[0];
+            for (q, &f) in path.iter().enumerate() {
+                let slope = w[q + 1];
+                if slope == 0.0 {
+                    continue;
+                }
+                let f_ = f as usize;
+                let (mid, cuts, ends) = (self.at.mids[f_], &bins.cuts[f_], self.ends[f_]);
+                let cap = self.at.caps[f_];
+                let counts = |v: f64| v.max(cap[0]).min(cap[1]);
+                let (lo, hi) = (usize::from(s.lo[q]), usize::from(s.hi[q]));
+                lines.terms.push(Term {
+                    feature: f,
+                    slope,
+                    mid: mid + mean[q + 1],
+                    lo: counts(lo.checked_sub(1).map_or(ends[0], |c| cuts[c])),
+                    hi: counts(cuts.get(hi).copied().unwrap_or(ends[1])),
+                    none: mid,
+                });
+            }
+            found = (w, mean);
+        }
+        lines.starts.push(lines.terms.len() as u32);
+        found
+    }
+
+    /// What a value of feature `f` with code `c` counts as, if its bin is too
+    /// wide to count as one value: the bin's ends, from the feature's mean.
+    fn span(&self, bins: &Bins, f: usize, c: usize) -> Option<[f64; 2]> {
+        if !self.at.wide[f][c] {
+            return None;
+        }
+        let (cuts, ends, cap) = (&bins.cuts[f], self.ends[f], self.at.caps[f]);
+        let from = c.checked_sub(1).map_or(ends[0], |c| cuts[c]);
+        let to = cuts.get(c).copied().unwrap_or(ends[1]);
+        let [from, to] = [from, to].map(|v| v.max(cap[0]).min(cap[1]) - self.at.mids[f]);
+        (from < to).then_some([from, to])
+    }
+
+    /// What a device takes the features' values for: by feature the furthest
+    /// from its mean, and by feature and code, as a share of that, where the bin
+    /// starts and a 256th of its width; the mean of its values and 0 if it
+    /// counts as one value.
+    pub fn table(&self, bins: &Bins) -> Result<(Vec<f64>, Vec<[f32; 2]>)> {
+        let mut tops = try_vec(bins.d, 0.0f64)?;
+        let mut table = try_vec(bins.d * 256, [0.0f32; 2])?;
+        for ((f, top), table) in (tops.iter_mut().enumerate()).zip(table.as_chunks_mut::<256>().0) {
+            let mut own = [[0.0f64; 2]; 256];
+            for (c, own) in own.iter_mut().enumerate() {
+                *own = match self.span(bins, f, c) {
+                    Some([from, to]) => [from, (to - from) / 256.0],
+                    None => [f64::from(self.at.means[f][c]), 0.0],
+                };
+                *top = (top.max(own[0].abs())).max((own[0] + 256.0 * own[1]).abs());
+            }
+            if !(*top > 0.0) {
+                *top = 1.0;
+            }
+            for (o, own) in table.iter_mut().zip(own) {
+                *o = own.map(|v| (v / *top) as f32);
+            }
+        }
+        Ok((tops, table))
+    }
+
+    /// Writes where in its bin each value of feature `f` is, in 256ths, where
+    /// that is too wide to count as one value. `false` says that none is.
+    pub fn fine(&self, bins: &Bins, f: usize, out: &mut [u8]) -> bool {
+        let spans: Vec<Option<[f64; 2]>> = (0..256).map(|c| self.span(bins, f, c)).collect();
+        if spans.iter().all(Option::is_none) {
+            return false;
+        }
+        let codes = bins.column(f);
+        par::rows(out, 1, 2, |first, out| {
+            for ((o, &c), i) in out.iter_mut().zip(&codes[first..]).zip(first..) {
+                if let Some([from, to]) = spans[usize::from(c)] {
+                    *o = ((self.at.near(i, f) - from) / (to - from) * 256.0) as u8;
+                }
+            }
+        });
+        true
     }
 
     /// Hands every run of `run` rows its first number, its part of

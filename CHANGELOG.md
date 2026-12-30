@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased: boosted trees grow wholly on a GPU
+
+- The first trees of a boosted model, which have lines in their leaves, now grow on
+  the GPU as well, where the processor grew them before. The GPU adds up what the
+  lines are fitted to, and moves the rows' predictions along them. On nine made-up
+  tables the errors are about those of models trained on the processor.
+- A program that waits for an NVIDIA or AMD GPU looks for 50 µs whether it is done
+  and then sleeps, in place of keeping a core busy.
+- A program that gives such a GPU more than it does at the time also sleeps, before
+  the GPU's queue is full, for which the driver would keep the core busy.
+- `engine::device_clock` tells how long each kernel took on an NVIDIA or AMD GPU, and
+  how long the processor waited for it, if `FERROSTAT_CLOCK` is in the environment.
+
+## Unreleased: networks for pictures learn on tensor cores
+
+- NVIDIA's GPUs since Ampere take pictures through a network and back with products of
+  16-bit numbers on their tensor cores, as many pictures at a time as the GPU's cache
+  holds at the points of a layer.
+  After a batch they move the weights of all convolutions at once, in 13 kernels in
+  place of a dozen for each layer.
+- With `FERROSTAT_CLOCK=each`, `engine::device_clock` also tells of the last launches
+  one by one.
+
+## Unreleased: networks for tables take their steps on tensor cores
+
+- NVIDIA's GPUs since Ampere take networks whose layers have 32 to 64 outputs, as
+  they do unless told otherwise, through a step in two kernels of small products on
+  their tensor cores, in place of six or more. The GPU also puts the rows in a new
+  order for each network, and says how good each network is on the rows held back.
+- Tables go to a GPU some rows at a time, so that they no longer lie in the
+  processor's memory once more. There the GPU itself finds which piece of a column's
+  line each number is on; the processor only moves the numbers.
+- `FERROSTAT_CLOCK` now also tells what the processor did meanwhile: how long it
+  copied, compiled and launched, and how long it was away between two of these.
+
+## Unreleased: pictures in files
+
+- `ConvClassifier::fit_files` learns from `PictureFiles`, files that hold the bytes
+  of pictures one after another, best in random order, and keeps no more of them in
+  memory than `PictureFiles::memory` says, or a little over two batches. If all fit,
+  the network is the one that `fit` makes. Else a thread reads pieces of up to 64
+  pictures from all files in a new order for each epoch and mixes about 256 pieces
+  or more, if there is room for them, while the network learns from those that it
+  read before. A GPU gets them as they come, too, and has 1 GiB of them at most.
+
 ## Unreleased: training keeps its speed
 
 - Training a network no longer gets slower with every epoch. The gradients of rows

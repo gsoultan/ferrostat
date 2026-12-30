@@ -1,19 +1,22 @@
 //! Convolutional networks for pictures: [`ConvClassifier`].
 
 mod direct;
+mod files;
 mod forged;
 mod net;
 mod saved;
 mod tiled;
 mod wino;
 
+pub use files::PictureFiles;
 use std::sync::Mutex;
 
 use super::{check_len, try_vec};
-use crate::engine::Device;
+use crate::engine::{takes_pictures, Device};
 use crate::error::{Result, StatError};
 use crate::random::Rng;
 use crate::watch::Steps;
+use files::{Row, Shelf};
 use forged::{Away, Lesson};
 use looma::prelude::*;
 use net::{with_work, Goal, Net, Plan, Rates, Trainer, Work, SHARD};
@@ -82,12 +85,17 @@ impl<'a> Pictures<'a> {
             Pixels::Bytes(p) => p.len(),
             Pixels::Floats(p) => p.len(),
         };
-        n / (self.size[0] * self.size[1] * self.size[2])
+        n / self.each()
     }
 
     /// Whether there are none.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The numbers of a picture.
+    fn each(&self) -> usize {
+        self.size.iter().product()
     }
 
     /// The distances between rows, columns and colours.
@@ -124,13 +132,12 @@ impl<'a> Pictures<'a> {
         }
     }
 
-    /// What to take off each colour and multiply it by.
-    fn scale(&self) -> Result<Vec<[f32; 2]>> {
-        let [h, w, c] = self.size;
-        let n = self.len();
-        let (each, one) = (h * w * c, [[0.0f32, 1.0]]);
+    /// By colour what its numbers and their squares add up to.
+    fn sums(&self) -> Result<Vec<[f64; 2]>> {
+        let c = self.size[2];
+        let (n, one) = (self.len(), [[0.0f32, 1.0]]);
         let mut sums = try_vec(c, [0.0f64; 2])?;
-        let mut picture = try_vec(each, 0.0f32)?;
+        let mut picture = try_vec(self.each(), 0.0f32)?;
         let plain: Vec<[f32; 2]> = one.repeat(c);
         for i in 0..n {
             self.draw(i, View::default(), &plain, &mut picture);
@@ -142,17 +149,29 @@ impl<'a> Pictures<'a> {
                 }
             }
         }
-        let all = (n * h * w) as f64;
-        let of = |s: &[f64; 2]| {
-            let mean = s[0] / all;
-            let sd = (s[1] / all - mean * mean).max(0.0).sqrt();
-            if !(mean.is_finite() && sd.is_finite()) {
-                return Err(StatError::InvalidParameter("a pixel is no number"));
-            }
-            Ok([mean as f32, if sd > 0.0 { 1.0 / sd } else { 1.0 } as f32])
-        };
-        sums.iter().map(of).collect()
+        Ok(sums)
     }
+
+    /// What to take off each colour and multiply it by.
+    fn scale(&self) -> Result<Vec<[f32; 2]>> {
+        let [h, w, _] = self.size;
+        let pixels = self.len() as f64 * h as f64 * w as f64;
+        scale(&self.sums()?, pixels)
+    }
+}
+
+/// What to take off each colour and multiply it by, if the numbers of `pixels`
+/// pixels and their squares add up to `sums`.
+fn scale(sums: &[[f64; 2]], pixels: f64) -> Result<Vec<[f32; 2]>> {
+    let of = |s: &[f64; 2]| {
+        let mean = s[0] / pixels;
+        let sd = (s[1] / pixels - mean * mean).max(0.0).sqrt();
+        if !(mean.is_finite() && sd.is_finite()) {
+            return Err(StatError::InvalidParameter("a pixel is no number"));
+        }
+        Ok([mean as f32, if sd > 0.0 { 1.0 / sd } else { 1.0 } as f32])
+    };
+    sums.iter().map(of).collect()
 }
 
 /// How a picture is looked at.
@@ -336,12 +355,13 @@ impl ConvClassifier {
 
     /// Where the network learns (default [`Device::Cpu`]).
     ///
-    /// A GPU takes pictures of up to 64 pixels a side, which must fit in its
-    /// memory. The network is not the same as the processor's, for a GPU rounds
-    /// differently, and that of a Mac computes with numbers of 16 bits; it errs
-    /// about as often. The GPU works out the trained network's answers too,
-    /// unless [told otherwise](FittedConvClassifier::to_device). A GPU that the
-    /// system does not have is an error.
+    /// A GPU takes pictures of up to 64 pixels a side. They must fit in its memory,
+    /// unless they [come from files](Self::fit_files). The network is not the same
+    /// as the processor's, for a GPU rounds differently, and that of a Mac computes
+    /// with numbers of 16 bits; it errs about as often. The GPU works out the
+    /// trained network's answers too, unless
+    /// [told otherwise](FittedConvClassifier::to_device). A GPU that the system does
+    /// not have is an error.
     pub fn device(mut self, device: Device) -> Self {
         self.device = device;
         self
@@ -395,35 +415,105 @@ impl ConvClassifier {
         y: &[usize],
         rng: &mut Rng,
     ) -> Result<FittedConvClassifier> {
-        let n = x.len();
+        let part = self.part(x.size, x.len(), y)?;
+        let scale = x.scale()?;
+        let order = rng.permutation(x.len());
+        let course = Course::new(Supply::Memory(*x, order), part.batch)?;
+        self.learn(&part, course, scale, y, rng)
+    }
+
+    /// Trains a network on pictures in files as [`fit`](Self::fit) does on those in
+    /// memory. `y[i]` is the class of picture `i`, counted through the files in the
+    /// order in which [`PictureFiles::open`] was given them.
+    ///
+    /// It keeps no more of them in memory than [`PictureFiles::memory`] says. If
+    /// all fit, the network is the one that [`fit`](Self::fit) would make. Else
+    /// each epoch goes through the files in a new order, in pieces of up to 64
+    /// pictures that are next to each other, mixes as many pieces as half the
+    /// memory holds, about 256 or more unless it is small, and learns from those
+    /// while a thread reads the next. So the files should hold the pictures in
+    /// random order, not class by class.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`fit`](Self::fit), and [`StatError::Io`] if a file can't be read.
+    /// [`StatError::InvalidParameter`] also if a file changed since it was opened,
+    /// or for [colour sums](PictureFiles::colour_sums) that no pictures have, and
+    /// [`StatError::DimensionMismatch`] if those are not as many as the colours.
+    pub fn fit_files(
+        &self,
+        x: &PictureFiles,
+        y: &[usize],
+        rng: &mut Rng,
+    ) -> Result<FittedConvClassifier> {
+        let part = self.part(x.size(), x.len(), y)?;
+        x.check_sums()?;
+        let Some(room) = x.room(part.batch, self.device) else {
+            return self.fit(&Pictures::new(&x.all()?, x.size())?, y, rng);
+        };
+        let scale = scale(&x.sums()?, x.pixels())?;
+        let own = Rng::seed_from_u64(rng.next_u64());
+        let epoch = part.steps * part.batch;
+        let needed = (part.total as u64).saturating_mul(part.batch as u64);
+        Shelf::with(x, room, epoch, needed, own, |shelf| {
+            let course = Course::new(Supply::Files(shelf, x.size()), part.batch)?;
+            self.learn(&part, course, scale, y, rng)
+        })
+    }
+
+    /// Checks the settings for `n` pictures of a size.
+    fn part(&self, size: [usize; 3], n: usize, y: &[usize]) -> Result<Part> {
         check_len(n, y.len())?;
         if n == 0 {
             return Err(StatError::EmptyInput);
         }
         let classes = super::classes_of(y, self.classes)?;
-        let [h, w, _] = x.size;
-        let side = h.min(w);
+        let side = size[0].min(size[1]);
         let widths = self.check(side)?;
         self.device.check()?;
-        let shift = self.shift.unwrap_or(2).min(side - 1).cast_signed();
-        let scale = x.scale()?;
+        if self.device != Device::Cpu {
+            takes_pictures(size[0], size[1])?;
+        }
         let lots = (n / (16 * SHARD)).clamp(1, 16);
         let batch = self.batch.unwrap_or(lots * SHARD).min(n);
         // As the fourth root of the number of pictures falls.
         let more = (50_000.0 / n as f64).sqrt().sqrt();
         let epochs = self.epochs.unwrap_or(8.0 * more.clamp(1.0, 4.0));
         let steps = n / batch;
-        let total = (epochs * steps as f64).ceil() as usize;
-        let early = (epochs.min(3.0) * steps as f64).ceil() as usize;
-        let order = rng.permutation(n);
-        let plan = Plan::new(x.size, &widths, classes);
+        Ok(Part {
+            plan: Plan::new(size, &widths, classes),
+            shift: self.shift.unwrap_or(2).min(side - 1).cast_signed(),
+            batch,
+            steps,
+            total: (epochs * steps as f64).ceil() as usize,
+            early: (epochs.min(3.0) * steps as f64).ceil() as usize,
+        })
+    }
+
+    /// Trains a network on what `course` supplies.
+    fn learn(
+        &self,
+        part: &Part,
+        mut course: Course<'_>,
+        scale: Vec<[f32; 2]>,
+        y: &[usize],
+        rng: &mut Rng,
+    ) -> Result<FittedConvClassifier> {
+        let Part {
+            shift,
+            batch,
+            steps,
+            total,
+            early,
+            ..
+        } = *part;
         let seed = rng.next_u64();
-        let net = Net::new(
-            plan,
-            n.min(5000),
-            |i, to| x.draw(order[i], View::default(), &scale, to),
-            rng,
-        )?;
+        let some = |i: usize, to: &mut [f32]| {
+            if let Some(r) = course.some(i) {
+                course.pictures()[r.half].draw(r.at, View::default(), &scale, to);
+            }
+        };
+        let net = Net::new(part.plan.clone(), course.len().min(5000), some, rng)?;
         let decay = DECAY * batch as f64;
         let rates = |step: usize| {
             let left = 1.0 - step as f64 / total as f64;
@@ -449,38 +539,56 @@ impl ConvClassifier {
                 right: go().cast_signed() - shift,
             }
         };
-        let mut course = Course { order, batch };
         let watched = Steps::new(total);
         let smooth = self.smooth as f32;
         let mut net = if self.device == Device::Cpu {
             let mut t = Trainer::new(net, batch)?;
             let mut goals = try_vec(batch, 0usize)?;
             for step in 0..total {
-                let rows = course.rows(step, rng);
-                goals.iter_mut().zip(rows).for_each(|(g, &r)| *g = y[r]);
+                course.turn(step, rng)?;
+                let rows = &course.rows;
+                goals.iter_mut().zip(rows).for_each(|(g, r)| *g = y[r.id]);
                 let goal = Goal {
                     classes: &goals,
                     smooth,
                 };
+                let x = course.pictures();
                 let draw = |i: usize, to: &mut [f32]| {
-                    x.draw(rows[i], seen(step, rows[i]), &scale, to);
+                    let r = rows[i];
+                    x[r.half].draw(r.at, seen(step, r.id), &scale, to);
                 };
                 t.step(goal, rates(step), draw)?;
                 watched.add(1)?;
             }
             t.net
         } else {
+            // Those of files come later.
+            let (all, room) = match &course.supply {
+                Supply::Memory(x, _) => ((*x, y), 0),
+                Supply::Files(s, size) => ((Pictures::new(&[], *size)?, &[][..]), s.room()),
+            };
             let lesson = Lesson {
-                x,
+                x: &all.0,
                 scale: &scale,
-                y,
+                y: all.1,
                 smooth,
             };
-            lesson.learn(self.device, net, batch, total, &watched, |step, takes| {
-                let rows = course.rows(step, rng);
-                takes.extend(rows.iter().map(|&r| forged::seen(r, seen(step, r))));
-                rates(step)
-            })?
+            let mut t = lesson.start(self.device, net, batch, room, (total, &watched))?;
+            for step in 0..total {
+                // It learns while the next chapter is awaited.
+                if course.ends() {
+                    t.send()?;
+                }
+                course.turn(step, rng)?;
+                if let Supply::Files(s, _) = &mut course.supply {
+                    if let Some((half, c)) = s.fresh() {
+                        t.bring(half, c, y)?;
+                    }
+                }
+                let rows = course.rows.iter().map(|r| (*r, seen(step, r.id)));
+                t.step(rates(step), rows)?;
+            }
+            t.end()?
         };
         net.settle()?;
         let works = (0..looma::current_num_threads())
@@ -498,21 +606,100 @@ impl ConvClassifier {
     }
 }
 
-/// The order in which pictures are seen, new for each epoch.
-struct Course {
-    order: Vec<usize>,
-    batch: usize,
+/// What supplies pictures.
+enum Supply<'a> {
+    /// All of them, and an order, which is new for each epoch.
+    Memory(Pictures<'a>, Vec<usize>),
+    /// Files of pictures of a size.
+    Files(Shelf, [usize; 3]),
 }
 
-impl Course {
-    /// The pictures of a step, which must be asked for one after another.
-    fn rows(&mut self, step: usize, rng: &mut Rng) -> &[usize] {
-        let at = step % (self.order.len() / self.batch);
-        if at == 0 {
-            rng.shuffle(&mut self.order);
-        }
-        &self.order[at * self.batch..(at + 1) * self.batch]
+/// The pictures of one step after another.
+struct Course<'a> {
+    supply: Supply<'a>,
+    rows: Vec<Row>,
+}
+
+impl<'a> Course<'a> {
+    fn new(supply: Supply<'a>, batch: usize) -> Result<Self> {
+        let rows = try_vec(batch, Row::default())?;
+        Ok(Self { supply, rows })
     }
+
+    /// The pictures at hand that rows are of, by half.
+    fn pictures(&self) -> [Pictures<'_>; 2] {
+        match &self.supply {
+            Supply::Memory(x, _) => [*x; 2],
+            Supply::Files(s, size) => s.pixels().map(|p| Pictures {
+                pixels: Pixels::Bytes(p),
+                size: *size,
+                planes: false,
+            }),
+        }
+    }
+
+    /// One of them, drawn at random, for each `i` below [`len`](Self::len).
+    fn some(&self, i: usize) -> Option<Row> {
+        match &self.supply {
+            Supply::Memory(_, order) => order.get(i).map(|&r| Row {
+                half: 0,
+                at: r,
+                id: r,
+            }),
+            Supply::Files(s, _) => s.row(i),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match &self.supply {
+            Supply::Memory(_, order) => order.len(),
+            Supply::Files(s, _) => s.len(),
+        }
+    }
+
+    /// Whether the next step takes pictures that may have to be waited for.
+    fn ends(&self) -> bool {
+        match &self.supply {
+            Supply::Memory(..) => false,
+            Supply::Files(s, _) => s.ends(self.rows.len()),
+        }
+    }
+
+    /// Goes on to a step, which must be the next.
+    fn turn(&mut self, step: usize, rng: &mut Rng) -> Result<()> {
+        let batch = self.rows.len();
+        match &mut self.supply {
+            Supply::Memory(_, order) => {
+                let at = step % (order.len() / batch);
+                if at == 0 {
+                    rng.shuffle(order);
+                }
+                let own = &order[at * batch..(at + 1) * batch];
+                for (row, &r) in self.rows.iter_mut().zip(own) {
+                    *row = Row {
+                        half: 0,
+                        at: r,
+                        id: r,
+                    };
+                }
+                Ok(())
+            }
+            Supply::Files(s, _) => s.turn(&mut self.rows),
+        }
+    }
+}
+
+/// What a network is to be and how long it learns.
+struct Part {
+    plan: Plan,
+    /// The most pixels that a picture moves.
+    shift: isize,
+    batch: usize,
+    /// The steps of an epoch, those of all epochs, of which the last may end early,
+    /// and those in which the first filters' offsets learn.
+    steps: usize,
+    total: usize,
+    early: usize,
 }
 
 /// A trained [`ConvClassifier`].

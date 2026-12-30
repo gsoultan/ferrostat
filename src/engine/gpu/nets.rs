@@ -10,9 +10,10 @@
 //! the layer's biases. So products of matrices do for these what they do for
 //! the other weights.
 
+use super::cores::Cores;
 use super::dialect::{Ty, GROUP};
 use super::gemm::Matrix;
-use super::mem::{launch, Mem};
+use super::mem::{bring, launch, Mem};
 use super::text::{bits, bytes, int, matrix, source, Text, Times};
 use super::whole::{Shape, Whole};
 use super::{opened, Device, Driver};
@@ -372,7 +373,7 @@ pub(crate) enum Goal<'a> {
 }
 
 impl Goal<'_> {
-    fn kind(&self) -> usize {
+    pub(super) fn kind(&self) -> usize {
         match self {
             Goal::Squares(_) => 0,
             Goal::Counts(_) => 1,
@@ -390,11 +391,32 @@ pub(crate) struct Ways {
     pub turns: [[f32; 3]; 3],
 }
 
-/// What is trained, and on what.
+/// Rows that are asked for together.
+pub(super) const LOT: usize = 32;
+
+/// Writes something of rows of the table, a number for each column.
+pub(crate) type Enter<'a> = dyn Fn(&[u32], &mut [f32]) + Sync + 'a;
+
+/// How a column's numbers become the places at which it enters: which column of
+/// the table it is, and of each of its pieces where it starts and one over its
+/// length.
 #[derive(Clone, Debug)]
+pub(crate) struct Marks {
+    pub column: usize,
+    pub pieces: Vec<[f32; 2]>,
+}
+
+/// What is trained, and on what.
+#[derive(Clone)]
 pub(crate) struct Plan<'a> {
-    /// How the rows of the table enter, a number for each column.
-    pub xs: &'a [f32],
+    /// Writes how rows enter.
+    pub enter: &'a Enter<'a>,
+    /// Writes their numbers, as far as these are from one near the middle of
+    /// their column. If there is room for more than a number for each column, it
+    /// leaves the last of each row. The columns are in the table's order, and
+    /// `marks` in that in which they enter.
+    pub numbers: &'a Enter<'a>,
+    pub marks: Vec<Marks>,
     pub columns: usize,
     pub goal: Goal<'a>,
     /// Networks, and those of them, the first, in which columns bend.
@@ -414,7 +436,9 @@ pub(crate) struct Plan<'a> {
     pub by: Vec<[f32; 2]>,
     pub ways: Ways,
     pub batch: usize,
-    /// Steps whose rows are told at a time.
+    /// Whether steps are told their rows even where a device can put them in
+    /// orders of its own, and for how many steps at a time they are.
+    pub told: bool,
     pub steps: usize,
     /// The rows that all networks hold back, and how many of them have their
     /// losses summed up together.
@@ -573,7 +597,14 @@ struct Layer {
 }
 
 /// Networks that learn on a device.
-pub(crate) struct Nets {
+pub(crate) enum Nets {
+    /// Small ones, on one with tensor cores.
+    Small(Box<Cores>),
+    Any(Box<Wide>),
+}
+
+/// Networks of any size.
+pub(crate) struct Wide {
     dev: Arc<dyn Driver>,
     k: Arc<Kernels>,
     networks: usize,
@@ -632,6 +663,46 @@ pub(crate) struct Nets {
 }
 
 const SHAPE: StatError = StatError::InvalidParameter("a network of another shape");
+const UNTOLD: StatError = StatError::InvalidParameter("no rows told");
+
+impl Plan<'_> {
+    /// Whether it is one, with networks that start like that. Returns the rows of
+    /// the table.
+    fn check(&self, start: &[Vec<f32>]) -> Result<usize> {
+        let (d, bend) = (self.columns, self.cells.len().saturating_sub(1));
+        let rows = match self.goal {
+            Goal::Squares(y) | Goal::Counts(y) => y.len(),
+            Goal::Classes(y) => y.len(),
+        };
+        let marked = |m: &Marks| m.column < d && (1..KNOTS).contains(&m.pieces.len());
+        let one = self.lines.iter().all(|l| l.len() == d)
+            && self.pieces.len() == bend
+            && self.marks.len() == d
+            && self.marks.iter().all(marked);
+        let short = |c: &[usize]| c[0] < c[1] && c[1] - c[0] <= KNOTS;
+        let answers = self.outs.last().copied().unwrap_or(0);
+        if d == 0
+            || bend > d
+            || self.bent > self.networks
+            || self.networks == 0
+            || start.len() != self.networks
+            || self.outs.len() < 2
+            || self.outs.contains(&0)
+            || self.by.len() + 1 != self.outs.len()
+            || !one
+            || !self.cells.windows(2).all(short)
+            || self.batch == 0
+            || self.part == 0
+            || self.part > self.batch
+            || self.held.iter().any(|&r| r as usize >= rows)
+            // The kernels believe what they are told.
+            || matches!(self.goal, Goal::Classes(y) if y.iter().any(|&c| c >= answers))
+        {
+            return Err(SHAPE);
+        }
+        Ok(rows)
+    }
+}
 
 impl Nets {
     /// Brings a table and networks to a device. `start` has the weights of each
@@ -641,35 +712,86 @@ impl Nets {
     }
 
     pub(super) fn over(dev: &Arc<dyn Driver>, plan: &Plan<'_>, start: &[Vec<f32>]) -> Result<Self> {
+        let rows = plan.check(start)?;
+        Ok(match Cores::new(dev, plan, rows, start)? {
+            Some(small) => Self::Small(Box::new(small)),
+            None => Self::Any(Box::new(Wide::new(dev, plan, rows, start)?)),
+        })
+    }
+
+    /// Whether the device puts the rows in orders of its own, and need not be
+    /// told them.
+    pub fn shuffles(&self) -> bool {
+        matches!(self, Self::Small(n) if n.shuffles())
+    }
+
+    /// Has it do so for the steps of an epoch. `key` chooses the orders.
+    pub fn shuffle(&mut self, key: u64) -> Result<()> {
+        match self {
+            Self::Small(n) => n.shuffle(key),
+            Self::Any(_) => Err(UNTOLD),
+        }
+    }
+
+    /// Says which rows the next steps take: for each its rows of the first
+    /// network, then those of the next. It waits for the steps told before the
+    /// last.
+    pub fn tell(&mut self, takes: &[i32]) -> Result<()> {
+        match self {
+            Self::Small(n) => n.tell(takes),
+            Self::Any(n) => n.tell(takes),
+        }
+    }
+
+    /// Learns from the next `rows` rows of each network.
+    pub fn step(&mut self, rows: usize, rates: &Rates) -> Result<()> {
+        match self {
+            Self::Small(n) => n.step(rows, rates),
+            Self::Any(n) => n.step(rows, rates),
+        }
+    }
+
+    /// The losses of the networks on each part of the rows held back, by
+    /// network.
+    pub fn test(&mut self) -> Result<&[f32]> {
+        match self {
+            Self::Small(n) => n.test(),
+            Self::Any(n) => n.test(),
+        }
+    }
+
+    /// What the networks said at the last test of each row held back, by network:
+    /// the number, or how likely they found the row's class. Not all tell.
+    pub fn said(&self) -> Result<Option<&[f32]>> {
+        match self {
+            Self::Small(n) => n.said().map(Some),
+            Self::Any(_) => Ok(None),
+        }
+    }
+
+    /// Writes the weights of network `net` as the CPU has them to `to`.
+    pub fn weights(&self, net: usize, to: &mut Vec<f32>) -> Result<()> {
+        match self {
+            Self::Small(n) => n.weights(net, to),
+            Self::Any(n) => n.weights(net, to),
+        }
+    }
+}
+
+impl Wide {
+    /// Brings the table and networks of a plan that has been checked, and is for
+    /// that many `rows`, to a device.
+    fn new(
+        dev: &Arc<dyn Driver>,
+        plan: &Plan<'_>,
+        rows: usize,
+        start: &[Vec<f32>],
+    ) -> Result<Self> {
         let (d, networks) = (plan.columns, plan.networks);
         let bend = plan.cells.len().saturating_sub(1);
         let cells = plan.cells.last().copied().unwrap_or(0);
         // Networks without columns that bend are of the other kind.
         let bent = if bend > 0 { plan.bent } else { 0 };
-        let rows = match plan.goal {
-            Goal::Squares(y) | Goal::Counts(y) => y.len(),
-            Goal::Classes(y) => y.len(),
-        };
-        let one = plan.lines.iter().all(|l| l.len() == d) && plan.pieces.len() == bend;
-        let short = |c: &[usize]| c[0] < c[1] && c[1] - c[0] <= KNOTS;
-        if d == 0
-            || bend > d
-            || bent > networks
-            || networks == 0
-            || start.len() != networks
-            || plan.xs.len() != rows * d
-            || plan.outs.len() < 2
-            || plan.outs.contains(&0)
-            || plan.by.len() + 1 != plan.outs.len()
-            || !one
-            || !plan.cells.windows(2).all(short)
-            || plan.batch == 0
-            || plan.part == 0
-            || plan.part > plan.batch
-            || plan.held.iter().any(|&r| r as usize >= rows)
-        {
-            return Err(SHAPE);
-        }
         let new = |n: usize| Mem::new(dev, n);
         let with = |v: &[f32]| {
             let mut m = new(v.len())?;
@@ -687,7 +809,7 @@ impl Nets {
         let parts = plan.batch.div_ceil(CUT);
         let count = Self::count(plan.outs, d) * networks + bent * (cells - bend) * out;
         let sizes = [
-            plan.xs.len(),
+            rows.saturating_mul(d),
             points.saturating_mul(widest.max(d) + 1),
             points.saturating_mul(plan.steps),
             count,
@@ -726,11 +848,6 @@ impl Nets {
             Goal::Squares(y) | Goal::Counts(y) => y.iter().map(|&v| bits(v)).collect(),
             Goal::Classes(y) => y.iter().map(|&c| int(c)).collect(),
         };
-        let answers = plan.outs.last().copied().unwrap_or(1);
-        // The kernels believe what they are told.
-        if matches!(plan.goal, Goal::Classes(_)) && y.iter().any(|&c| int(answers) <= c) {
-            return Err(SHAPE);
-        }
         let mut blocks = [Vec::new(), Vec::new()];
         for (l, by) in layers.iter().zip(&plan.by) {
             for net in 0..networks {
@@ -770,6 +887,16 @@ impl Nets {
             batch: plan.batch,
             networks,
         };
+        let mut xs = new(rows * d)?;
+        let fill = |from: usize, to: &mut [f32]| {
+            for (i, to) in to.chunks_mut(LOT * d).enumerate() {
+                let own: [u32; LOT] = std::array::from_fn(|k| (from + i * LOT + k) as u32);
+                (plan.enter)(&own[..to.len() / d], to);
+            }
+        };
+        bring([rows, d], fill, |from, own| {
+            xs.write_at(from * d, bytes_of(own))
+        })?;
         let mut me = Self {
             k: Kernels::kept(dev, &plan.ways)?,
             whole: Whole::new(dev, &shape)?,
@@ -780,7 +907,7 @@ impl Nets {
             cells,
             kind: plan.goal.kind(),
             batch: plan.batch,
-            xs: with(plan.xs)?,
+            xs,
             curves: with(&curves)?,
             starts: whole(&starts)?,
             goal: whole(&y)?,
@@ -855,10 +982,7 @@ impl Nets {
         all
     }
 
-    /// Says which rows the next steps take: for each its rows of the first
-    /// network, then those of the next. It waits for the steps told before the
-    /// last.
-    pub fn tell(&mut self, takes: &[i32]) -> Result<()> {
+    fn tell(&mut self, takes: &[i32]) -> Result<()> {
         // The kernels believe what they are told.
         let rows = int(self.goal.words());
         if takes.iter().any(|&r| !(0..rows).contains(&r)) {
@@ -889,10 +1013,9 @@ impl Nets {
         )
     }
 
-    /// Learns from the next `rows` rows told for each network.
-    pub fn step(&mut self, rows: usize, rates: &Rates) -> Result<()> {
+    fn step(&mut self, rows: usize, rates: &Rates) -> Result<()> {
         if rows == 0 || rows > self.batch || self.done + rows * self.networks > self.told {
-            return Err(StatError::InvalidParameter("no rows told"));
+            return Err(UNTOLD);
         }
         let first = self.done;
         self.done += rows * self.networks;
@@ -1002,9 +1125,7 @@ impl Nets {
         )
     }
 
-    /// The losses of the networks on each part of the rows held back, by
-    /// network.
-    pub fn test(&mut self) -> Result<&[f32]> {
+    fn test(&mut self) -> Result<&[f32]> {
         let parts = self.many.div_ceil(self.part);
         let out = self.layers.last().map_or(1, |l| l.out);
         for q in 0..parts {
@@ -1027,8 +1148,7 @@ impl Nets {
         Ok(&self.losses.host()?[..self.networks * parts])
     }
 
-    /// Writes the weights of network `net` as the CPU has them to `to`.
-    pub fn weights(&self, net: usize, to: &mut Vec<f32>) -> Result<()> {
+    fn weights(&self, net: usize, to: &mut Vec<f32>) -> Result<()> {
         let w = self.w.host()?;
         to.clear();
         for part in self.places(net) {

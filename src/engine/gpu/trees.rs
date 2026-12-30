@@ -16,10 +16,15 @@
 //! of rows in its shared memory, and then adds it to the device's. Every
 //! thread takes 16 rows a step, for the time goes into waiting for memory.
 
+mod slopes;
+
+pub(crate) use slopes::LeafSums;
+
 use super::dialect::{Dialect, Lang, Ty, GROUP};
 use super::mem::{launch, Mem};
 use super::{opened, Device, Driver};
 use crate::error::{Result, StatError};
+use slopes::Slopes;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The deepest tree: its nodes are numbered by a byte.
@@ -249,6 +254,8 @@ pub(crate) struct Forge {
     log: Mem,
     errors: Mem,
     done: usize,
+    /// What trees whose leaves have lines take.
+    slopes: Option<Slopes>,
 }
 
 const TREE_METAL: &str =
@@ -256,10 +263,14 @@ const TREE_METAL: &str =
 static inline void adds(threadgroup int* p, int v) {
 	atomic_fetch_add_explicit((threadgroup atomic_int*)p, v, memory_order_relaxed);
 }
+static inline void mins(threadgroup int* p, int v) {
+	atomic_fetch_min_explicit((threadgroup atomic_int*)p, v, memory_order_relaxed);
+}
 ";
 
 const TREE_CUDA: &str = "#define ADDG(p, v) atomicAdd(p, v)
 static __device__ inline void adds(int* p, int v) { atomicAdd(p, v); }
+static __device__ inline void mins(int* p, int v) { atomicMin(p, v); }
 ";
 
 /// Helpers of several kernels.
@@ -294,13 +305,13 @@ DECL float chance_(float h, float g, float share, float per, float least) {
 /// Adds the outputs' last trees to the scores and takes the gradients.
 /// Buffers: scores, gradients, Hessians, sizes; targets, places, values.
 /// Each group measures its rows: per output the sum of |g|, of h and of g²,
-/// and the largest |g| and h.
+/// and the largest |g|, h and g² / h.
 const GRAD: &str = "
-	SHARED float part[GROUP * 5];
+	SHARED float part[GROUP * 6];
 	uint first = bid * SPAN + tid * RUN;
 	for (int c = 0; c < OUTPUTS; c++) {
 		uint at = uint(c) * uint(@stride);
-		float sg = 0.0f, sh = 0.0f, sq = 0.0f, mg = 0.0f, mh = 0.0f;
+		float sg = 0.0f, sh = 0.0f, sq = 0.0f, mg = 0.0f, mh = 0.0f, ms = 0.0f;
 		for (uint r = first; r < first + RUN; r++) {
 			if (r >= uint(@n)) break;
 			float y = i0[r], g, h;
@@ -329,18 +340,19 @@ const GRAD: &str = "
 			float a = g < 0.0f ? -g : g;
 			sg += a; sh += h; sq += g * g;
 			mg = most_(mg, a); mh = most_(mh, h);
+			if (h > 0.0f) ms = most_(ms, g * g / h);
 		}
 		part[tid] = sg; part[GROUP + tid] = sh; part[2 * GROUP + tid] = sq;
-		part[3 * GROUP + tid] = mg; part[4 * GROUP + tid] = mh;
+		part[3 * GROUP + tid] = mg; part[4 * GROUP + tid] = mh; part[5 * GROUP + tid] = ms;
 		SYNC;
 		for (uint s = GROUP / 2; s > 0; s >>= 1) {
 			if (tid < s) {
 				for (int q = 0; q < 3; q++) part[q * GROUP + tid] += part[q * GROUP + tid + s];
-				for (int q = 3; q < 5; q++) part[q * GROUP + tid] = most_(part[q * GROUP + tid], part[q * GROUP + tid + s]);
+				for (int q = 3; q < 6; q++) part[q * GROUP + tid] = most_(part[q * GROUP + tid], part[q * GROUP + tid + s]);
 			}
 			SYNC;
 		}
-		if (tid < 5) o3[(bid * OUTPUTS + uint(c)) * 5 + tid] = part[tid * GROUP];
+		if (tid < 6) o3[(bid * OUTPUTS + uint(c)) * 6 + tid] = part[tid * GROUP];
 		SYNC;
 	}
 ";
@@ -349,23 +361,24 @@ const GRAD: &str = "
 /// Buffers: scale, count, tree, sums, whole, slot, number of rows looks
 /// take; sizes, g, h.
 const RATE: &str = "
-	SHARED float part[GROUP * 5];
-	float own[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+	SHARED float part[GROUP * 6];
+	float own[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 	for (uint b = tid; b < uint(@groups); b += GROUP) {
-		uint at = (b * uint(@outputs) + uint(@c)) * 5;
+		uint at = (b * uint(@outputs) + uint(@c)) * 6;
 		for (int q = 0; q < 3; q++) own[q] += i0[at + q];
-		for (int q = 3; q < 5; q++) own[q] = most_(own[q], i0[at + q]);
+		for (int q = 3; q < 6; q++) own[q] = most_(own[q], i0[at + q]);
 	}
-	for (int q = 0; q < 5; q++) part[q * GROUP + tid] = own[q];
+	for (int q = 0; q < 6; q++) part[q * GROUP + tid] = own[q];
 	SYNC;
 	for (uint s = GROUP / 2; s > 0; s >>= 1) {
 		if (tid < s) {
 			for (int q = 0; q < 3; q++) part[q * GROUP + tid] += part[q * GROUP + tid + s];
-			for (int q = 3; q < 5; q++) part[q * GROUP + tid] = most_(part[q * GROUP + tid], part[q * GROUP + tid + s]);
+			for (int q = 3; q < 6; q++) part[q * GROUP + tid] = most_(part[q * GROUP + tid], part[q * GROUP + tid + s]);
 		}
 		SYNC;
 	}
 	float sg = part[0], sh = part[GROUP], sq = part[2 * GROUP], mg = part[3 * GROUP], mh = part[4 * GROUP];
+	float ms = part[5 * GROUP];
 	SYNC;
 	float share = 0.0f, per = 0.0f, least = 1.0f, wg = mg, wh = mh, bg = sg, bh = sh;
 #if DRAWS
@@ -428,6 +441,7 @@ const RATE: &str = "
 		o0[8] = sg;
 		o0[5] = mh > 0.0f ? mh / 262144.0f : 1.0f;
 		o0[6] = mg > 0.0f ? mg / 262144.0f : 1.0f;
+		o0[9] = ms < 3e38f ? ms : 0.0f;
 		// Statistics too uneven for integers, or not finite.
 		o0[7] = ug * sg <= 0.01f * sq && sq < 1e37f && sh < 1e37f ? 0.0f : 1.0f;
 		o1[0] = DRAWS ? 0 : @n;
@@ -1056,8 +1070,8 @@ const PLACE: &str = "
 	}
 ";
 
-/// The leaves' values, and the tree for the CPU. Buffers: values, log;
-/// tree, sums, whole, scale.
+/// The leaves' values, which the scores get unless `adds` is 0, and the tree
+/// for the CPU. Buffers: values, log; tree, sums, whole, scale.
 const LEAF: &str = "
 	int f = i0[tid * 3];
 	float v = 0.0f;
@@ -1070,7 +1084,7 @@ const LEAF: &str = "
 #endif
 		v = weight_(h, g, fbits(@lambda), fbits(@alpha), fbits(@cap)) * fbits(@eta);
 	}
-	o0[uint(@c) * HEAP + tid] = v;
+	o0[uint(@c) * HEAP + tid] = @adds != 0 ? v : 0.0f;
 	uint at = (uint(@tree) * HEAP + tid) * 4;
 	// Number 0 is no node: it tells whether the integers were too coarse.
 	o1[at] = tid == 0 ? (i3[7] == 0.0f ? 0 : 1) : f;
@@ -1112,45 +1126,51 @@ struct Text<'a> {
     body: &'a str,
 }
 
-fn source(d: Dialect, plan: &Plan, t: &Text<'_>) -> String {
-    let mut body = (t
-        .body
-        .replace("{ LOSS }", &format!("{{ {} }}", loss(plan.grad))))
-    .replace("ROUND\n", ROUND)
-    .replace("GLOBAL", d.global())
-    .replace("SHARED", d.shared())
-    .replace("SYNC", d.sync());
-    // Longer names first, for one may begin another.
-    let mut names: Vec<_> = t.params.iter().enumerate().collect();
-    names.sort_by_key(|(_, n)| std::cmp::Reverse(n.len()));
-    for (i, n) in names {
-        body = body.replace(&format!("@{n}"), &d.param(i));
+impl Text<'_> {
+    /// The source, with these constants beyond those of every kernel, and
+    /// these helpers.
+    fn source(&self, d: Dialect, consts: &str, helpers: &[&str]) -> String {
+        let mut body = (self.body)
+            .replace("ROUND\n", ROUND)
+            .replace("GLOBAL", d.global())
+            .replace("SHARED", d.shared())
+            .replace("SYNC", d.sync());
+        // Longer names first, for one may begin another.
+        let mut names: Vec<_> = self.params.iter().enumerate().collect();
+        names.sort_by_key(|(_, n)| std::cmp::Reverse(n.len()));
+        for (i, n) in names {
+            body = body.replace(&format!("@{n}"), &d.param(i));
+        }
+        let add = if d.lang == Lang::Metal {
+            TREE_METAL
+        } else {
+            TREE_CUDA
+        };
+        let consts = format!(
+            "#define GROUP {GROUP}\n#define HEAP {HEAP}\n#define SLOTS {SLOTS}\n\
+             #define RUN {RUN}\n#define SPAN {SPAN}\n{consts}"
+        );
+        let mut all = vec![consts.as_str(), add];
+        all.extend_from_slice(helpers);
+        d.source(&all, self.outs, self.ins, self.params.len(), &body)
     }
-    let add = if d.lang == Lang::Metal {
-        TREE_METAL
-    } else {
-        TREE_CUDA
-    };
+}
+
+fn source(d: Dialect, plan: &Plan, t: &Text<'_>) -> String {
     let look = &LOOK.replace(
         "THREAD ",
         if d.lang == Lang::Metal { "thread " } else { "" },
     );
     let consts = format!(
-        "#define GROUP {GROUP}\n#define HEAP {HEAP}\n#define SLOTS {SLOTS}\n#define PASS {PASS}\n\
-         #define RUN {RUN}\n#define SPAN {SPAN}\n#define CELLS {CELLS}\n#define SAMPLE {SAMPLE}\n\
+        "#define PASS {PASS}\n#define CELLS {CELLS}\n#define SAMPLE {SAMPLE}\n\
          #define SQUARE 32768\n#define LOOKS {LOOKS}\n#define PAIRS {PAIRS}\n#define NEAR (2 * SLOTS / CELLS + 3)\n\
          #define OUTPUTS {}\n#define DRAWS {}\n#define EVEN {}\n",
         plan.outputs,
         u8::from(plan.draw.is_some()),
         u8::from(plan.even),
     );
-    d.source(
-        &[&consts, add, HELP, SIDE, look],
-        t.outs,
-        t.ins,
-        t.params.len(),
-        &body,
-    )
+    let body = &(t.body).replace("{ LOSS }", &format!("{{ {} }}", loss(plan.grad)));
+    Text { body, ..*t }.source(d, &consts, &[HELP, SIDE, look])
 }
 
 /// A parameter's or an extent's number, which [`Plan::fits`] keeps small.
@@ -1255,7 +1275,7 @@ impl Kernels {
             leaf: make(
                 &[F, I],
                 &[I, I, I, F],
-                &["c", "tree", "lambda", "alpha", "cap", "eta"],
+                &["c", "tree", "lambda", "alpha", "cap", "eta", "adds"],
                 LEAF,
             )?,
             pair: only(
@@ -1391,8 +1411,8 @@ impl Forge {
             h: new(stride * k)?,
             place,
             value,
-            sizes: new(n.div_ceil(SPAN) * k * 5)?,
-            scale: new(9)?,
+            sizes: new(n.div_ceil(SPAN) * k * 6)?,
+            scale: new(10)?,
             turns: table.len() / paired.max(1),
             lists,
             paired,
@@ -1421,6 +1441,7 @@ impl Forge {
             log: new((BATCH + k) * HEAP * NODE)?,
             errors,
             done: 0,
+            slopes: None,
             dev: Arc::clone(dev),
             plan: plan.clone(),
         })
@@ -1432,6 +1453,22 @@ impl Forge {
         if self.done > BATCH {
             return Err(StatError::InvalidParameter("too many trees not taken"));
         }
+        self.start()?;
+        for c in 0..self.plan.outputs {
+            self.tree(c, Self::seed(seed, c), true)?;
+            self.done += 1;
+        }
+        Ok(())
+    }
+
+    /// What sets output `c`'s tree of a round apart.
+    fn seed(round: u32, c: usize) -> i32 {
+        let own = int(c).unsigned_abs().wrapping_mul(0x6A09_E667);
+        round.wrapping_add(own).cast_signed()
+    }
+
+    /// Brings the scores up to date and takes the gradients.
+    fn start(&mut self) -> Result<()> {
         let (n, stride) = (int(self.plan.rows), int(self.plan.stride()));
         let over = self.plan.rows.div_ceil(SPAN);
         launch(
@@ -1449,16 +1486,12 @@ impl Forge {
             ],
             &[n, stride],
             &self.errors,
-        )?;
-        for c in 0..self.plan.outputs {
-            let seed = seed.wrapping_add((int(c).unsigned_abs()).wrapping_mul(0x6A09_E667));
-            self.tree(c, seed.cast_signed())?;
-            self.done += 1;
-        }
-        Ok(())
+        )
     }
 
-    fn tree(&mut self, c: usize, seed: i32) -> Result<()> {
+    /// Grows output `c`'s tree. Its leaves' values go into the scores, times the
+    /// learning rate, unless not `adds`.
+    fn tree(&mut self, c: usize, seed: i32, adds: bool) -> Result<()> {
         let p = &self.plan;
         let (dev, k, err) = (&*self.dev, &self.k, &self.errors);
         let (d, room, out) = (p.features, p.room(), int(c));
@@ -1676,7 +1709,8 @@ impl Forge {
             crit[0],
             crit[1],
             bits(p.cap),
-            bits(p.learning_rate),
+            bits(if adds { p.learning_rate } else { 1.0 }),
+            i32::from(adds),
         ];
         launch(dev, k.leaf, 1, &bufs, &params, err)
     }
@@ -1690,35 +1724,43 @@ impl Forge {
         if done == 0 {
             return Ok(true);
         }
-        let (features, bins) = (self.plan.features, SLOTS);
         let mut nodes = [Grown::None; HEAP];
-        let (trees, _) = self.log.host()?.as_chunks::<{ HEAP * NODE }>();
-        for t in trees.iter().take(done) {
-            let (t, _) = t.as_chunks::<NODE>();
-            if t.first().is_none_or(|v| v[0].to_bits() != 0) {
+        let (all, _) = self.log.host()?.as_chunks::<NODE>();
+        for t in all.as_chunks::<HEAP>().0.iter().take(done) {
+            if !self.nodes(t, &mut nodes) {
                 return Ok(false);
-            }
-            for (i, (o, v)) in nodes.iter_mut().zip(t).enumerate() {
-                let (f, code) = (v[0].to_bits().cast_signed(), v[1].to_bits() as usize);
-                *o = match usize::try_from(f) {
-                    _ if i == 0 => Grown::None,
-                    Ok(_) if self.plan.even && v[2] < 0.0 && 2 * i + 1 < HEAP => Grown::Pass,
-                    Ok(feature) if feature < features && code < 2 * bins && 2 * i + 1 < HEAP => {
-                        Grown::Split {
-                            feature,
-                            bin: code >> 1,
-                            miss_left: code & 1 == 1,
-                            gain: v[2],
-                        }
-                    }
-                    Err(_) if f == -1 && v[3].is_finite() => Grown::Leaf(v[3]),
-                    Err(_) if f == -2 => Grown::None,
-                    _ => return Ok(false),
-                };
             }
             each(&nodes);
         }
         Ok(true)
+    }
+
+    /// Reads a finished tree into `nodes`. `false` says that it is not one to
+    /// be used.
+    fn nodes(&self, t: &[[f32; NODE]], nodes: &mut [Grown; HEAP]) -> bool {
+        let (features, bins) = (self.plan.features, SLOTS);
+        if t.first().is_none_or(|v| v[0].to_bits() != 0) {
+            return false;
+        }
+        for (i, (o, v)) in nodes.iter_mut().zip(t).enumerate() {
+            let (f, code) = (v[0].to_bits().cast_signed(), v[1].to_bits() as usize);
+            *o = match usize::try_from(f) {
+                _ if i == 0 => Grown::None,
+                Ok(_) if self.plan.even && v[2] < 0.0 && 2 * i + 1 < HEAP => Grown::Pass,
+                Ok(feature) if feature < features && code < 2 * bins && 2 * i + 1 < HEAP => {
+                    Grown::Split {
+                        feature,
+                        bin: code >> 1,
+                        miss_left: code & 1 == 1,
+                        gain: v[2],
+                    }
+                }
+                Err(_) if f == -1 && v[3].is_finite() => Grown::Leaf(v[3]),
+                Err(_) if f == -2 => Grown::None,
+                _ => return false,
+            };
+        }
+        true
     }
 }
 
@@ -1734,16 +1776,16 @@ mod tests {
     use super::*;
     use crate::random::Rng;
 
-    struct Table {
-        plan: Plan,
-        codes: Vec<u8>,
-        cuts: Vec<(usize, bool)>,
-        y: Vec<f32>,
+    pub(super) struct Table {
+        pub plan: Plan,
+        pub codes: Vec<u8>,
+        pub cuts: Vec<(usize, bool)>,
+        pub y: Vec<f32>,
     }
 
     /// Five features, the last with missing values, of which the target
     /// needs three.
-    fn table(rows: usize, grad: Grad, outputs: usize) -> Table {
+    pub(super) fn table(rows: usize, grad: Grad, outputs: usize) -> Table {
         let mut r = Rng::seed_from_u64(7);
         let cuts = vec![
             (255, false),
@@ -1801,12 +1843,12 @@ mod tests {
     }
 
     impl Table {
-        fn forge(&self, dev: &Arc<dyn Driver>) -> Forge {
+        pub fn forge(&self, dev: &Arc<dyn Driver>) -> Forge {
             let start = vec![0.0; self.plan.outputs * self.plan.rows];
             Forge::over(dev, &self.plan, &self.codes, &self.cuts, &self.y, &start).unwrap()
         }
 
-        fn leaf(&self, t: &[Grown], i: usize) -> (usize, f32) {
+        pub fn leaf(&self, t: &[Grown], i: usize) -> (usize, f32) {
             let mut p = 1;
             loop {
                 match t[p] {
@@ -1828,7 +1870,7 @@ mod tests {
             }
         }
 
-        fn grads(&self, f: &[f32], y: f32, c: usize) -> (f64, f64) {
+        pub fn grads(&self, f: &[f32], y: f32, c: usize) -> (f64, f64) {
             let (s, y) = (f64::from(f[c]), f64::from(y));
             match self.plan.grad {
                 Grad::Squared => (s - y, 1.0),

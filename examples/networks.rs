@@ -4,15 +4,17 @@
 //! ```text
 //! networks DIR/TABLE.bin [device=metal|cuda|rocm] [hidden=256,256,256]
 //!     [networks=1] [batch=2048] [epochs=5] [rate=0.015] [threads=8] [seed=1]
+//!     [fits=1]
 //! ```
 //!
-//! It prints the seconds of the fit, the error (the mean squared distance from
+//! It prints for every fit its seconds, the error (the mean squared distance from
 //! the truth, on rows that were not trained on), the epochs and the most memory
-//! that the program had, in megabytes.
+//! that the program had, in megabytes. With `FERROSTAT_CLOCK=1` it also tells where
+//! the time of the last fit went on a GPU.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ferrostat::engine::Device;
+use ferrostat::engine::{device_clock, Device};
 use ferrostat::linalg::Matrix;
 use ferrostat::ml::{MlpClassifier, MlpRegressor, Predict, PredictProba};
 use ferrostat::random::Rng;
@@ -36,18 +38,22 @@ fn peak() -> String {
         .map_or_else(|| "?".into(), |kb| (kb / 1024).to_string())
 }
 
+fn device(name: &str) -> Device {
+    match name {
+        "metal" => Device::Metal,
+        "cuda" => Device::Cuda(0),
+        "rocm" => Device::Rocm(0),
+        _ => Device::Cpu,
+    }
+}
+
 macro_rules! set {
     ($m:expr, $args:expr) => {{
         let mut m = $m;
         for (key, v) in $args {
             let number = || v.parse::<usize>().expect("a number");
             m = match key {
-                "device" => m.device(match v {
-                    "metal" => Device::Metal,
-                    "cuda" => Device::Cuda(0),
-                    "rocm" => Device::Rocm(0),
-                    _ => Device::Cpu,
-                }),
+                "device" => m.device(device(v)),
                 "hidden" => {
                     let widths = v.split(',').map(|v| v.parse().expect("a number"));
                     m.hidden_layers(&widths.collect::<Vec<usize>>())
@@ -104,16 +110,26 @@ fn main() {
             (took, p.as_slice().to_vec(), m.epochs())
         }
     };
-    let (took, p, (epochs, kept)) = match of("threads") {
-        Some(n) => looma::with_max_threads(n.parse().expect("a number"), run),
-        None => run(),
-    };
-    assert_eq!(p.len(), truth.len());
-    let off = p.iter().zip(&truth).map(|(p, t)| (p - t).powi(2));
-    let error = off.sum::<f64>() / p.len() as f64;
-    println!(
-        "{took:.3} s\terror {error:.6}\t{} networks, {epochs} epochs\t{} MB",
-        kept.len(),
-        peak()
-    );
+    let on = of("device").map_or(Device::Cpu, device);
+    let fits: usize = of("fits").map_or(1, |n| n.parse().expect("a number"));
+    for left in (0..fits).rev() {
+        if left == 0 {
+            let _before = device_clock(on);
+        }
+        let (took, p, (epochs, kept)) = match of("threads") {
+            Some(n) => looma::with_max_threads(n.parse().expect("a number"), &mut run),
+            None => run(),
+        };
+        assert_eq!(p.len(), truth.len());
+        let off = p.iter().zip(&truth).map(|(p, t)| (p - t).powi(2));
+        let error = off.sum::<f64>() / p.len() as f64;
+        println!(
+            "{took:.3} s\terror {error:.6}\t{} networks, {epochs} epochs\t{} MB",
+            kept.len(),
+            peak()
+        );
+    }
+    if let Some(times) = device_clock(on) {
+        eprintln!("the last fit and its answers: {times}");
+    }
 }

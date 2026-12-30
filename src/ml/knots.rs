@@ -27,6 +27,7 @@ use std::sync::Arc;
 use super::dense::{by_lanes, mul, put, take};
 use super::par;
 use super::tree::simd::fused;
+use crate::engine::NetMarks;
 use crate::error::Result;
 use crate::linalg::Matrix;
 use crate::ml::try_vec;
@@ -69,6 +70,10 @@ pub(super) struct Knots {
     cells: Vec<usize>,
     /// Of each column that bends how far along it, from 0 to 1, each knot is.
     ways: Vec<Line>,
+    /// Each column's middle, and the columns whose pieces are too short for
+    /// 32-bit floats of how far a number is from that.
+    mids: Vec<f64>,
+    short: Vec<usize>,
 }
 
 /// What each knot of a column gives.
@@ -299,6 +304,17 @@ impl Column {
         })
     }
 
+    /// Whether 32-bit floats of how far numbers are from the middle say where in
+    /// a piece they are, to half a step of a device's places.
+    fn plain(&self) -> bool {
+        const FAR: f64 = 2048.0;
+        let pieces = self.at.iter().zip(&self.by).take(self.pieces);
+        pieces.into_iter().all(|(at, &by)| {
+            let from = at - self.mid;
+            (1e-30..1e30).contains(&by) && from.abs().max((from + 1.0 / by).abs()) * by <= FAR
+        })
+    }
+
     /// How far along the column, from 0 to 1, each knot is.
     fn way(&self) -> Line {
         // Too long a column for 32-bit floats is never any way along.
@@ -356,7 +372,10 @@ impl Knots {
         let cells = starts(order.iter().map(|&j| columns[j].pieces + 1));
         let ways = order.iter().map(|&j| columns[j].way()).collect();
         order.extend(straight);
+        let short = (0..columns.len()).filter(|&j| !columns[j].plain());
         Self {
+            short: short.collect(),
+            mids: columns.iter().map(|c| c.mid).collect(),
             columns,
             order,
             cells,
@@ -395,7 +414,7 @@ impl Knots {
 
     /// A value near each column's knots.
     pub fn mids(&self) -> impl Iterator<Item = f64> + '_ {
-        self.columns.iter().map(|c| c.mid)
+        self.mids.iter().copied()
     }
 
     /// Of every piece its column, how far the knot before it is from the
@@ -424,19 +443,86 @@ impl Knots {
             #[inline(always)]
             |_| {
                 for (x, out) in x.chunks(d * AT_ONCE).zip(out.chunks_mut(d * AT_ONCE)) {
-                    for (i, &j) in self.order.iter().enumerate() {
-                        let mut v = [0.0; AT_ONCE];
-                        for (v, x) in v.iter_mut().zip(x[j..].iter().step_by(d)) {
-                            *v = *x;
-                        }
-                        let v = self.columns[j].place(&v);
-                        for (o, v) in out[i..].iter_mut().step_by(d).zip(v) {
-                            *o = v;
+                    self.lot(out, |i| x.get(i * d..).unwrap_or_default());
+                }
+            },
+        );
+    }
+
+    /// Writes how some `rows` of `x` enter.
+    pub fn pick(&self, x: &Matrix, rows: &[u32], out: &mut [f32]) {
+        let (x, d) = (x.as_slice(), self.order.len());
+        fused(
+            #[inline(always)]
+            |_| {
+                let lots = rows.chunks(AT_ONCE).zip(out.chunks_mut(d * AT_ONCE));
+                for (rows, out) in lots {
+                    let row = |i: usize| rows.get(i).map(|&r| r as usize * d);
+                    self.lot(out, |i| {
+                        row(i).and_then(|at| x.get(at..)).unwrap_or_default()
+                    });
+                }
+            },
+        );
+    }
+
+    /// Writes how far the numbers of some `rows` of `x` are from their columns'
+    /// middles, for a device that has the [`marks`](Self::marks) and finds out how
+    /// the rows enter. If there is room for more numbers than columns in a row,
+    /// its last ones stay as they are.
+    pub fn near(&self, x: &Matrix, rows: &[u32], out: &mut [f32]) {
+        let (x, d) = (x.as_slice(), self.mids.len());
+        let wide = (out.len() / rows.len().max(1)).max(1);
+        fused(
+            #[inline(always)]
+            |_| {
+                for (&r, out) in rows.iter().zip(out.chunks_exact_mut(wide)) {
+                    let row = x.get(r as usize * d..).unwrap_or_default();
+                    for ((o, x), mid) in out.iter_mut().zip(row).zip(&self.mids) {
+                        *o = (x - mid) as f32;
+                    }
+                    for &j in &self.short {
+                        if let (Some(o), Some(&x)) = (out.get_mut(j), row.get(j)) {
+                            [*o] = self.columns[j].place(&[x]);
                         }
                     }
                 }
             },
         );
+    }
+
+    /// For each column, in the order in which they enter, how what
+    /// [`near`](Self::near) writes becomes the place at which it does.
+    pub fn marks(&self) -> Vec<NetMarks> {
+        let one = |&j: &usize| {
+            let c = &self.columns[j];
+            let own = c.at.iter().zip(&c.by).take(c.pieces).enumerate();
+            let pieces = own.map(|(k, (at, by))| match self.short.contains(&j) {
+                // It writes the place itself.
+                true => [k as f32, 1.0],
+                false => [(at - c.mid) as f32, *by as f32],
+            });
+            NetMarks {
+                column: j,
+                pieces: pieces.collect(),
+            }
+        };
+        self.order.iter().map(one).collect()
+    }
+
+    /// Writes how up to [`AT_ONCE`] rows enter, each of which is the start of what
+    /// `row` gives.
+    #[inline(always)]
+    fn lot<'a>(&self, out: &mut [f32], row: impl Fn(usize) -> &'a [f64]) {
+        let d = self.order.len();
+        let rows: [&[f64]; AT_ONCE] = std::array::from_fn(row);
+        for (i, &j) in self.order.iter().enumerate() {
+            let v = rows.map(|r| r.get(j).copied().unwrap_or(0.0));
+            let v = self.columns[j].place(&v);
+            for (o, v) in out[i..].iter_mut().step_by(d).zip(v) {
+                *o = v;
+            }
+        }
     }
 
     /// The table for `rises`, `out` numbers for each piece: how far the
