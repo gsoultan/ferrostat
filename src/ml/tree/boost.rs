@@ -1,13 +1,14 @@
 //! Gradient-boosted trees, in the style of XGBoost and LightGBM.
 
-use super::bins::{Bins, Kinds};
+use super::bins::{Bins, Kinds, CUT_SAMPLE};
 use super::category::{check_tree_predict, check_tree_rows, coded, prepare, tag_widths, Category};
-use super::forged;
+use super::forged::{self, Raw, Start};
 use super::group::{Group, Shared};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Ridge, Tree, CAT_SMOOTH};
 use super::linear::{Liner, Whole, SURE};
 use super::quant::{QuantGrower, QuantWork, MAX_CLASSES};
 use super::sampled::{Rounds, MAX_OUTPUTS};
+use super::sketch;
 use super::walk::{each_leaf, with_block};
 use crate::engine::Device;
 use crate::error::{Result, StatError};
@@ -87,9 +88,9 @@ impl Obj {
     /// The starting raw score of each output.
     fn base(self, y: &[f64], buf: &mut Vec<f64>) -> Result<Vec<f64>> {
         let n = y.len() as f64;
-        let mean = y.iter().sum::<f64>() / n;
+        let mean = par::sum(y, |v| v) / n;
         Ok(match self {
-            Self::Squared => vec![mean + y.iter().map(|v| v - mean).sum::<f64>() / n],
+            Self::Squared => vec![mean + par::sum(y, |v| v - mean) / n],
             Self::Quantile(a) => {
                 buf.clear();
                 buf.try_reserve(y.len())
@@ -477,6 +478,8 @@ struct BoostParams {
     symmetric: Option<bool>,
     /// The kind of trees, where that is settled.
     plan: Option<Plan>,
+    /// Whether the CPU puts a table's values into bins for a device too.
+    sorts: bool,
 }
 
 /// The kind of trees that a model has.
@@ -515,6 +518,7 @@ impl BoostParams {
             linear: None,
             symmetric: None,
             plan: None,
+            sorts: false,
         }
     }
 
@@ -1030,16 +1034,16 @@ impl Booster {
     }
 }
 
-/// Bins cut where a sample of all members' rows says, the same for every
+/// Cuts where a sample of all members' rows says, the same for every
 /// member, or the sums of a bin would be of different values. A feature has missing
 /// values, and as many categories, as the group's rows have.
-fn shared_bins(
+fn shared_cuts(
     x: &Matrix,
     y: &[f64],
     max_bins: usize,
     kinds: &Kinds,
     shared: Shared<'_>,
-) -> Result<Bins> {
+) -> Result<(Vec<Vec<f64>>, Kinds)> {
     let mut kinds = kinds.clone();
     let mut miss: Vec<f64> = kinds
         .missing
@@ -1076,7 +1080,7 @@ fn shared_bins(
         out.push(flat[at..at + n].to_vec());
         at += n;
     }
-    Bins::with_cuts(x, out, kinds, true)
+    Ok((out, kinds))
 }
 
 /// The constant raw score that best fits the whole group's targets.
@@ -1555,16 +1559,10 @@ fn boost_in(
     let mut buf = Vec::new();
     // A device takes the codes by columns.
     let by_rows = params.device == Device::Cpu || n <= EXACT_ROWS;
-    let (mut bins, base) = if shared.on() {
-        (
-            shared_bins(&prep.x, y, params.max_bins, &prep.kinds, shared)?,
-            shared_base(obj, y, shared)?,
-        )
+    let base = if shared.on() {
+        shared_base(obj, y, shared)?
     } else {
-        (
-            Bins::for_targets(&prep.x, y, params.max_bins, &prep.kinds, by_rows)?,
-            obj.base(y, &mut buf)?,
-        )
+        obj.base(y, &mut buf)?
     };
     let allowed = &prep.features;
     let da = allowed.len();
@@ -1638,8 +1636,14 @@ fn boost_in(
              colsample_bynode, or one tree for more than 8 classes",
         ));
     }
+    let plan = match params.plan {
+        Some(p) => p,
+        None => settle(params, obj, x, y, [!free, lines_fit], total, shared)?,
+    };
+    let lines = plan.lines;
+    let (max_bins, kinds) = (params.max_bins, &prep.kinds);
     // What a device takes.
-    let far = y.iter().any(|y| (y - base[0]).abs() >= MOST);
+    let far = par::sum(y, |y| f64::from(u8::from((y - base[0]).abs() >= MOST))) > 0.0;
     let far = shared.max(usize::from(far))? > 0;
     let simple = n > EXACT_ROWS
         && !far
@@ -1651,12 +1655,43 @@ fn boost_in(
         && node_features == d
         && !by_level
         && params.monotone.iter().all(|&m| m == 0)
-        && bins.kinds.cats.iter().all(|&c| c == 0);
+        && prep.kinds.cats.iter().all(|&c| c == 0);
+    // It sorts a large table into bins itself, those of some of its rows.
+    let sorting = params.device != Device::Cpu && simple && n > CUT_SAMPLE && !params.sorts;
+    let (mut raw, mut some) = (Vec::new(), None);
+    let (mut bins, mut liner) = match (shared.on(), lines) {
+        (true, _) => {
+            let (cuts, kinds) = shared_cuts(&prep.x, y, max_bins, kinds, shared)?;
+            if lines {
+                let (bins, liner) = Liner::at_cuts(&prep.x, (cuts, kinds), shared)?;
+                (bins, Some(liner))
+            } else {
+                (Bins::with_cuts(&prep.x, cuts, kinds, true)?, None)
+            }
+        }
+        // Where all rows place the cuts, these are at the targets' jumps from the start.
+        (false, false) if n <= CUT_SAMPLE => {
+            let bins = Bins::for_targets(&prep.x, y, max_bins, kinds, by_rows)?;
+            (bins, None)
+        }
+        (false, _) if sorting => {
+            let (bins, liner, all) = Liner::of_some(&prep.x, max_bins, kinds, Raw::new)?;
+            (raw, some) = (all, Some(sketch::targets(y)?));
+            (bins, Some(liner))
+        }
+        (false, _) => {
+            let rows = by_rows && n <= CUT_SAMPLE;
+            let (mut bins, mut liner) = Liner::with_bins(&prep.x, y, max_bins, kinds, rows)?;
+            if n > CUT_SAMPLE {
+                liner.move_cuts(&mut bins, y)?;
+            }
+            (bins, lines.then_some(liner))
+        }
+    };
     // Settings that the CPU takes should not hide a missing device.
     params.device.check()?;
     let mut device = forged::Task {
         device: params.device,
-        bins: &bins,
         y,
         k,
         from: if matches!(obj, Obj::Squared) {
@@ -1677,13 +1712,9 @@ fn boost_in(
         min_gain: 2.0 * params.gamma,
         learning_rate: params.learning_rate,
         even: false,
+        lined: lines,
     };
-    let handing = params.device != Device::Cpu && simple && device.fits();
-    let plan = match params.plan {
-        Some(p) => p,
-        None => settle(params, obj, x, y, [!free, lines_fit], total, shared)?,
-    };
-    let lines = plan.lines;
+    let handing = params.device != Device::Cpu && simple && device.fits(&bins);
     (device.even, device.cap) = (plan.even, cap(lines));
     let draw = match obj {
         Obj::Squared => want(lines),
@@ -1724,13 +1755,9 @@ fn boost_in(
         min_child_weight: params.min_child_weight,
     };
     let mut importance = try_vec(d, 0.0)?;
-    let mut liner = if lines {
-        Some(Liner::new(&prep.x, &bins, shared)?)
-    } else {
-        None
-    };
-    let mut whole = match &liner {
-        Some(liner) => start(liner, &bins, obj, y, &base, params.lambda, shared)?,
+    let ys = some.as_deref().unwrap_or(y);
+    let mut whole = match liner.as_ref().filter(|_| lines) {
+        Some(liner) => start(liner, &bins, obj, ys, &base, params.lambda, shared)?,
         None => Vec::new(),
     };
     // Trees would have gained as much in many steps, each of which leaves
@@ -1740,21 +1767,35 @@ fn boost_in(
         importance[f] += gain / (1.0 - left).max(params.learning_rate);
     }
     if handing {
-        let mut first = try_vec(nk, 0.0f32)?;
-        for (c, (first, base)) in first.chunks_exact_mut(n).zip(&base).enumerate() {
-            let from = base - device.from;
-            first.fill(from as f32);
-            if let (Some(liner), Some(line)) = (&liner, whole.get(c)) {
-                liner.add_whole(line, &bins, first, 1, 1, |s, _, v| {
-                    s[0] = (from + v) as f32;
-                });
+        let mut first = Vec::new();
+        if !sorting {
+            first = try_vec(nk, 0.0f32)?;
+            for (c, (first, base)) in first.chunks_exact_mut(n).zip(&base).enumerate() {
+                let from = base - device.from;
+                first.fill(from as f32);
+                if let (Some(liner), Some(line)) = (&liner, whole.get(c)) {
+                    liner.add_whole(line, &bins, first, 1, 1, |s, _, v| {
+                        s[0] = (from + v) as f32;
+                    });
+                }
             }
         }
+        let lines = whole.clone();
+        let from = if sorting {
+            Start::Table {
+                x: &prep.x,
+                raw: &raw,
+                base: &base,
+                lines: &lines,
+            }
+        } else {
+            Start::Scores(&first)
+        };
         let grown = device.grow(
-            &first,
+            (&mut bins, liner.as_mut()),
+            &from,
             params.n_rounds,
             watch.is_some(),
-            liner.as_ref(),
             &mut importance,
             |round, trees| {
                 for (t, line) in trees.iter_mut().zip(whole.drain(..)) {
@@ -1770,9 +1811,14 @@ fn boost_in(
         if let Some(trees) = grown {
             return Ok(finish(trees, base, watch, d, importance, multi));
         }
-        // Too uneven for whole numbers: from the start, on the CPU.
+    }
+    if handing || sorting {
+        // From the start, with all values in bins, and if they were, on the CPU: the
+        // statistics are too uneven for whole numbers.
+        let device = if sorting { params.device } else { Device::Cpu };
         let params = BoostParams {
-            device: Device::Cpu,
+            device,
+            sorts: true,
             ..params.clone()
         };
         return boost_in(steps, &params, obj, x, y, given, rng, shared);

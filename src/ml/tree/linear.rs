@@ -13,18 +13,20 @@
 //! along the first and the other way along the second, and no loss would tell
 //! how wild what they say within a bin is.
 
-use super::bins::{Bins, CUT_SAMPLE};
+use super::bins::{Bins, Finder, Inner, Kinds, Place, CUT_SAMPLE, SIDE as STEP};
 use super::group::Shared;
 use super::grow::{Tree, LEAF, NO_SET};
+use super::jumps::{self, Scale};
 use super::quant::TOO_LARGE;
 use super::sampled::{descend, BLOCK};
+use super::sketch::{each, sides};
 use crate::engine::LeafSums;
 use crate::error::Result;
 use crate::linalg::Matrix;
 use crate::ml::{par, try_vec};
 use looma::prelude::*;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// The most features of a line: those split on nearest to the leaf.
 const MOST: usize = 7;
@@ -78,6 +80,11 @@ impl Whole {
         self.value *= by;
         self.terms.iter_mut().for_each(|t| t.slope *= by);
         self.gains.iter_mut().for_each(|g| *g *= by);
+    }
+
+    /// The line's value at the features' means, and each feature's part in it.
+    pub fn parts(&self) -> (f64, &[Term]) {
+        (self.value, &self.terms)
     }
 
     /// Each feature's part in the line, and what it gains.
@@ -177,6 +184,8 @@ pub(super) struct Liner {
     ends: Vec<[f64; 2]>,
     /// The variance of each that is but rounding.
     least: Vec<f64>,
+    /// How each value's place in its bin was worked out, for features that are amounts.
+    places: Vec<Option<Place>>,
     /// Every row's leaf in the last tree, if it has at most 256, and if it
     /// has more.
     leaves: Vec<u8>,
@@ -773,7 +782,7 @@ fn within([from, by]: [f32; 2], at: u8) -> f32 {
 
 /// The means of the bins, of these counts and sums, that hold the row a share
 /// `cut` of all from the first and the one as far from the last.
-fn most_of(sums: &[[f64; 2]; 256], cut: f64) -> [f64; 2] {
+fn most_of(sums: &[[f64; 4]; 256], cut: f64) -> [f64; 2] {
     let total: f64 = sums.iter().map(|s| s[0]).sum();
     let (mut before, mut lo, mut hi) = (0.0, 0.0, 0.0);
     for s in sums.iter().filter(|s| s[0] > 0.0) {
@@ -807,154 +816,273 @@ fn run(q: usize, n: usize) -> Range<usize> {
     from..n.min(from + CHUNK)
 }
 
-/// What the bins of each feature hold, by code: how many values, the sum of how far
-/// these are from about the feature's middle, and what is largest of the
-/// negated values and of the values.
+/// What a feature's bins hold, by code: how many values, the sum of how far these are
+/// from about the feature's middle, and what is largest of the negated values and of
+/// the values.
+#[derive(Clone)]
 struct Held {
-    sums: Vec<[[f64; 2]; 256]>,
-    sides: Vec<[[f64; 2]; 256]>,
-}
-
-/// What values of a feature count as, for working out where in their bins they are.
-struct Place {
-    /// By code, where the bin starts and how many of its 256ths are as wide as 1, or
-    /// its only value and 0.
-    bins: [[f64; 2]; 256],
-    ends: [f64; 2],
-    /// How far from that value is but rounding.
-    round: f64,
+    near: f64,
+    bins: [[f64; 4]; 256],
 }
 
 impl Held {
-    /// What the runs of rows hold. `near` has about the middle of each feature.
-    fn new(x: &Matrix, bins: &Bins, near: &[f64], shared: Shared<'_>) -> Result<Self> {
-        let (n, d) = (bins.n, bins.d);
-        let count = runs(n);
-        let none = [[f64::NEG_INFINITY; 2]; 256];
-        let cells = d.checked_mul(4 * 256).ok_or(TOO_LARGE)?;
-        let blocks = par::block_count(count * CHUNK, cells).min(count.max(1));
-        let mut parts = try_vec(blocks, (Vec::new(), Vec::new()))?;
-        for (sums, sides) in &mut parts {
-            (*sums, *sides) = (try_vec(d, [[0.0f64; 2]; 256])?, try_vec(d, none)?);
-        }
-        par::blocks(&mut parts, count, 4 * d * CHUNK, |own, (sums, sides)| {
-            for rows in own.map(|q| run(q, n)) {
-                let data = &x.as_slice()[rows.start * d..rows.end * d];
-                let to = sums.iter_mut().zip(&mut *sides).zip(near);
-                for (f, ((sums, sides), near)) in to.enumerate() {
-                    let codes = &bins.column(f)[rows.clone()];
-                    for (&c, row) in codes.iter().zip(data.chunks_exact(d)) {
-                        let (c, v) = (usize::from(c), row[f]);
-                        if !v.is_nan() {
-                            sums[c] = [sums[c][0] + 1.0, sums[c][1] + (v - near)];
-                            sides[c] = [sides[c][0].max(-v), sides[c][1].max(v)];
-                        }
-                    }
+    const NONE: Self = Self {
+        near: 0.0,
+        bins: [[0.0, 0.0, f64::NEG_INFINITY, f64::NEG_INFINITY]; 256],
+    };
+
+    /// What the bins between `cuts` have of these `values`.
+    fn of(values: &[f64], cuts: &[f64]) -> Self {
+        let mut out = Self {
+            near: cuts.get(cuts.len() / 2).copied().unwrap_or(0.0),
+            ..Self::NONE
+        };
+        let finder = Finder::<512>::new(cuts);
+        sides(values, None, |v, _| {
+            let at = finder.place(v);
+            for (v, at) in v.iter().zip(at) {
+                if !v.is_nan() {
+                    let to = &mut out.bins[at as usize % 256];
+                    let [count, sum, lo, hi] = *to;
+                    *to = [count + 1.0, sum + (v - out.near), lo.max(-v), hi.max(*v)];
                 }
             }
         });
-        let all = parts.into_iter().reduce(|mut a, b| {
-            let (sums, sides) = (a.0.as_flattened_mut(), a.1.as_flattened_mut());
-            for (a, b) in sums.iter_mut().zip(b.0.as_flattened()) {
-                *a = [a[0] + b[0], a[1] + b[1]];
-            }
-            for (a, b) in sides.iter_mut().zip(b.1.as_flattened()) {
-                *a = [a[0].max(b[0]), a[1].max(b[1])];
-            }
-            a
-        });
-        let (mut sums, mut sides) = all.unwrap_or_default();
-        shared.sum(sums.as_flattened_mut().as_flattened_mut())?;
-        shared.most(sides.as_flattened_mut().as_flattened_mut())?;
-        Ok(Self { sums, sides })
+        out
     }
 
-    /// The least and the largest value of feature `f`.
-    fn ends(&self, f: usize) -> [f64; 2] {
-        let all = self.sides[f].iter();
-        let [lo, hi] = all.fold([f64::NEG_INFINITY; 2], |a, s| {
-            [a[0].max(s[0]), a[1].max(s[1])]
+    /// Adds up what the members of a group have.
+    fn share(all: &mut [Self], shared: Shared<'_>) -> Result<()> {
+        if !shared.on() {
+            return Ok(());
+        }
+        let mut sums = try_vec(all.len() * 512, 0.0)?;
+        let mut sides = try_vec(all.len() * 512, 0.0)?;
+        let bins = || all.iter().flat_map(|h| &h.bins);
+        for ((b, s), m) in bins()
+            .zip(sums.as_chunks_mut().0)
+            .zip(sides.as_chunks_mut().0)
+        {
+            (*s, *m) = ([b[0], b[1]], [b[2], b[3]]);
+        }
+        shared.sum(&mut sums)?;
+        shared.most(&mut sides)?;
+        let told = sums.as_chunks().0.iter().zip(sides.as_chunks().0);
+        for (b, (s, m)) in all.iter_mut().flat_map(|h| &mut h.bins).zip(told) {
+            let ([count, sum], [lo, hi]): (&[f64; 2], &[f64; 2]) = (s, m);
+            *b = [*count, *sum, *lo, *hi];
+        }
+        Ok(())
+    }
+
+    /// The least and the largest value.
+    fn ends(&self) -> [f64; 2] {
+        let [lo, hi] = (self.bins.iter()).fold([f64::NEG_INFINITY; 2], |a, b| {
+            [a[0].max(b[2]), a[1].max(b[3])]
         });
         [-lo, hi]
     }
 
-    /// Whether the bin of feature `f` with code `c` has one value, give or take
-    /// `round`.
-    fn one(&self, f: usize, c: usize, round: f64) -> bool {
-        let [lo, hi] = self.sides[f][c];
-        self.sums[f][c][0] > 0.0 && hi + lo <= round
+    /// Whether the bin with code `c` has one value, give or take `round`.
+    fn one(&self, c: usize, round: f64) -> bool {
+        let [count, _, lo, hi] = self.bins[c];
+        count > 0.0 && hi + lo <= round
     }
 }
 
-/// Works out which 256th of their bins all rows' values are in, for the features that
-/// have a place, and marks the codes, by feature, whose only value is not
-/// that of every row.
-fn sort_in(
-    x: &Matrix,
-    bins: &Bins,
-    places: &[Option<Place>],
-    fine: &mut [Vec<u8>],
-    odd: &[AtomicBool],
-) {
-    let (n, d) = (bins.n, bins.d);
-    let mut columns: Vec<_> = fine.iter_mut().map(|f| f.chunks_mut(CHUNK)).collect();
-    // By chunk, then by feature, nothing for those that have no column.
-    let mut parts: Vec<&mut [u8]> = Vec::with_capacity(n.div_ceil(CHUNK) * d);
-    for _ in 0..n.div_ceil(CHUNK) {
-        parts.extend(columns.iter_mut().map(|c| c.next().unwrap_or_default()));
-    }
-    let one = |(q, own): (usize, &mut [&mut [u8]])| {
-        let rows = q * CHUNK..n.min((q + 1) * CHUNK);
-        let data = &x.as_slice()[rows.start * d..rows.end * d];
-        let mut none = [0u8; CHUNK];
-        for ((f, place), out) in places.iter().enumerate().zip(own) {
-            let Some(place) = place else { continue };
-            let out = if out.is_empty() {
-                &mut none[..rows.len()]
-            } else {
-                &mut **out
-            };
-            let codes = &bins.column(f)[rows.clone()];
-            let apart = super::simd::wide(
-                #[inline(always)]
-                || {
-                    let mut apart = false;
-                    for ((o, &c), row) in out.iter_mut().zip(codes).zip(data.chunks_exact(d)) {
-                        let [from, by] = place.bins[usize::from(c)];
-                        let v = row[f].max(place.ends[0]).min(place.ends[1]);
-                        *o = ((v - from) * by) as u8;
-                        apart |= (by == 0.0) & ((v - from).abs() > place.round);
-                    }
-                    apart
-                },
-            );
-            if apart {
-                for (&c, row) in codes.iter().zip(data.chunks_exact(d)) {
-                    let [from, by] = place.bins[usize::from(c)];
-                    let v = row[f].max(place.ends[0]).min(place.ends[1]);
-                    if by == 0.0 && (v - from).abs() > place.round && !row[f].is_nan() {
-                        odd[f * 256 + usize::from(c)].store(true, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
+/// What is known of a feature's values.
+#[derive(Clone)]
+struct Look {
+    mid: f64,
+    /// As [`Liner`] and [`Values`] have them.
+    ends: [f64; 2],
+    least: f64,
+    means: [f32; 256],
+    /// The bins' only values, by code, where they have but one.
+    ones: [Option<f64>; 256],
+}
+
+impl Look {
+    const NONE: Self = Self {
+        mid: 0.0,
+        ends: [0.0; 2],
+        least: 0.0,
+        means: [0.0; 256],
+        ones: [None; 256],
     };
-    if n * d < par::MIN_PARALLEL_WORK {
-        parts.chunks_mut(d).enumerate().for_each(one);
-    } else {
-        parts.par_chunks_mut(d).enumerate().for_each(one);
+
+    /// By what the bins between `cuts` hold.
+    fn new(held: &Held, cuts: &[f64]) -> Self {
+        let mut out = Self::NONE;
+        let (near, mut ends) = (held.near, held.ends());
+        let (count, sum) = (held.bins.iter()).fold((0.0, 0.0), |a, b| (a.0 + b[0], a.1 + b[1]));
+        if !(count > 0.0) {
+            return out;
+        }
+        // Rows that were not looked at are beyond some cuts.
+        if let (Some(&lo), Some(&hi)) = (cuts.first(), cuts.last()) {
+            ends = [ends[0].min(lo), ends[1].max(hi)];
+        }
+        let [lo, hi] = most_of(&held.bins, 0.01);
+        if lo < hi {
+            let far = FAR * (hi - lo);
+            let (lo, hi) = (near + lo - far, near + hi + far);
+            ends = ends.map(|v| v.max(lo).min(hi));
+        }
+        let mid = near + sum / count;
+        let round = ROUND[0] * (ends[1] - ends[0]) + ROUND[1] * mid.abs();
+        for (c, b) in held.bins.iter().enumerate().filter(|(_, b)| b[0] > 0.0) {
+            let mean = (near + b[1] / b[0]).max(ends[0]).min(ends[1]);
+            out.means[c] = (mean - mid) as f32;
+            out.ones[c] = held.one(c, round).then_some(mean);
+        }
+        (out.mid, out.ends, out.least) = (mid, ends, round.powi(2));
+        out
     }
+
+    /// How the bins between `cuts`, some of which have only one value, lie, and that as
+    /// [`Values`] has it.
+    fn place(&self, cuts: &[f64]) -> (Place, [[f32; 2]; 256]) {
+        let mut spans = [[0.0; 2]; 256];
+        let mut place = Place {
+            bins: [[0.0, 1.0]; 256],
+            ends: self.ends,
+            round: self.least.sqrt(),
+        };
+        for (c, one) in self.ones.iter().enumerate().take(cuts.len() + 1) {
+            let [from, to] = span(cuts, self.ends, [c; 2]);
+            let only = one.or((from >= to).then_some(from));
+            (place.bins[c], spans[c]) = if let Some(only) = only {
+                ([only, 0.0], [(only - self.mid) as f32, 0.0])
+            } else {
+                let by = (to - from) / 256.0;
+                ([from, 1.0 / by], [(from - self.mid) as f32, by as f32])
+            };
+        }
+        (place, spans)
+    }
+}
+
+/// Where the values of a feature with codes `lo..=hi` are from and to.
+fn span(cuts: &[f64], ends: [f64; 2], [lo, hi]: [usize; 2]) -> [f64; 2] {
+    let after = |c: usize| cuts.get(c).copied().unwrap_or(ends[1]);
+    let from = lo.checked_sub(1).map_or(ends[0], after);
+    [from, after(hi)].map(|v| v.max(ends[0]).min(ends[1]))
+}
+
+/// A feature of some rows.
+struct Told<'a, T> {
+    codes: &'a mut [u8],
+    fine: Vec<u8>,
+    cuts: Vec<f64>,
+    look: Look,
+    place: Place,
+    spans: [[f32; 2]; 256],
+    told: Option<T>,
+}
+
+/// What a feature is like once its cuts have moved.
+#[derive(Clone)]
+pub(super) struct Moved {
+    cuts: Vec<f64>,
+    place: Place,
+    /// As [`Values`] has them.
+    spans: [[f32; 2]; 256],
+    means: [f32; 256],
 }
 
 impl Liner {
-    pub fn new(x: &Matrix, bins: &Bins, shared: Shared<'_>) -> Result<Self> {
-        let (n, d) = (bins.n, bins.d);
-        // Each feature's middle cut, which sums are taken from first.
-        let near: Vec<f64> = (bins.cuts.iter())
-            .map(|c| c.get(c.len() / 2).copied().unwrap_or(0.0))
-            .collect();
-        let held = Held::new(x, bins, &near, shared)?;
-        let mut out = Self {
+    /// The bins of `x` for the targets `y`, as [`Bins::for_targets`] has them, and what
+    /// lines in them need. Where not all rows place the cuts, these are yet to be moved to
+    /// the targets' jumps.
+    pub fn with_bins(
+        x: &Matrix,
+        y: &[f64],
+        max_bins: usize,
+        kinds: &Kinds,
+        rows: bool,
+    ) -> Result<(Bins, Self)> {
+        let y = Some(y).filter(|y| y.len() <= CUT_SAMPLE);
+        let (cuts, held) = Bins::cuts_and(x, y, max_bins, kinds, Held::NONE, Held::of)?;
+        Self::over(x, (cuts, kinds.clone()), held, rows, Shared(None))
+    }
+
+    /// The bins of `x` at the given cuts, which all members of a group have, and what
+    /// lines in them need.
+    pub fn at_cuts(
+        x: &Matrix,
+        (cuts, kinds): (Vec<Vec<f64>>, Kinds),
+        shared: Shared<'_>,
+    ) -> Result<(Bins, Self)> {
+        let mut held = try_vec(cuts.len(), Held::NONE)?;
+        each(x, &mut held, |f, values, held, _| {
+            *held = Held::of(values, &cuts[f]);
+        })?;
+        Held::share(&mut held, shared)?;
+        Self::over(x, (cuts, kinds), held, true, shared)
+    }
+
+    /// The bins of those rows of `x` that place its cuts, what lines in them need, and
+    /// what `tell` makes of each feature's values there, their codes, its cuts and
+    /// its place. No feature may be of categories.
+    pub fn of_some<T: Send>(
+        x: &Matrix,
+        max_bins: usize,
+        kinds: &Kinds,
+        tell: impl Fn(&[f64], &[u8], &[f64], &Place) -> T + Sync,
+    ) -> Result<(Bins, Self, Vec<T>)> {
+        Bins::check(x, max_bins, kinds)?;
+        let (n, d) = (x.rows().min(CUT_SAMPLE), x.cols());
+        let mut cols = try_vec(n * d, 0u8)?;
+        let mut all = Vec::with_capacity(d);
+        for codes in cols.chunks_mut(n.max(1)) {
+            let (place, spans) = Look::NONE.place(&[]);
+            all.push(Told {
+                codes,
+                fine: try_vec(n, 0u8)?,
+                cuts: Vec::new(),
+                look: Look::NONE,
+                place,
+                spans,
+                told: None,
+            });
+        }
+        each(x, &mut all, |f, values, out, sorter| {
+            out.cuts = kinds.cuts(f, values, None, max_bins, sorter);
+            out.look = Look::new(&Held::of(values, &out.cuts), &out.cuts);
+            (out.place, out.spans) = out.look.place(&out.cuts);
+            let miss = (out.cuts.len() + 1) as u8;
+            let finder = Finder::<512>::new(&out.cuts);
+            let mut to = out.codes.chunks_mut(STEP).zip(out.fine.chunks_mut(STEP));
+            sides(values, None, |v, _| {
+                let (at, Some((codes, fine))) = (finder.place(v), to.next()) else {
+                    return;
+                };
+                for ((c, v), at) in codes.iter_mut().zip(v).zip(&at) {
+                    *c = if v.is_nan() { miss } else { *at as u8 };
+                }
+                // All of these values were looked at, so that none is odd.
+                out.place.sort(v, &at, fine);
+            });
+            out.told = Some(tell(values, out.codes, &out.cuts, &out.place));
+        })?;
+        let mut out = Self::empty(n, d)?;
+        let (mut cuts, mut told) = (Vec::with_capacity(d), Vec::with_capacity(d));
+        for (f, c) in all.into_iter().enumerate() {
+            out.look(f, &c.look);
+            if c.place.parts(c.cuts.len()) {
+                out.at.fine[f] = c.fine;
+            }
+            out.at.spans[f] = c.spans;
+            out.places.push(Some(c.place));
+            cuts.push(c.cuts);
+            told.extend(c.told);
+        }
+        Ok((Bins::of_columns(n, cols, cuts, kinds.clone()), out, told))
+    }
+
+    fn empty(n: usize, d: usize) -> Result<Self> {
+        Ok(Self {
             at: Values {
                 mids: try_vec(d, 0.0)?,
                 spans: try_vec(d, [[0.0f32; 2]; 256])?,
@@ -963,98 +1091,170 @@ impl Liner {
             },
             ends: try_vec(d, [0.0; 2])?,
             least: try_vec(d, 0.0)?,
+            places: Vec::new(),
             leaves: try_vec(n, 0u8)?,
             many: Vec::new(),
             sums: Vec::new(),
             draft: Draft::default(),
-        };
-        // The bins' only values, by feature and code, where they have but one.
-        let mut ones = try_vec(d, [None; 256])?;
-        for f in 0..d {
-            let (sums, mut ends) = (&held.sums[f], held.ends(f));
-            let (count, sum) = sums
-                .iter()
-                .fold((0.0, 0.0), |a, s| (a.0 + s[0], a.1 + s[1]));
-            if !(count > 0.0) {
-                continue;
-            }
-            // Rows that were not looked at are beyond some cuts.
-            if let (Some(&lo), Some(&hi)) = (bins.cuts[f].first(), bins.cuts[f].last()) {
-                ends = [ends[0].min(lo), ends[1].max(hi)];
-            }
-            let [lo, hi] = most_of(sums, 0.01);
-            if lo < hi {
-                let far = FAR * (hi - lo);
-                let (lo, hi) = (near[f] + lo - far, near[f] + hi + far);
-                ends = ends.map(|v| v.max(lo).min(hi));
-            }
-            let mid = near[f] + sum / count;
-            let round = ROUND[0] * (ends[1] - ends[0]) + ROUND[1] * mid.abs();
-            for (c, s) in sums.iter().enumerate().filter(|(_, s)| s[0] > 0.0) {
-                let mean = (near[f] + s[1] / s[0]).max(ends[0]).min(ends[1]);
-                out.at.means[f][c] = (mean - mid) as f32;
-                ones[f][c] = held.one(f, c, round).then_some(mean);
-            }
-            (out.at.mids[f], out.ends[f], out.least[f]) = (mid, ends, round.powi(2));
-        }
-        // Rows that were not looked at may have other values.
-        let mut of: Vec<usize> = (0..d).filter(|&f| !bins.kinds.is_cat(f)).collect();
-        while !of.is_empty() {
-            let mut places: Vec<Option<Place>> = (0..d).map(|_| None).collect();
-            for &f in &of {
-                places[f] = Some(out.place(bins, f, &ones[f])?);
-            }
-            let odd: Vec<AtomicBool> = (0..d * 256).map(|_| AtomicBool::new(false)).collect();
-            sort_in(x, bins, &places, &mut out.at.fine, &odd);
-            let mut odd: Vec<f64> = (odd.into_iter())
-                .map(|o| f64::from(u8::from(o.into_inner())))
-                .collect();
-            shared.most(&mut odd)?;
-            of.clear();
-            for (f, odd) in odd.as_chunks::<256>().0.iter().enumerate() {
-                for (one, _) in ones[f].iter_mut().zip(odd).filter(|o| *o.1 > 0.0) {
-                    if one.take().is_some() && of.last() != Some(&f) {
-                        of.push(f);
-                    }
-                }
-            }
-        }
-        Ok(out)
+        })
     }
 
-    /// Lays out the bins of feature `f`, some of which have only `one` value, and makes
-    /// room for where in the others its values are.
-    fn place(&mut self, bins: &Bins, f: usize, one: &[Option<f64>; 256]) -> Result<Place> {
-        let (ends, mid) = (self.ends[f], self.at.mids[f]);
-        let mut place = Place {
-            bins: [[0.0, 1.0]; 256],
-            ends,
-            round: self.least[f].sqrt(),
-        };
-        let mut whole = true;
-        for (c, one) in one.iter().enumerate().take(bins.cuts[f].len() + 1) {
-            let [from, to] = self.span(bins, f, [c; 2]);
-            let only = one.or((from >= to).then_some(from));
-            (place.bins[c], self.at.spans[f][c]) = if let Some(only) = only {
-                ([only, 0.0], [(only - mid) as f32, 0.0])
-            } else {
-                whole = false;
-                let by = (to - from) / 256.0;
-                ([from, 1.0 / by], [(from - mid) as f32, by as f32])
+    /// Writes down what is known of feature `f`.
+    fn look(&mut self, f: usize, look: &Look) {
+        (self.at.mids[f], self.at.means[f]) = (look.mid, look.means);
+        (self.ends[f], self.least[f]) = (look.ends, look.least);
+    }
+
+    fn over(
+        x: &Matrix,
+        (mut cuts, mut kinds): (Vec<Vec<f64>>, Kinds),
+        held: Vec<Held>,
+        rows: bool,
+        shared: Shared<'_>,
+    ) -> Result<(Bins, Self)> {
+        let (n, d) = x.shape();
+        let mut out = Self::empty(n, d)?;
+        let mut looks: Vec<Look> = (held.iter().zip(&cuts))
+            .map(|(held, cuts)| Look::new(held, cuts))
+            .collect();
+        for (f, look) in looks.iter().enumerate() {
+            out.look(f, look);
+        }
+        loop {
+            let mut inner = Inner {
+                places: Vec::with_capacity(d),
+                fine: std::mem::take(&mut out.at.fine),
+                odd: (0..d * 256).map(|_| AtomicBool::new(false)).collect(),
             };
+            for (f, cuts) in cuts.iter().enumerate() {
+                inner.places.push(None);
+                if kinds.is_cat(f) {
+                    continue;
+                }
+                let (place, spans) = looks[f].place(cuts);
+                if inner.fine[f].is_empty() && place.parts(cuts.len()) {
+                    inner.fine[f] = try_vec(n, 0u8)?;
+                }
+                (inner.places[f], out.at.spans[f]) = (Some(place), spans);
+            }
+            let bins = Bins::with_places(x, cuts, kinds, rows, Some(&mut inner))?;
+            (out.at.fine, out.places) = (inner.fine, inner.places);
+            // Rows that were not looked at may have other values than a bin's only one.
+            let mut odd = try_vec(inner.odd.len(), 0.0)?;
+            for (to, o) in odd.iter_mut().zip(inner.odd) {
+                *to = f64::from(u8::from(o.into_inner()));
+            }
+            shared.most(&mut odd)?;
+            let mut again = false;
+            let ones = looks.iter_mut().flat_map(|l| &mut l.ones);
+            for (one, _) in ones.zip(&odd).filter(|o| *o.1 > 0.0) {
+                again |= one.take().is_some();
+            }
+            if !again {
+                return Ok((bins, out));
+            }
+            (cuts, kinds) = (bins.cuts, bins.kinds);
         }
-        if !whole && self.at.fine[f].is_empty() {
-            self.at.fine[f] = try_vec(bins.n, 0u8)?;
-        }
-        Ok(place)
     }
 
-    /// Where the values of feature `f` with codes `lo..=hi` are from and to.
-    fn span(&self, bins: &Bins, f: usize, [lo, hi]: [usize; 2]) -> [f64; 2] {
-        let (cuts, ends) = (&bins.cuts[f], self.ends[f]);
-        let after = |c: usize| cuts.get(c).copied().unwrap_or(ends[1]);
-        let from = lo.checked_sub(1).map_or(ends[0], after);
-        [from, after(hi)].map(|v| v.max(ends[0]).min(ends[1]))
+    /// Moves the cuts of `bins` to where the targets `y` of all their rows jump, as
+    /// [`jumps`] says, and the rows with them.
+    pub fn move_cuts(&mut self, bins: &mut Bins, y: &[f64]) -> Result<()> {
+        let Some(scale) = Scale::of(y) else {
+            return Ok(());
+        };
+        let marks = scale.marks(y)?;
+        let mut fine = std::mem::take(&mut self.at.fine);
+        let mut all = try_vec(bins.d, Ok(None))?;
+        {
+            let (this, cuts) = (&*self, &bins.cuts);
+            let cols = bins.cols.par_chunks_mut(bins.n.max(1));
+            (cols
+                .zip(fine.par_iter_mut())
+                .zip(all.par_iter_mut())
+                .enumerate())
+            .filter(|(_, ((_, fine), _))| !fine.is_empty())
+            .for_each(|(f, ((codes, fine), out))| {
+                *out = try_vec(jumps::PARTS, 0).and_then(|mut sums| {
+                    let Some(sums) = sums.first_chunk_mut() else {
+                        return Ok(None);
+                    };
+                    jumps::add(codes, fine, &marks, sums);
+                    let Some((moved, ways)) = this.moved(&cuts[f], f, sums)? else {
+                        return Ok(None);
+                    };
+                    jumps::send(codes, fine, &ways);
+                    Ok(Some(moved))
+                });
+            });
+        }
+        self.at.fine = fine;
+        for (f, moved) in all.into_iter().enumerate() {
+            if let Some(moved) = moved? {
+                self.take(f, moved, &mut bins.cuts[f]);
+            }
+        }
+        Ok(())
+    }
+
+    /// What feature `f` is like once its `cuts` have moved by the `sums` of its parts,
+    /// if any do, and where its values go.
+    pub fn moved(
+        &self,
+        cuts: &[f64],
+        f: usize,
+        sums: &[u64; jumps::PARTS],
+    ) -> Result<Option<(Moved, Vec<[u8; 2]>)>> {
+        let Some(old) = self.place_of(f) else {
+            return Ok(None);
+        };
+        let moves = jumps::moves(sums, cuts, old);
+        if moves.is_empty() {
+            return Ok(None);
+        }
+        let mut look = Look {
+            mid: self.at.mids[f],
+            ends: self.ends[f],
+            least: self.least[f],
+            means: self.at.means[f],
+            ones: old.bins.map(|[only, by]| (by == 0.0).then_some(only)),
+        };
+        for m in &moves {
+            look.ones[m.cut..m.cut + 2].fill(None);
+        }
+        let to = jumps::moved(cuts, &moves);
+        let (place, spans) = look.place(&to);
+        let ways = jumps::ways(&moves, cuts.len() + 1, old, &place)?;
+        let mut held = [[0.0; 2]; 256];
+        for (way, s) in ways.iter().zip(sums).filter(|s| *s.1 > 0) {
+            let [c, q] = way.map(usize::from);
+            let n = (s >> 32) as f64;
+            held[c][0] += n;
+            held[c][1] += n * f64::from(within(spans[c], q as u8));
+        }
+        for c in moves.iter().flat_map(|m| [m.cut, m.cut + 1]) {
+            look.means[c] = (held[c][1] / held[c][0].max(1.0)) as f32;
+        }
+        let moved = Moved {
+            cuts: to,
+            place,
+            spans,
+            means: look.means,
+        };
+        Ok(Some((moved, ways)))
+    }
+
+    /// The features that have bins of more than one value and cuts between them.
+    pub fn parted<'a>(&'a self, cuts: &'a [Vec<f64>]) -> impl Iterator<Item = usize> + 'a {
+        let parts = |f: usize| (self.place_of(f)).is_some_and(|p| p.parts(cuts[f].len()));
+        (0..cuts.len()).filter(move |&f| !cuts[f].is_empty() && parts(f))
+    }
+
+    /// Takes over what feature `f` is like now, and its `cuts`.
+    pub fn take(&mut self, f: usize, moved: Moved, cuts: &mut Vec<f64>) {
+        *cuts = moved.cuts;
+        self.places[f] = Some(moved.place);
+        (self.at.spans[f], self.at.means[f]) = (moved.spans, moved.means);
     }
 
     /// The line over all rows that takes the first Newton step, for the
@@ -1530,7 +1730,11 @@ impl Liner {
         let mut spans = [[0.0; 2]; MOST];
         for (q, &f) in path.iter().enumerate() {
             let f = f as usize;
-            spans[q] = self.span(bins, f, [s.lo[q], s.hi[q]].map(usize::from));
+            spans[q] = span(
+                &bins.cuts[f],
+                self.ends[f],
+                [s.lo[q], s.hi[q]].map(usize::from),
+            );
             least[q + 1] = self.least[f];
             wide[q + 1] = (spans[q][1] - spans[q][0]).max(0.0).powi(2) / 12.0;
         }
@@ -1588,6 +1792,12 @@ impl Liner {
             }
         }
         Ok((tops, table))
+    }
+
+    /// How values of feature `f` are put into 256ths of their bins, unless it is of
+    /// categories.
+    pub fn place_of(&self, f: usize) -> Option<&Place> {
+        self.places.get(f)?.as_ref()
     }
 
     /// Which 256th of its bin each value of feature `f` is in; nothing where each

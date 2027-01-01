@@ -351,7 +351,7 @@ pub(super) struct Slopes {
     /// By feature and code, what its values count as.
     table: Mem,
     /// Where in its bin each value is, by column as the codes.
-    fine: Mem,
+    pub(super) fine: Mem,
     /// By output, as are the turns of adding up and of adding to the scores.
     paths: Parts,
     lines: Parts,
@@ -451,7 +451,8 @@ impl Forge {
     /// code of each feature, where its bin starts, as a share of the furthest
     /// that the feature is from its mean, and a 256th of its width, or 0 if it
     /// counts as one value. `fine` has where in their bins the values of a feature
-    /// are, or nothing if all its bins count as one value.
+    /// are, or nothing if all its bins count as one value or the device has sorted the
+    /// rows itself.
     pub fn slope<'a>(
         &mut self,
         table: &[[f32; 2]],
@@ -467,13 +468,19 @@ impl Forge {
         let every = |words: usize| Parts::new(&self.dev, k, words);
         let mut to = new(2 * table.len())?;
         to.write(bytes_of(table.as_flattened()))?;
-        let mut places = new(super::words(stride * d))?;
+        let sorted = self.fine.take();
+        let mut places = match sorted {
+            Some(own) => own,
+            None => new(super::words(stride * d))?,
+        };
         for f in 0..d {
             let own = fine(f);
             if !(own.is_empty() || own.len() == n) {
                 return Err(StatError::InvalidParameter("a column of another length"));
             }
-            places.write_at(f * stride / 4, own)?;
+            if !own.is_empty() {
+                places.write_at(f * stride / 4, own)?;
+            }
         }
         self.slopes = Some(Slopes {
             k: Kernels::kept(&self.dev, self.plan.depth, self.plan.grad, k)?,

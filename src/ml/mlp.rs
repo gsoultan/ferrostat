@@ -55,7 +55,7 @@ impl Default for Config {
         Self {
             hidden: None,
             networks: None,
-            learning_rate: 0.015,
+            learning_rate: 0.012,
             weight_decay: None,
             batch_size: None,
             epochs: None,
@@ -155,8 +155,8 @@ macro_rules! setters {
                 self
             }
 
-            /// The highest learning rate, reached after 0.3 of the training
-            /// (default 0.015).
+            /// The highest learning rate, reached after a tenth of the training
+            /// (default 0.012).
             pub fn learning_rate(mut self, lr: f64) -> Self {
                 self.config.learning_rate = lr;
                 self
@@ -1333,6 +1333,9 @@ struct Guest {
     done: Result<()>,
 }
 
+/// The part of the training after which the learning rate is at its highest.
+const WARM: f64 = 0.1;
+
 /// The error of weights that are no numbers.
 const AWAY: StatError =
     StatError::InvalidParameter("the network's training ran away; lower the learning rate");
@@ -1438,7 +1441,7 @@ impl Task<'_> {
             let fill =
                 |i: usize, o: &mut [f32]| o.copy_from_slice(&self.xs[rows[i] as usize * d..][..d]);
             net.grads(rows.len(), self.goal(rows, batch), fill)?;
-            let rate = schedule::one_cycle(self.rate, steps, 0.3, at + k);
+            let rate = schedule::one_cycle(self.rate, steps, WARM, at + k);
             net.step(rows.len(), rate, self.decay)?;
             if alone {
                 self.steps.check()?;

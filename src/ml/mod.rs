@@ -185,11 +185,19 @@ pub trait Transform {
 /// A vector of `n` copies of `value`, reporting an allocation that cannot
 /// succeed as an error instead of aborting.
 pub(crate) fn try_vec<T: Clone>(n: usize, value: T) -> Result<Vec<T>> {
+    /// From so many bytes on the system gives out zeros page by page.
+    const LARGE: usize = 1 << 18;
     let mut v = Vec::new();
     v.try_reserve_exact(n)
         .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
-    v.resize(n, value);
-    Ok(v)
+    if size_of::<T>().saturating_mul(n) < LARGE {
+        v.resize(n, value);
+        return Ok(v);
+    }
+    // There is room, so that this can't fail. Zeros are not written here, and the
+    // threads that fill the vector get its pages side by side.
+    drop(v);
+    Ok(vec![value; n])
 }
 
 /// The first `len` items of `buf`, made longer with copies of `value` if need be;

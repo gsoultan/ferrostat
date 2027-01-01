@@ -44,7 +44,7 @@ pub(crate) use gpu::{pupils, school, school_names, seers, tensor_cores, twins};
 pub(crate) use gpu::{
     takes_pictures, Forge, Grad, Grown, LeafSums, NetEnter, NetGoal, NetMarks, NetPlan, NetRates,
     NetWays, Nets, PictureLayer, PicturePlan, PictureRates, PictureWeights, Pixels, Pupil, Seer,
-    Take, TreePlan, BATCH, KNOTS, MAX_DEPTH, PICTURE_SHARD,
+    Take, TreePlan, Values, BATCH, KNOTS, MAX_DEPTH, PICTURE_SHARD,
 };
 pub use graph::{DType, Engine, Lazy, Mark};
 pub use mesh::{Mesh, MeshStep, Spec, Traffic};
