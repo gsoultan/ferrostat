@@ -2,8 +2,9 @@
 //!
 //! `cargo run --release --example pictures -- DIR cifar|fashion|mnist [option=value]...`
 //!
-//! `warm=1` trains once more before the fit that is measured. With `FERROSTAT_CLOCK`
-//! in the environment it tells where a GPU's time went.
+//! `warm=1` trains once more before the fit that is measured, and `fits=N` measures as
+//! many, each from a seed of its own. With `FERROSTAT_CLOCK` in the environment it tells
+//! where a GPU's time went.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ferrostat::data::read_idx;
@@ -69,7 +70,8 @@ fn main() {
     let x = Pictures::new(&x, size).unwrap().planes();
     let tx = Pictures::new(&tx, size).unwrap().planes();
     let mut m = ConvClassifier::new().flips(data != "mnist");
-    let (mut seed, mut answers, mut warm, mut on) = (1, None, false, Device::Cpu);
+    let (mut seed, mut fits, mut answers, mut warm) = (1, 1, None, false);
+    let mut on = Device::Cpu;
     for a in &args[2..] {
         let (k, v) = a.split_once('=').unwrap();
         m = match k {
@@ -99,6 +101,10 @@ fn main() {
                 seed = v.parse().unwrap();
                 m
             }
+            "fits" => {
+                fits = v.parse().unwrap();
+                m
+            }
             _ => panic!("no option {k}"),
         };
     }
@@ -108,23 +114,31 @@ fn main() {
             eprintln!("the fit before: {times}");
         }
     }
-    let (t, before) = (Instant::now(), cost().0);
-    let mut m = m.fit(&x, &y, &mut Rng::seed_from_u64(seed)).unwrap();
-    let (took, used) = (t.elapsed().as_secs_f64(), cost().0 - before);
-    if let Some(times) = device_clock(on) {
-        eprintln!("the fit: {times}");
+    let mut all = Vec::new();
+    for seed in seed..seed + fits {
+        let (t, before) = (Instant::now(), cost().0);
+        let mut m = m.fit(&x, &y, &mut Rng::seed_from_u64(seed)).unwrap();
+        let (took, used) = (t.elapsed().as_secs_f64(), cost().0 - before);
+        if let Some(times) = device_clock(on) {
+            eprintln!("the fit: {times}");
+        }
+        if let Some(d) = answers {
+            m = m.to_device(d).unwrap();
+        }
+        let t = Instant::now();
+        let p = m.predict(&tx).unwrap();
+        let test = t.elapsed().as_secs_f64();
+        let right = p.iter().zip(&ty).filter(|(a, b)| a == b).count();
+        all.push(100.0 * right as f64 / ty.len() as f64);
+        println!(
+            "{data} {:?}: accuracy {:.2} | train {took:.1}s cpu {used:.1}s | test {test:.2}s | {:.0} MB",
+            &args[2..],
+            all[all.len() - 1],
+            cost().1,
+        );
     }
-    if let Some(d) = answers {
-        m = m.to_device(d).unwrap();
+    if all.len() > 1 {
+        let mean = all.iter().sum::<f64>() / all.len() as f64;
+        println!("{} fits: accuracy {mean:.3}", all.len());
     }
-    let t = Instant::now();
-    let p = m.predict(&tx).unwrap();
-    let test = t.elapsed().as_secs_f64();
-    let right = p.iter().zip(&ty).filter(|(a, b)| a == b).count();
-    println!(
-        "{data} {:?}: accuracy {:.2} | train {took:.1}s cpu {used:.1}s | test {test:.2}s | {:.0} MB",
-        &args[2..],
-        100.0 * right as f64 / ty.len() as f64,
-        cost().1,
-    );
 }

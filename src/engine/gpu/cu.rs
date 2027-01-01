@@ -165,6 +165,8 @@ pub(super) struct Cu {
     dialect: Dialect,
     /// Its processors, if they multiply small matrices of 16 bits.
     cores: usize,
+    /// Whether they also multiply small matrices of 8 bits.
+    bytes: bool,
     /// The compiled kernels by source. Also held while compiling: the
     /// compiler of ROCm 5 does not take two programs at once.
     kernels: Mutex<HashMap<String, u64>>,
@@ -292,6 +294,7 @@ impl Cu {
         if arch >= 80 {
             let n = attribute(&me.rt, PROCESSORS, handle)?;
             me.cores = usize::try_from(n).unwrap_or(0);
+            me.bytes = arch >= 89;
         }
         Ok(me)
     }
@@ -402,6 +405,7 @@ impl Cu {
                 .map_err(|_| FAILED)?,
             dialect,
             cores: 0,
+            bytes: false,
             kernels: Mutex::default(),
             products: Mutex::default(),
             mark: asleep.map(|e| (e, mark)),
@@ -419,7 +423,7 @@ impl Cu {
             wave: 0,
             half,
         };
-        (self.blas, self.cores) = (None, 0);
+        (self.blas, self.cores, self.bytes) = (None, 0, false);
         self
     }
 
@@ -723,6 +727,10 @@ impl Driver for Cu {
 
     fn cores(&self) -> usize {
         self.cores
+    }
+
+    fn bytes(&self) -> bool {
+        self.bytes
     }
 
     fn library(&self, g: &Gemm) -> bool {

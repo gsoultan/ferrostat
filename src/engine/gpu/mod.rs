@@ -108,6 +108,11 @@ trait Driver: Send + Sync {
     fn cores(&self) -> usize {
         0
     }
+    /// Whether these also multiply numbers of 8 bits with a point, as NVIDIA's do
+    /// since Ada and Hopper.
+    fn bytes(&self) -> bool {
+        false
+    }
     /// Whether the vendor's library does a product faster than a kernel.
     fn library(&self, g: &Gemm) -> bool;
     /// Computes `g` into the first of `bufs`.

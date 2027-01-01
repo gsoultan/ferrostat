@@ -16,7 +16,7 @@
 //! So a layer goes over a lot in parts whose points the GPU's cache holds, and on
 //! the way back it works out again those of what goes in.
 
-mod forward;
+pub(super) mod forward;
 
 pub(super) use forward::{plain, seated, squares, Forward};
 
@@ -117,7 +117,7 @@ pub(super) fn sums(layers: &[Layer], lot: usize) -> [usize; 2] {
 /// A number that comes from memory takes hundreds of clocks, in which as many
 /// others can start. So kernels ask for all that they can before they need it, by
 /// pairs, since the smaller ones would take as long.
-const HELP: &str = "
+pub(super) const HELP: &str = "
 #define WAVES (GROUP / 32)
 #define PRAGMA(x) _Pragma(#x)
 #define SOME(n) PRAGMA(unroll n)
@@ -491,11 +491,11 @@ const LEAVE: &str = "
 
 /// What the network says of a picture, and if it learns the loss's slopes by
 /// that and by the last maps, of which the largest numbers alone count; a group
-/// for each picture. Buffers: the largest numbers, what they were before the
-/// activation, where they are, answers or their slopes, slopes by the maps,
-/// moments, sums of slopes by pictures; maps, blocks, biases, takes, classes,
-/// last weights.
-const TOP: &str = "
+/// for each picture. First it finds these. Buffers: the largest numbers, what they
+/// were before the activation, where they are, answers or their slopes, slopes by
+/// the maps, moments, sums of slopes by pictures; maps, blocks, biases, takes,
+/// classes, last weights.
+const LARGEST: &str = "
 	SHARED float part[LINE * WAVES];
 	int pic = int(bid), shard = pic / SHARD, from = shard * @join, to = least_(from + @join, @held);
 	int lane = int(tid) % 32, wave = int(tid) / 32;
@@ -535,6 +535,10 @@ const TOP: &str = "
 		o2[base + uint(c)] = at;
 	}
 	SYNC_ALL;
+";
+
+/// Then it multiplies them by the last weights.
+pub(super) const ANSWER: &str = "
 	for (int first = 0; first < @classes; first += LINE) {
 		int most = least_(LINE, @classes - first);
 		for (int j = 0; j < most; j += 8) {
@@ -562,7 +566,10 @@ const TOP: &str = "
 		}
 		SYNC_ALL;
 	}
-	if (@join == 0) return;
+";
+
+/// The slopes of the loss by that.
+pub(super) const LOSS: &str = "
 	int goal = i4[i3[2 * (@first + pic)]];
 	float by = fbits(@by), off = fbits(@smooth) / float(@classes), top = -3e38f, all = 0.0f;
 	for (int j = int(tid); j < @classes; j += GROUP) top = fmaxf(top, o3[said + uint(j)] * by);
@@ -582,6 +589,10 @@ const TOP: &str = "
 		o3[said + uint(j)] = (share - off - (j == goal ? 1.0f - fbits(@smooth) : 0.0f)) * by * UP;
 	}
 	SYNC_ALL;
+";
+
+/// And those by the last maps.
+const SLOPES: &str = "
 	for (int c = int(tid); c < @out; c += GROUP) {
 		float s = 0.0f, d, none, z = o1[base + uint(c)], bias = i2[c];
 		int at = o2[base + uint(c)];
@@ -900,6 +911,7 @@ pub(super) struct Kernels {
     /// Without pooling, and with it.
     leave: [u64; 2],
     spread: [u64; 2],
+    points: forward::Points,
     forward: forward::Kernels,
 }
 
@@ -932,6 +944,7 @@ fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 11] {
         make(pool, &[I, F], &[I, I, F, F, F, I], &params, SPREAD)
     };
     let pixels = if bytes { B } else { F };
+    let top = [LARGEST, ANSWER, "\tif (@join == 0) return;\n", LOSS, SLOPES].concat();
     [
         make(
             false,
@@ -956,7 +969,7 @@ fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 11] {
             &[
                 "lot", "size", "out", "ghost", "first", "classes", "by", "smooth", "join", "held",
             ],
-            TOP,
+            &top,
         ),
         make(
             false,
@@ -1004,6 +1017,7 @@ impl Kernels {
             times,
             leave: [a, b],
             spread: [c, d],
+            points: forward::Points::new(dev)?,
             forward: forward::Kernels::new(dev)?,
         })
     }
@@ -1251,7 +1265,7 @@ pub(super) fn back(
                 &[l.inp, l.out, p.blocks, shares, high, side, add].map(int),
             )?;
             if p.start + p.blocks == blocks(l, lot) {
-                forward::fold(net, &k.forward, s, !first, last)?;
+                forward::fold(net, &k.points, s, !first, last)?;
             }
             if i == 0 && !offsets {
                 continue;
@@ -1292,12 +1306,13 @@ pub(super) fn back(
 
 /// Lays all weights out at the points.
 pub(super) fn lay(net: &Pupil, k: &Kernels) -> Result<()> {
-    forward::lay(net, &k.forward)
+    forward::lay(net, &k.points)
 }
 
 /// Moves the weights of all convolutions by the gradients of the batch.
 pub(super) fn forward(net: &Pupil, k: &Kernels, rate: f32) -> Result<()> {
-    forward::forward(net, &k.forward, rate)
+    forward::forward(net, &k.forward, rate)?;
+    lay(net, k)
 }
 
 /// Among how many waves the `blocks` are shared out that so many would add up a
