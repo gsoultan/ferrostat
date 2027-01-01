@@ -5,7 +5,7 @@ use super::category::{check_tree_predict, check_tree_rows, coded, prepare, tag_w
 use super::forged;
 use super::group::{Group, Shared};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Ridge, Tree, CAT_SMOOTH};
-use super::linear::{Liner, Whole};
+use super::linear::{Liner, Whole, SURE};
 use super::quant::{QuantGrower, QuantWork, MAX_CLASSES};
 use super::sampled::{Rounds, MAX_OUTPUTS};
 use super::walk::{each_leaf, with_block};
@@ -411,6 +411,10 @@ fn start(
     shared: Shared<'_>,
 ) -> Result<Vec<Whole>> {
     let l = log_sum_exp(base);
+    let sure = match obj {
+        Obj::Logistic(_) | Obj::Softmax(_) => 0.0,
+        _ => SURE,
+    };
     let mut lines = try_vec(0, Whole::default())?;
     for (class, &from) in base.iter().enumerate() {
         lines.push(liner.whole(
@@ -422,6 +426,7 @@ fn start(
                 [h as f32, g as f32]
             },
             |v| obj.moved(from, v),
+            sure,
         )?);
     }
     if matches!(obj, Obj::Squared) || lines.iter().all(Whole::is_flat) {

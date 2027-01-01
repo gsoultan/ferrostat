@@ -32,11 +32,6 @@ const MOST: usize = 7;
 const D: usize = MOST + 1;
 /// How much of what a leaf's slopes would find in noise is taken off them.
 const SHRINK: f64 = 0.85;
-/// So many more rows, spread evenly over all that a leaf's bins cover and along
-/// which nothing changes, hold its slopes back for each of lambda. Rows that are
-/// close to each other in a wide leaf would else give it a slope that says
-/// anything at its far end.
-const SPREAD: f64 = 3.0;
 /// The most features of the line over all rows.
 const WIDEST: usize = 64;
 
@@ -48,10 +43,11 @@ const FAR: f64 = 2.0;
 const STEPS: usize = 32;
 
 /// How much better steps on top of a line over all rows must predict than without,
-/// in what is left of a bin's squares on average. Lines along features of no use
-/// reach 3 by chance, and a line along a curve that steps follow about as well
-/// stands in the way of the trees.
-const SURE: f64 = 6.0;
+/// in what is left of a bin's squares on average, where the targets are amounts.
+/// Lines along features of no use reach 3 by chance, and a line along a curve that
+/// steps follow about as well stands in the way of the trees. Scores of classes do
+/// as well or better without such a margin.
+pub(super) const SURE: f64 = 6.0;
 /// Differences between a feature's values, as a share of how far all are apart
 /// and of the values themselves, that are rounding: the sine of half a turn is
 /// 1e-16 rather than 0. A line that told such values apart would be of a slope
@@ -499,10 +495,14 @@ impl Sums {
     }
 
     /// The least squares' solution with a penalty of `lambda` on the value
-    /// and on each slope, for features in units of their spread: the value
-    /// at the features' means, and the slopes and means. A feature of no more
-    /// variance than its `least` counts as one that does not vary, and `wide` is
-    /// the variance of values spread evenly over the leaf.
+    /// and on each slope: the value at the features' means, and the slopes and
+    /// means. A feature of no more variance than its `least` counts as one that
+    /// does not vary.
+    ///
+    /// Slopes count for features in units of their spread, or of that of values
+    /// all over the leaf, whose variance is `wide`, if that is more. Rows that are
+    /// close to each other in a wide leaf would else give it a slope that says
+    /// anything at its far end.
     fn solve(&self, m: usize, lambda: f64, least: &[f64; D], wide: &[f64; D]) -> Option<Solution> {
         let weight = self.square[0][0];
         if !(weight + lambda > 0.0) {
@@ -544,7 +544,7 @@ impl Sums {
             let least = (1e-12 * self.square[i][i]).max(least[i] * weight);
             used[i] = left > (OWN * own).max(off * off) && own > least.max(off * off);
             if used[i] {
-                a[i][i] = (left + lambda * (own / weight).max(SPREAD * wide[i])).sqrt();
+                a[i][i] = (left + lambda * (own / weight).max(wide[i])).sqrt();
                 let v = b[i] - (1..i).map(|c| a[i][c] * w[c]).sum::<f64>();
                 w[i] = v / a[i][i];
             }
@@ -1029,7 +1029,8 @@ impl Liner {
 
     /// The line over all rows that takes the first Newton step, for the
     /// Hessian and gradient that `stat` gives of each row. `score` is where a
-    /// score ends up whose rows' Newton step is the one given.
+    /// score ends up whose rows' Newton step is the one given, and `sure` how
+    /// much better than steps alone a line must be, as [`SURE`] says.
     ///
     /// Features whose slope may be noise stay out. So do those along which
     /// the targets jump: trees do better there without a line, which they
@@ -1041,8 +1042,9 @@ impl Liner {
         shared: Shared<'_>,
         stat: impl Fn(usize) -> [f32; 2] + Sync,
         score: impl Fn(f64) -> f64,
+        sure: f64,
     ) -> Result<Whole> {
-        let on = self.straight(bins, shared, &stat, score)?;
+        let on = self.straight(bins, shared, &stat, score, sure)?;
         let m = on.len() + 2;
         let full = self.products(bins, shared, &on, stat)?;
         let weight = full[0];
@@ -1161,6 +1163,7 @@ impl Liner {
         shared: Shared<'_>,
         stat: impl Fn(usize) -> [f32; 2] + Sync,
         score: impl Fn(f64) -> f64,
+        sure: f64,
     ) -> Result<Vec<usize>> {
         const CELLS: usize = 2 * 512;
         let (n, d) = (bins.n, bins.d);
@@ -1209,7 +1212,7 @@ impl Liner {
             let ((sa, ga), (sb, gb)) = (slope(a), slope(b));
             let line = left(a, b, sa) + left(b, a, sb);
             let bins = a.iter().filter(|p| p.0 > 0.0).count().max(1);
-            if flat - line > SURE * line / bins as f64 {
+            if flat - line > sure * line / bins as f64 {
                 told.push((ga + gb, f));
             }
         }
@@ -1232,7 +1235,7 @@ impl Liner {
         on: &[usize],
         stat: impl Fn(usize) -> [f32; 2] + Sync,
     ) -> Result<Vec<f64>> {
-        let (n, count) = (bins.n, runs(bins.n));
+        let (n, count) = (bins.n, bins.n.div_ceil(CHUNK));
         let m = on.len() + 2;
         let blocks = par::block_count(count * CHUNK, m * (m + CHUNK)).min(count.max(1));
         let mut parts = try_vec(blocks, (Vec::new(), Vec::new()))?;
@@ -1244,8 +1247,9 @@ impl Liner {
             count,
             (m * m / 16 + m) * CHUNK,
             |own, (sums, z)| {
-                for rows in own.map(|q| run(q, n)) {
-                    let (at, len) = (rows.start, rows.len());
+                for at in own.map(|q| q * CHUNK) {
+                    let rows = at..n.min(at + CHUNK);
+                    let len = rows.len();
                     if len < CHUNK {
                         z.fill(0.0);
                     }

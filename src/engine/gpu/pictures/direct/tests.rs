@@ -575,18 +575,28 @@ fn kernels_do_what_plain_loops_do() {
                 tanh,
                 exact,
             };
-            // As far off as NVIDIA's may be.
-            let about = |x: f32| x.tanh() * (1.0 + 2f32.powi(-11) * (1000.0 * x).sin());
-            let want = case(if real || exact { f32::tanh } else { about }).run();
-            // Loops with another tangent differ by more than that: now and then
+            // As far off as NVIDIA's may be, each in its own way.
+            fn about<const WAY: u16>(x: f32) -> f32 {
+                let way = f32::from(WAY);
+                x.tanh() * (1.0 + 2f32.powi(-11) * ((1000.0 + 90.0 * way) * x + way).sin())
+            }
+            let want = case(if real || exact { f32::tanh } else { about::<0> }).run();
+            // Loops with other tangents differ by more than that: now and then
             // another number of 8 bits is the nearest, and another pixel the largest of
-            // its map, which alone learns. So may a real device.
-            let other = real.then(|| case(about).run());
+            // its map, which alone learns. So may a real device, as far as any two
+            // of some loops are apart.
+            let ways = [about::<0>, about::<1>, about::<2>, about::<3>, about::<4>];
+            let others: Vec<Want> = (ways.iter().filter(|_| real))
+                .map(|way| case(*way).run())
+                .collect();
             let mut worst = 0.0f64;
             let mut near = |what: &str, got: &[f32], of: &dyn Fn(&Want) -> &[f32]| {
                 let gap = off(got, of(&want));
-                let chance = other.as_ref().map(|o| off(of(o), of(&want)));
-                let may = chance.map_or(1e-3, |by| 0.03 + 2.0 * by);
+                let chance = others.iter().enumerate().flat_map(|(i, a)| {
+                    let before = others[..i].iter().chain([&want]);
+                    before.map(move |b| off(of(a), of(b)))
+                });
+                let may = chance.reduce(f64::max).map_or(1e-3, |by| 0.03 + 2.0 * by);
                 worst = worst.max(gap / may);
                 if gap > may {
                     println!("{name}, {size:?}, {what}: {gap:.6}, not {may:.6}");
