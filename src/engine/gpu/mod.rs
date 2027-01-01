@@ -42,7 +42,9 @@ pub(crate) use pictures::{
     takes_pictures, Layer as PictureLayer, Pixels, Plan as PicturePlan, Pupil,
     Rates as PictureRates, Seer, Take, Weights as PictureWeights, SHARD as PICTURE_SHARD,
 };
-pub(crate) use trees::{Forge, Grad, Grown, LeafSums, Plan as TreePlan, Values, BATCH, MAX_DEPTH};
+pub(crate) use trees::{
+    Forge, Grad, Grown, LeafSums, Plan as TreePlan, Values, BATCH, MAX_DEPTH, MOST as PAIRED,
+};
 
 use super::backend::{Arg, Back, Backend, Buf, Cpu, Kernel, KernelOp};
 use super::eval::{EOp, Src, MAX_OUTS};

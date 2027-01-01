@@ -2,7 +2,7 @@
 
 use super::bins::{Bins, Kinds, CUT_SAMPLE};
 use super::category::{check_tree_predict, check_tree_rows, coded, prepare, tag_widths, Category};
-use super::forged::{self, Raw, Start};
+use super::forged::{self, Raw, Start, Told};
 use super::group::{Group, Shared};
 use super::grow::{Criterion, GrowConfig, GrowWork, Grower, Ridge, Tree, CAT_SMOOTH};
 use super::linear::{Liner, Whole, SURE};
@@ -401,15 +401,16 @@ const SPLIT_ROWS: usize = 1 << 17;
 const CAP: f64 = 3.0;
 
 /// The line over all rows that each output's scores start with. Where whole
-/// lines would not lower the loss they are made shorter.
+/// lines would not lower the loss they are made shorter. `bins` and the targets `y`
+/// may be those of some rows, if what a device `told` of all is there.
 fn start(
-    liner: &Liner,
-    bins: &Bins,
+    (liner, bins): (&Liner, &Bins),
     obj: Obj,
     y: &[f64],
     base: &[f64],
     lambda: f64,
     shared: Shared<'_>,
+    told: Option<&Told>,
 ) -> Result<Vec<Whole>> {
     let l = log_sum_exp(base);
     let sure = match obj {
@@ -426,8 +427,8 @@ fn start(
                 let (g, h) = obj.grad(from, y[i], class, l);
                 [h as f32, g as f32]
             },
-            |v| obj.moved(from, v),
-            sure,
+            (|v| obj.moved(from, v), sure),
+            told.map(|t| t.halves(class, |y| obj.grad(from, y, class, l))),
         )?);
     }
     if matches!(obj, Obj::Squared) || lines.iter().all(Whole::is_flat) {
@@ -1755,17 +1756,15 @@ fn boost_in(
         min_child_weight: params.min_child_weight,
     };
     let mut importance = try_vec(d, 0.0)?;
-    let ys = some.as_deref().unwrap_or(y);
     let mut whole = match liner.as_ref().filter(|_| lines) {
-        Some(liner) => start(liner, &bins, obj, ys, &base, params.lambda, shared)?,
-        None => Vec::new(),
+        // A device that sorts the rows tells more of them.
+        Some(liner) if !sorting => {
+            let some = (liner, &bins);
+            start(some, obj, y, &base, params.lambda, shared, None)?
+        }
+        _ => Vec::new(),
     };
-    // Trees would have gained as much in many steps, each of which leaves
-    // most for the next to gain again.
-    let left = (1.0 - params.learning_rate).powi(2);
-    for (f, gain) in whole.iter().flat_map(Whole::gains) {
-        importance[f] += gain / (1.0 - left).max(params.learning_rate);
-    }
+    Whole::count(&whole, params.learning_rate, &mut importance);
     if handing {
         let mut first = Vec::new();
         if !sorting {
@@ -1780,16 +1779,16 @@ fn boost_in(
                 }
             }
         }
-        let lines = whole.clone();
-        let from = if sorting {
-            Start::Table {
+        let from = match &some {
+            Some(y) => Start::Table {
                 x: &prep.x,
                 raw: &raw,
                 base: &base,
-                lines: &lines,
-            }
-        } else {
-            Start::Scores(&first)
+                lines: &|liner, bins, told| {
+                    start((liner, bins), obj, y, &base, params.lambda, shared, told)
+                },
+            },
+            None => Start::Scores(&first, &whole),
         };
         let grown = device.grow(
             (&mut bins, liner.as_mut()),
@@ -1798,9 +1797,6 @@ fn boost_in(
             watch.is_some(),
             &mut importance,
             |round, trees| {
-                for (t, line) in trees.iter_mut().zip(whole.drain(..)) {
-                    Liner::fold(t, &line);
-                }
                 steps.reach(round + 1)?;
                 match &mut watch {
                     Some(w) => w.stops(round, trees, false, obj, shared),

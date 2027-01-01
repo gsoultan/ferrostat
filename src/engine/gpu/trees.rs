@@ -81,7 +81,7 @@ pub(crate) const BATCH: usize = 64;
 /// `ml::tree::pairs` takes on the CPU.
 const CELLS: usize = 16;
 /// The most features a look pairs.
-const MOST: usize = 32;
+pub(crate) const MOST: usize = 32;
 /// Rows a look takes. Only the root is looked at: the CPU looks at the second
 /// level too, but that adds little where trees are looked at one after another,
 /// and costs as much.
@@ -385,6 +385,9 @@ pub(crate) struct Forge {
     /// By column which 256th of its bin each row's value is in, until trees whose leaves
     /// have lines take it, if the device has sorted the rows.
     fine: Option<Mem>,
+    /// Where the bins that it sorted them into start, and how many of their 256ths are
+    /// as wide as 1.
+    places: Option<Mem>,
     /// What trees whose leaves have lines take.
     slopes: Option<Slopes>,
 }
@@ -2032,6 +2035,7 @@ impl Forge {
             errors,
             done: 0,
             fine: None,
+            places: None,
             slopes: None,
             dev: Arc::clone(dev),
             plan: plan.clone(),
