@@ -13,7 +13,7 @@
 use super::grow::{Tree, LEAF};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
-use crate::ml::{par, try_vec};
+use crate::ml::{grown, par, try_vec, Lent};
 
 /// How many rows are asked how good a forest is, at most.
 const ASKED: usize = 20_000;
@@ -57,21 +57,22 @@ fn place(j: usize, n: usize) -> usize {
     (j as u64 * n as u64 / asked(n).max(1) as u64) as usize
 }
 
-/// The rows asked that a tree with these draws did not see, for tree `t`.
-pub(super) fn left_out(draws: &[u32], t: u64) -> Vec<u32> {
+/// Writes the rows asked that a tree with these draws did not see to `out`, for
+/// tree `t`.
+pub(super) fn left_out(draws: &[u32], t: u64, out: &mut Vec<u32>) {
     let n = draws.len();
-    if t >= HEARD as u64 {
-        return Vec::new();
+    out.clear();
+    if t < HEARD as u64 {
+        let unseen = (0..asked(n)).filter(|&j| draws[place(j, n)] == 0);
+        out.extend(unseen.map(|j| j as u32));
     }
-    let out = (0..asked(n)).filter(|&j| draws[place(j, n)] == 0);
-    out.map(|j| j as u32).collect()
 }
 
 /// The leaves of the rows `out` that [`left_out`] gave.
-pub(super) fn leaves(tree: &Tree, x: &Matrix, out: Vec<u32>) -> Vec<(u32, u32)> {
+pub(super) fn leaves(tree: &Tree, x: &Matrix, out: &[u32]) -> Vec<(u32, u32)> {
     let n = x.rows();
     let leaf = |j: u32| tree.leaf(x.row(place(j as usize, n))) as u32;
-    out.into_iter().map(|j| (j, leaf(j))).collect()
+    out.iter().map(|&j| (j, leaf(j))).collect()
 }
 
 /// Buffers for shrinking trees one after another.
@@ -90,14 +91,10 @@ impl Shrinker {
     /// Works out the leaves' values for `strength`.
     fn run(&mut self, tree: &Tree, sizes: &[f32], strength: f64) -> Result<()> {
         let (k, n) = (tree.width, tree.nodes.len());
-        if self.rows.len() < n {
-            self.rows = try_vec(n, 0.0)?;
-            self.own = try_vec(n * k, 0.0)?;
-            self.drawn = try_vec(n * k, 0.0)?;
-        }
-        if self.values.len() < tree.values.len() {
-            self.values = try_vec(tree.values.len(), 0.0)?;
-        }
+        grown(&mut self.rows, n, 0.0)?;
+        grown(&mut self.own, n * k, 0.0)?;
+        grown(&mut self.drawn, n * k, 0.0)?;
+        grown(&mut self.values, tree.values.len(), 0.0)?;
         // Children come after their parent.
         for (i, node) in tree.nodes.iter().enumerate().rev() {
             let (l, r) = (node.left as usize, node.right as usize);
@@ -295,8 +292,9 @@ pub(super) fn shrink(
     }
     let nodes = grown.first().map_or(0, |g| g.tree.nodes.len());
     let failed = std::sync::Mutex::new(None);
+    let kept = Lent::new();
     par::rows(grown, 1, nodes, |_, grown| {
-        let mut shrinker = Shrinker::default();
+        let mut shrinker: Shrinker = kept.take().unwrap_or_default();
         for g in grown {
             match shrinker.run(&g.tree, &g.sizes, strength) {
                 Ok(()) => {
@@ -311,6 +309,7 @@ pub(super) fn shrink(
                 }
             }
         }
+        kept.give(shrinker);
     });
     match failed.into_inner() {
         Ok(None) => Ok(()),

@@ -4,7 +4,7 @@ use super::grow::{Node, Tree};
 use super::walk::each_leaf;
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
-use crate::ml::{check_finite, check_len, check_predict, check_train, par, try_vec, Predict};
+use crate::ml::{check_finite, check_len, check_predict, check_train, par, try_vec, Lent, Predict};
 use crate::random::Rng;
 use crate::watch::Steps;
 
@@ -85,13 +85,16 @@ impl IsolationForest {
             .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
         slots.resize_with(self.n_trees, || None);
         let steps = Steps::new(self.n_trees);
+        let kept = Lent::new();
         par::rows(&mut slots, 1, psi * d * 8, |first, block| {
+            let mut work = kept.take().unwrap_or_else(|| Work::new(n, d));
             for (j, slot) in block.iter_mut().enumerate() {
                 let mut r = Rng::stream(key, (first + j) as u64);
-                let tree = steps.check().and_then(|()| build(x, psi, height, &mut r));
+                let tree = (steps.check()).and_then(|()| work.build(x, psi, height, &mut r));
                 let on = steps.add(usize::from(tree.is_ok()));
                 *slot = Some(on.and(tree));
             }
+            kept.give(work);
         });
         let mut trees = Vec::with_capacity(self.n_trees);
         for s in slots {
@@ -134,81 +137,127 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
     sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64)
 }
 
-/// One isolation tree on `psi` rows drawn without replacement.
-fn build(x: &Matrix, psi: usize, height: usize, rng: &mut Rng) -> Result<Tree> {
-    let (n, d) = x.shape();
-    // Partial Fisher–Yates draws the subsample.
-    let mut pick: Vec<u32> = (0..n as u32).collect();
-    for j in 0..psi {
-        let r = j + rng.below((n - j) as u64)? as usize;
-        pick.swap(j, r);
+/// What growing trees one after another writes down.
+struct Work {
+    /// All rows, in order between trees.
+    pick: Vec<u32>,
+    /// Which row each of the drawn was swapped with.
+    drawn: Vec<usize>,
+    feats: Vec<u32>,
+    nodes: Vec<Node>,
+    values: Vec<f64>,
+    /// Nodes to split: the node, its rows' start and end, and its depth.
+    open: Vec<(usize, usize, usize, usize)>,
+}
+
+impl Work {
+    fn new(n: usize, d: usize) -> Self {
+        Self {
+            pick: (0..n as u32).collect(),
+            drawn: Vec::new(),
+            feats: (0..d as u32).collect(),
+            nodes: Vec::new(),
+            values: Vec::new(),
+            open: Vec::new(),
+        }
     }
-    pick.truncate(psi);
-    let mut feats: Vec<u32> = (0..d as u32).collect();
-    let mut nodes: Vec<Node> = Vec::with_capacity(2 * psi);
-    let mut values: Vec<f64> = Vec::with_capacity(psi);
-    let leaf =
-        |nodes: &mut Vec<Node>, values: &mut Vec<f64>, at: usize, depth: usize, size: usize| {
-            nodes[at] = Node::leaf(values.len() as u32);
-            values.push(depth as f64 + average_path(size));
-        };
-    let blank = Node::leaf(0);
-    nodes.push(blank);
-    // (node, start, end, depth)
-    let mut stack = vec![(0usize, 0usize, psi, 0usize)];
-    while let Some((at, s, e, depth)) = stack.pop() {
-        let size = e - s;
-        if depth >= height || size <= 1 {
-            leaf(&mut nodes, &mut values, at, depth, size);
-            continue;
+
+    /// One isolation tree on `psi` rows drawn without replacement.
+    fn build(&mut self, x: &Matrix, psi: usize, height: usize, rng: &mut Rng) -> Result<Tree> {
+        let (n, d) = x.shape();
+        // Partial Fisher–Yates draws the subsample.
+        self.drawn.clear();
+        for j in 0..psi {
+            let r = j + rng.below((n - j) as u64)? as usize;
+            self.pick.swap(j, r);
+            self.drawn.push(r);
         }
-        // Random features in random order until one varies in the node.
-        let mut chosen = None;
-        for j in 0..d {
-            let r = j + rng.below((d - j) as u64)? as usize;
-            feats.swap(j, r);
-            let f = feats[j] as usize;
-            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-            for &i in &pick[s..e] {
-                let v = x[(i as usize, f)];
-                lo = lo.min(v);
-                hi = hi.max(v);
-            }
-            if hi > lo {
-                chosen = Some((f, lo, hi));
-                break;
-            }
+        for (f, i) in self.feats.iter_mut().zip(0..) {
+            *f = i;
         }
-        let Some((f, lo, hi)) = chosen else {
-            leaf(&mut nodes, &mut values, at, depth, size);
-            continue;
-        };
-        let mut t = lo + rng.next_f64() * (hi - lo);
-        if t >= hi {
-            t = lo;
+        let grown = self.grow(x, psi, height, rng, d);
+        // The drawn rows' places are as they were before the next tree.
+        for (j, &r) in self.drawn.iter().enumerate() {
+            self.pick[j] = j as u32;
+            self.pick[r] = r as u32;
         }
-        // Partition: values ≤ t first.
-        let mut m = s;
-        for k in s..e {
-            if x[(pick[k] as usize, f)] <= t {
-                pick.swap(m, k);
-                m += 1;
-            }
-        }
-        let (l, r) = (nodes.len(), nodes.len() + 1);
-        nodes[at] = Node {
-            feature: f as u32,
-            threshold: t,
-            left: l as u32,
-            right: r as u32,
-            ..Node::leaf(0)
-        };
-        nodes.push(blank);
-        nodes.push(blank);
-        stack.push((r, m, e, depth + 1));
-        stack.push((l, s, m, depth + 1));
+        grown
     }
-    Ok(Tree::new(nodes, values, 1, Vec::new()))
+
+    fn grow(
+        &mut self,
+        x: &Matrix,
+        psi: usize,
+        height: usize,
+        rng: &mut Rng,
+        d: usize,
+    ) -> Result<Tree> {
+        let Self {
+            pick,
+            feats,
+            nodes,
+            values,
+            open,
+            ..
+        } = self;
+        let pick = &mut pick[..psi];
+        nodes.clear();
+        values.clear();
+        open.clear();
+        let blank = Node::leaf(0);
+        nodes.push(blank);
+        open.push((0, 0, psi, 0));
+        while let Some((at, s, e, depth)) = open.pop() {
+            let size = e - s;
+            let mut chosen = None;
+            if depth < height && size > 1 {
+                // Random features in random order until one varies in the node.
+                for j in 0..d {
+                    let r = j + rng.below((d - j) as u64)? as usize;
+                    feats.swap(j, r);
+                    let f = feats[j] as usize;
+                    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for &i in &pick[s..e] {
+                        let v = x[(i as usize, f)];
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                    if hi > lo {
+                        chosen = Some((f, lo, hi));
+                        break;
+                    }
+                }
+            }
+            let Some((f, lo, hi)) = chosen else {
+                nodes[at] = Node::leaf(values.len() as u32);
+                values.push(depth as f64 + average_path(size));
+                continue;
+            };
+            let mut t = lo + rng.next_f64() * (hi - lo);
+            if t >= hi {
+                t = lo;
+            }
+            // Partition: values ≤ t first.
+            let mut m = s;
+            for k in s..e {
+                if x[(pick[k] as usize, f)] <= t {
+                    pick.swap(m, k);
+                    m += 1;
+                }
+            }
+            let (l, r) = (nodes.len(), nodes.len() + 1);
+            nodes[at] = Node {
+                feature: f as u32,
+                threshold: t,
+                left: l as u32,
+                right: r as u32,
+                ..blank
+            };
+            nodes.extend([blank; 2]);
+            open.extend([(r, m, e, depth + 1), (l, s, m, depth + 1)]);
+        }
+        Ok(Tree::new(nodes.to_vec(), values.to_vec(), 1, Vec::new()))
+    }
 }
 
 /// A fitted [`IsolationForest`].

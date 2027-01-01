@@ -4,7 +4,7 @@
 use super::bins::Bins;
 use super::boost::Obj;
 use super::grow::{Node, Tree, NO_SET};
-use super::linear::{Liner, Sums};
+use super::linear::{Draft, Liner, Sums};
 use crate::engine::{Device, Forge, Grad, Grown, TreePlan, BATCH, MAX_DEPTH};
 use crate::error::{Result, StatError};
 use crate::ml::try_vec;
@@ -114,11 +114,13 @@ impl Task<'_> {
         if let Some(liner) = liner {
             let (tops, table) = liner.table()?;
             forge.slope(&table, |f| liner.fine(f))?;
+            let mut draft = Draft::default();
             while asked < rounds {
                 trees.try_reserve(k).map_err(|_| TOO_LARGE)?;
                 let grown = forge.lined(seed(asked), |nodes, sums, said| {
                     let (mut tree, leaves) = self.tree(nodes, importance);
                     liner.fit_from(
+                        &mut draft,
                         &mut tree,
                         self.bins,
                         self.crit[0],

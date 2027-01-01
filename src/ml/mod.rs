@@ -119,6 +119,7 @@ pub use tree::{
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use looma::prelude::*;
+use std::sync::Mutex;
 
 /// Models that answer one value per row.
 pub trait Predict {
@@ -189,6 +190,58 @@ pub(crate) fn try_vec<T: Clone>(n: usize, value: T) -> Result<Vec<T>> {
         .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
     v.resize(n, value);
     Ok(v)
+}
+
+/// The first `len` items of `buf`, made longer with copies of `value` if need be;
+/// those it had are stale.
+pub(crate) fn grown<T: Clone>(buf: &mut Vec<T>, len: usize, value: T) -> Result<&mut [T]> {
+    if buf.len() < len {
+        buf.try_reserve(len - buf.len())
+            .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
+        buf.resize(len, value);
+    }
+    Ok(&mut buf[..len])
+}
+
+/// `count` lists of at least `len` zeros each, in the memory of `lists`.
+pub(crate) fn blank(
+    lists: &mut Vec<Vec<f64>>,
+    count: usize,
+    len: usize,
+) -> Result<&mut [Vec<f64>]> {
+    let lists = grown(lists, count, Vec::new())?;
+    for list in &mut *lists {
+        grown(list, len, 0.0)?[..len].fill(0.0);
+    }
+    Ok(lists)
+}
+
+/// What threads write down while they work, lent to the next that asks.
+pub(crate) struct Lent<T>(Mutex<Vec<T>>);
+
+impl<T> Lent<T> {
+    pub fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    /// One that was given back, if there is any.
+    pub fn take(&self) -> Option<T> {
+        self.0.lock().map_or(None, |mut all| all.pop())
+    }
+
+    pub fn give(&self, one: T) {
+        if let Ok(mut all) = self.0.lock() {
+            all.push(one);
+        }
+    }
+}
+
+/// An empty list in the memory of `list`, for items that differ in no more than
+/// how long they borrow.
+pub(crate) fn emptied<A, B>(mut list: Vec<A>) -> Vec<B> {
+    list.clear();
+    // Collecting a vector's own iterator keeps its memory.
+    list.into_iter().filter_map(|_| None).collect()
 }
 
 /// Requires a training matrix with at least one row and one column and only

@@ -28,11 +28,11 @@
 
 use super::bins::{cuts_of, midpoint, place, Bins, SIDE};
 use super::grow::NO_SET;
-use super::grow::{read_split, CatSet, Criterion, GrowConfig, Node, Rule, SearchCtx, Tree};
+use super::grow::{read_split, set_of, CatSet, Criterion, GrowConfig, Node, Rule, SearchCtx, Tree};
 use super::tuned::{self, Grown};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
-use crate::ml::{try_vec, with_scratch};
+use crate::ml::{grown, try_vec, with_scratch, Lent};
 use crate::random::Rng;
 use crate::watch::Steps;
 
@@ -477,7 +477,7 @@ struct Found<S> {
 struct Cut {
     bin: usize,
     miss_left: bool,
-    set: Option<Vec<u64>>,
+    set: Option<[u64; 4]>,
 }
 
 /// Nodes grown together, and what they hold: a tree, or a branch of one.
@@ -492,8 +492,16 @@ struct Branch {
 }
 
 impl Branch {
-    /// Appends `b` and returns where its root went.
-    fn graft(&mut self, b: Branch, width: usize) -> Result<usize> {
+    fn clear(&mut self) {
+        self.nodes.clear();
+        self.values.clear();
+        self.sizes.clear();
+        self.sets.clear();
+        self.gains.clear();
+    }
+
+    /// Moves `b` to the end and returns where its root went.
+    fn graft(&mut self, b: &mut Branch, width: usize) -> Result<usize> {
         let (n, l, s) = (
             self.nodes.len() as u32,
             (self.values.len() / width) as u32,
@@ -502,7 +510,7 @@ impl Branch {
         if s + b.sets.len() > usize::from(NO_SET) {
             return Err(TOO_MANY_SETS);
         }
-        self.nodes.extend(b.nodes.into_iter().map(|mut node| {
+        self.nodes.extend(b.nodes.drain(..).map(|mut node| {
             if node.feature == super::grow::LEAF {
                 return Node::leaf(node.left + l);
             }
@@ -513,10 +521,10 @@ impl Branch {
             }
             node
         }));
-        self.values.extend(b.values);
-        self.sizes.extend(b.sizes);
-        self.sets.extend(b.sets);
-        self.gains.extend(b.gains);
+        self.values.append(&mut b.values);
+        self.sizes.append(&mut b.sizes);
+        self.sets.append(&mut b.sets);
+        self.gains.append(&mut b.gains);
         Ok(n as usize)
     }
 }
@@ -533,20 +541,26 @@ pub(super) fn fits<T: Target>(features: usize, n: usize) -> bool {
 impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
     /// Grows a tree on all rows, or as the `drawn`th of a forest on so many
     /// draws of them.
-    pub fn grow(&self, drawn: Option<(u64, usize)>, rng: &mut Rng, steps: &Steps) -> Result<Grown> {
+    pub fn grow(
+        &self,
+        drawn: Option<(u64, usize)>,
+        rng: &mut Rng,
+        kept: &mut Kept<T::Slot>,
+        steps: &Steps,
+    ) -> Result<Grown> {
         match (self.features.len() + T::BYTES + 4).div_ceil(8) {
-            0..=2 => self.pack::<16>(drawn, rng, steps),
-            3 => self.pack::<24>(drawn, rng, steps),
-            4 => self.pack::<32>(drawn, rng, steps),
-            5 => self.pack::<40>(drawn, rng, steps),
-            6 => self.pack::<48>(drawn, rng, steps),
-            7..=8 => self.pack::<64>(drawn, rng, steps),
-            9..=12 => self.pack::<96>(drawn, rng, steps),
-            13..=16 => self.pack::<128>(drawn, rng, steps),
-            17..=24 => self.pack::<192>(drawn, rng, steps),
-            25..=32 => self.pack::<256>(drawn, rng, steps),
-            33..=48 => self.pack::<384>(drawn, rng, steps),
-            _ => self.pack::<WIDEST>(drawn, rng, steps),
+            0..=2 => self.pack::<16>(drawn, rng, kept, steps),
+            3 => self.pack::<24>(drawn, rng, kept, steps),
+            4 => self.pack::<32>(drawn, rng, kept, steps),
+            5 => self.pack::<40>(drawn, rng, kept, steps),
+            6 => self.pack::<48>(drawn, rng, kept, steps),
+            7..=8 => self.pack::<64>(drawn, rng, kept, steps),
+            9..=12 => self.pack::<96>(drawn, rng, kept, steps),
+            13..=16 => self.pack::<128>(drawn, rng, kept, steps),
+            17..=24 => self.pack::<192>(drawn, rng, kept, steps),
+            25..=32 => self.pack::<256>(drawn, rng, kept, steps),
+            33..=48 => self.pack::<384>(drawn, rng, kept, steps),
+            _ => self.pack::<WIDEST>(drawn, rng, kept, steps),
         }
     }
 
@@ -554,23 +568,33 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
         &self,
         drawn: Option<(u64, usize)>,
         rng: &mut Rng,
+        kept: &mut Kept<T::Slot>,
         steps: &Steps,
     ) -> Result<Grown> {
         steps.check()?;
         let (n, d) = (self.bins.n, self.features.len());
-        let mut times = try_vec(n, u32::from(drawn.is_none()))?;
-        let mut out = Vec::new();
+        let Kept {
+            times,
+            left,
+            recs,
+            works,
+        } = kept;
+        let times = grown(times, n, 0)?;
+        times.fill(u32::from(drawn.is_none()));
+        left.clear();
         if let Some((t, draws)) = drawn {
             for _ in 0..draws {
                 times[rng.below(n as u64)? as usize] += 1;
             }
-            out = tuned::left_out(&times, t);
+            tuned::left_out(times, t, left);
         }
-        let count = times.iter().filter(|&&t| t > 0).count();
-        let mut recs: Vec<[u8; B]> = Vec::new();
         // A row drawn more often than a byte counts takes another record.
-        recs.try_reserve_exact(count).map_err(|_| TOO_LARGE)?;
+        let count: usize = times.iter().map(|t| t.div_ceil(255) as usize).sum();
+        let words = count.checked_mul(B / 8).ok_or(TOO_LARGE)?;
+        let recs = grown(recs, words, [0; 8])?.as_flattened_mut();
+        let recs = recs.as_chunks_mut::<B>().0;
         let mut sums = T::Slot::default();
+        let mut next = recs.iter_mut();
         let all = d == self.bins.d;
         for (i, (&t, codes)) in times
             .iter()
@@ -579,9 +603,9 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
         {
             let mut t = t;
             while t > 0 {
+                let Some(rec) = next.next() else { break };
                 let some = t.min(255);
                 t -= some;
-                let mut rec = [0u8; B];
                 if all {
                     rec[..d].copy_from_slice(codes);
                 } else {
@@ -592,10 +616,8 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
                 rec[B - 4..].copy_from_slice(&(i as u32).to_le_bytes());
                 self.target.write(i, some as u8, &mut rec[d..]);
                 T::add(&mut sums, &T::read(&rec[d..]));
-                recs.push(rec);
             }
         }
-        drop(times);
         let root = Open {
             node: 0,
             start: 0,
@@ -607,22 +629,25 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
             binned: recs.len(),
             flat: Flat::default(),
         };
-        let branch = self.branch(&mut recs, root, steps)?;
+        let mut work = self.branch(recs, root, works, steps)?;
+        let out = &mut work.out;
         let mut gains = try_vec(self.bins.d, 0.0)?;
-        for (f, gain) in branch.gains {
+        for &(f, gain) in &out.gains {
             gains[f as usize] += gain;
         }
         let tree = Tree::new(
-            branch.nodes,
-            branch.values,
+            out.nodes.to_vec(),
+            out.values.to_vec(),
             self.crit.leaf_width(),
-            branch.sets,
+            std::mem::take(&mut out.sets),
         );
+        let sizes = out.sizes.to_vec();
+        works.give(work);
         Ok(Grown {
-            away: tuned::leaves(&tree, self.raw, out),
+            away: tuned::leaves(&tree, self.raw, left),
             tree,
             gains,
-            sizes: branch.sizes,
+            sizes,
         })
     }
 
@@ -632,27 +657,23 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
         self.config.node_features == 0 || self.config.node_features >= self.features.len()
     }
 
-    /// Grows the node `root` of all of `recs`, and all below it.
+    /// Grows the node `root` of all of `recs`, and all below it, which the work
+    /// done holds.
     fn branch<const B: usize>(
         &self,
         recs: &mut [[u8; B]],
         root: Open<T::Slot>,
+        works: &Lent<Work<T::Slot>>,
         steps: &Steps,
-    ) -> Result<Branch> {
-        let d = self.features.len();
+    ) -> Result<Work<T::Slot>> {
         let width = self.crit.leaf_width();
-        let mut out = Branch {
-            nodes: vec![Node::leaf(0)],
-            ..Branch::default()
-        };
-        let mut work = Work {
-            slots: vec![[T::Slot::default(); 256]; 1],
-            chosen: Vec::with_capacity(d),
-            pool: Vec::new(),
-            run: Box::new(Running::new()),
-            fresh: Fresh::default(),
-        };
-        let mut open = vec![root];
+        let mut work = works.take().unwrap_or_else(Work::new);
+        let mut out = std::mem::take(&mut work.out);
+        out.clear();
+        out.nodes.push(Node::leaf(0));
+        let mut open = std::mem::take(&mut work.open);
+        open.clear();
+        open.push(root);
         // Records looked at since the last question whether to go on.
         let mut seen = 0;
         while let Some(mut o) = open.pop() {
@@ -683,6 +704,7 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
                     if out.sets.len() >= usize::from(NO_SET) {
                         return Err(TOO_MANY_SETS);
                     }
+                    let bits = set_of(self.bins, f, &bits).to_vec();
                     out.sets.push(CatSet { bits, width: 0 });
                     (out.sets.len() - 1) as u16
                 }
@@ -716,9 +738,15 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
                 let mut a = child(0, 0, l.len(), 1, found.left);
                 let mut b = child(0, 0, r.len(), 2, right_sums);
                 self.hand_down(l, r, o.hist.take(), &mut a, &mut b, &mut work)?;
-                let (a, b) = looma::join(|| self.branch(l, a, steps), || self.branch(r, b, steps));
-                let left = out.graft(a?, width)?;
-                let right = out.graft(b?, width)?;
+                let (a, b) = looma::join(
+                    || self.branch(l, a, works, steps),
+                    || self.branch(r, b, works, steps),
+                );
+                let (mut a, mut b) = (a?, b?);
+                let left = out.graft(&mut a.out, width)?;
+                let right = out.graft(&mut b.out, width)?;
+                works.give(a);
+                works.give(b);
                 let node = &mut out.nodes[o.node];
                 (node.left, node.right) = (left as u32, right as u32);
                 continue;
@@ -735,7 +763,8 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
                 open.extend([a, b]);
             }
         }
-        Ok(out)
+        (work.out, work.open) = (out, open);
+        Ok(work)
     }
 
     /// Gives the children `a` of rows `l` and `b` of rows `r` histograms
@@ -792,10 +821,8 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
         flat: &mut Flat,
     ) -> Result<()> {
         let Fresh { values, sorted } = work;
-        if values.len() < recs.len() {
-            *values = try_vec(recs.len(), 0.0)?;
-            *sorted = try_vec(recs.len(), 0.0)?;
-        }
+        let values = grown(values, recs.len(), 0.0)?;
+        let sorted = grown(sorted, recs.len(), 0.0)?;
         let kinds = &self.bins.kinds;
         for (pos, &f) in self.features.iter().enumerate() {
             let f = f as usize;
@@ -836,7 +863,6 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
                 sorted[ends[0]..ends[1]].sort_unstable_by(f64::total_cmp);
             }
             let table = cuts_of(&mut sorted[..many], most);
-            let values = &values[..recs.len()];
             for (recs, v) in recs.chunks_mut(SIDE).zip(values.chunks(SIDE)) {
                 let mut side = [0.0; SIDE];
                 side[..v.len()].copy_from_slice(v);
@@ -1074,7 +1100,7 @@ impl<C: Criterion, T: Target> PackedGrower<'_, C, T> {
             bin: s.rule.bin,
             miss: self.bins.miss_code(f),
             miss_left: s.rule.miss_left,
-            set: s.rule.set.as_deref(),
+            set: s.rule.set.as_ref().map(|s| &s[..]),
         };
         let (pos, bin) = (s.pos, rule.bin);
         if rule.set.is_none() && !self.bins.kinds.missing[f] {
@@ -1135,8 +1161,31 @@ fn row<const B: usize>(rec: &[u8; B]) -> usize {
         .map_or(0, |b| u32::from_le_bytes(*b) as usize)
 }
 
-/// Buffers a branch's nodes share.
+/// What growing trees one after another writes down.
+pub(super) struct Kept<S> {
+    /// How often each row was drawn, and some rows that were not.
+    times: Vec<u32>,
+    left: Vec<u32>,
+    /// The records, of so many bytes that eights make them up.
+    recs: Vec<[u8; 8]>,
+    works: Lent<Work<S>>,
+}
+
+impl<S> Default for Kept<S> {
+    fn default() -> Self {
+        Self {
+            times: Vec::new(),
+            left: Vec::new(),
+            recs: Vec::new(),
+            works: Lent::new(),
+        }
+    }
+}
+
+/// A branch, and buffers that its nodes share.
 struct Work<S> {
+    out: Branch,
+    open: Vec<Open<S>>,
     /// One feature's bins, empty between uses.
     slots: Vec<Bin<S>>,
     /// The places of the features a node looks at.
@@ -1144,6 +1193,20 @@ struct Work<S> {
     pool: Vec<Vec<Bin<S>>>,
     run: Box<Running>,
     fresh: Fresh,
+}
+
+impl<S: Copy + Default> Work<S> {
+    fn new() -> Self {
+        Self {
+            out: Branch::default(),
+            open: Vec::new(),
+            slots: vec![[S::default(); 256]; 1],
+            chosen: Vec::new(),
+            pool: Vec::new(),
+            run: Box::new(Running::new()),
+            fresh: Fresh::default(),
+        }
+    }
 }
 
 /// Buffers of [`PackedGrower::bin_afresh`].

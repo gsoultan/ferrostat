@@ -368,6 +368,12 @@ pub(crate) struct GrowWork {
     best: Vec<(f64, usize)>,
     sampled: Vec<u32>,
     states: Vec<f64>,
+    /// The last tree's nodes, those to split and those that ended.
+    nodes: Vec<Node>,
+    open: Vec<Cand>,
+    done: Vec<Cand>,
+    /// Each leaf's rows in the last tree: `idx[start..end]`.
+    pub leaf_rows: Vec<(usize, usize)>,
 }
 
 impl GrowWork {
@@ -379,21 +385,22 @@ impl GrowWork {
             best: try_vec(d, (0.0, 0))?,
             sampled: Vec::new(),
             states: Vec::new(),
+            nodes: Vec::new(),
+            open: Vec::new(),
+            done: Vec::new(),
+            leaf_rows: Vec::new(),
         })
     }
 }
 
-/// A grown tree and, per leaf, its rows: `work.idx[start..end]`.
-pub(crate) struct Grown {
-    pub tree: Tree,
-    pub leaf_rows: Vec<(usize, usize)>,
-}
+/// How many sums [`Few`] holds in place: those of a tree for 8 classes.
+const IN_PLACE: usize = 17;
 
 /// A few sums, such as a node's gradients and Hessians: in place if there
-/// are at most four, as for one output, on the heap if more.
+/// are few, on the heap if more.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Few {
-    few: [f64; 4],
+    few: [f64; IN_PLACE],
     len: usize,
     more: Vec<f64>,
 }
@@ -402,9 +409,9 @@ impl Few {
     /// `len` zeros.
     pub fn zeros(len: usize) -> Result<Self> {
         Ok(Self {
-            few: [0.0; 4],
+            few: [0.0; IN_PLACE],
             len,
-            more: if len > 4 {
+            more: if len > IN_PLACE {
                 try_vec(len, 0.0)?
             } else {
                 Vec::new()
@@ -435,8 +442,13 @@ pub(super) struct Split {
     pub bin: usize,
     pub miss_left: bool,
     /// The categories sent left, for a split on categories.
-    pub set: Option<Vec<u64>>,
+    pub set: Option<[u64; 4]>,
     pub left: Few,
+}
+
+/// The part of `bits` that tells the categories of feature `f`.
+pub(super) fn set_of<'s>(bins: &Bins, f: usize, bits: &'s [u64; 4]) -> &'s [u64] {
+    &bits[..(bins.cuts[f].len() / 64 + 1).min(4)]
 }
 
 /// Which rows a split sends left, by code.
@@ -499,7 +511,7 @@ pub(crate) struct Grower<'a, C: Criterion> {
 
 impl<C: Criterion> Grower<'_, C> {
     /// Grows one tree on `rows` using `features`, adding each split's gain
-    /// to `importance[feature]`.
+    /// to `importance[feature]`. `work` has each leaf's rows then.
     pub fn grow(
         &self,
         rows: &[u32],
@@ -507,7 +519,7 @@ impl<C: Criterion> Grower<'_, C> {
         rng: &mut Rng,
         importance: &mut [f64],
         work: &mut GrowWork,
-    ) -> Result<Grown> {
+    ) -> Result<Tree> {
         let dim = self.crit.dim();
         let width = self.crit.leaf_width();
         work.idx.clear();
@@ -533,7 +545,13 @@ impl<C: Criterion> Grower<'_, C> {
         let mut count = [work.idx.len() as f64];
         self.shared.sum(&mut sums)?;
         self.shared.sum(&mut count)?;
-        let mut nodes = vec![Node::leaf(0)];
+        let mut nodes = std::mem::take(&mut work.nodes);
+        let mut open = std::mem::take(&mut work.open);
+        let mut done = std::mem::take(&mut work.done);
+        nodes.clear();
+        open.clear();
+        done.clear();
+        nodes.push(Node::leaf(0));
         let mut sets: Vec<CatSet> = Vec::new();
         let mut root = Cand {
             node: 0,
@@ -561,8 +579,7 @@ impl<C: Criterion> Grower<'_, C> {
         if root.hist.is_some() {
             held += 1;
         }
-        let mut open = vec![root];
-        let mut done: Vec<Cand> = Vec::new();
+        open.push(root);
         loop {
             if open.len() + done.len() >= self.config.max_leaves {
                 break;
@@ -590,7 +607,7 @@ impl<C: Criterion> Grower<'_, C> {
                 bin: split.bin,
                 miss: self.bins.miss_code(f),
                 miss_left: split.miss_left,
-                set: split.set.as_deref(),
+                set: split.set.as_ref().map(|s| &s[..]),
             };
             let mid = self.partition(work, c.start, c.end, f, rule);
             let mut counts = [(mid - c.start) as f64, (c.end - mid) as f64];
@@ -619,7 +636,10 @@ impl<C: Criterion> Grower<'_, C> {
                             "more than 65 534 category splits in one tree",
                         ));
                     }
-                    sets.push(CatSet { bits, width: 0 });
+                    sets.push(CatSet {
+                        bits: set_of(self.bins, f, &bits).to_vec(),
+                        width: 0,
+                    });
                     (sets.len() - 1) as u16
                 }
                 None => NO_SET,
@@ -727,26 +747,25 @@ impl<C: Criterion> Grower<'_, C> {
                 }
             }
         }
-        for mut c in open {
+        for mut c in open.drain(..) {
             if let Some(h) = c.hist.take() {
                 work.pool.push(h);
             }
             done.push(c);
         }
         // Leaves, in a fixed order: by node index.
-        done.sort_by_key(|c| c.node);
+        done.sort_unstable_by_key(|c| c.node);
         let mut values = try_vec(done.len() * width, 0.0)?;
-        let mut leaf_rows = Vec::with_capacity(done.len());
+        work.leaf_rows.clear();
         for (l, c) in done.iter().enumerate() {
             self.crit
                 .leaf(&c.sums, c.lo, c.hi, &mut values[l * width..(l + 1) * width]);
             nodes[c.node] = Node::leaf(l as u32);
-            leaf_rows.push((c.start, c.end));
+            work.leaf_rows.push((c.start, c.end));
         }
-        Ok(Grown {
-            tree: Tree::new(nodes, values, width, sets),
-            leaf_rows,
-        })
+        let tree = Tree::new(nodes.to_vec(), values, width, sets);
+        (work.nodes, work.open, work.done) = (nodes, open, done);
+        Ok(tree)
     }
 
     /// Whether nodes keep histograms over all of `features`, so a child's
@@ -1196,7 +1215,7 @@ pub(super) fn read_split<C: Criterion>(
         let (o, cut) = (code >> 10, (code >> 1) & 511);
         let mut ord = [(0.0, 0u16); 256];
         let n = cat_order(crit, bins, f, h, o, &mut ord);
-        let mut bits = try_vec(bins.cuts[f].len().div_ceil(64).max(1), 0u64)?;
+        let mut bits = [0u64; 4];
         for &(_, cat) in &ord[..(cut + 1).min(n)] {
             let cat = cat as usize;
             for (l, v) in left.iter_mut().zip(block(cat)) {
