@@ -1,8 +1,8 @@
 //! Gaussian mixture models fitted by expectation–maximization.
 
 use super::{
-    argmax, check_len, check_out, check_predict, check_train, par, try_vec, with_scratch, KMeans,
-    Predict, PredictProba,
+    argmax, blank, check_len, check_out, check_predict, check_train, grown, par, try_vec,
+    with_scratch, KMeans, Predict, PredictProba,
 };
 use crate::error::{Result, StatError};
 use crate::linalg::{Cholesky, Matrix};
@@ -130,6 +130,7 @@ impl GaussianMixture {
         }
         let k = self.k;
         let mut resp = Matrix::try_zeros(n, k + 1)?;
+        let mut room = Room::default();
         let mut best: Option<FittedGaussianMixture> = None;
         for _ in 0..self.n_init {
             let km = KMeans::new(k).fit(x, rng)?;
@@ -150,11 +151,11 @@ impl GaussianMixture {
                 n_iter: 0,
                 lower_bound: f64::NEG_INFINITY,
             };
-            m.m_step(x, &resp, self.reg_covar)?;
+            m.m_step(x, &resp, self.reg_covar, &mut room)?;
             let mut prev = f64::NEG_INFINITY;
             for it in 1..=self.max_iter {
                 let lb = m.e_step(x, &mut resp)?;
-                m.m_step(x, &resp, self.reg_covar)?;
+                m.m_step(x, &resp, self.reg_covar, &mut room)?;
                 m.n_iter = it;
                 m.lower_bound = lb;
                 if (lb - prev).abs() < self.tol {
@@ -171,6 +172,18 @@ impl GaussianMixture {
         }
         best.ok_or(StatError::InvalidParameter("no initialization ran"))
     }
+}
+
+/// What an iteration writes down, kept for the next.
+#[derive(Default)]
+struct Room {
+    /// The sums of each block of rows.
+    blocks: Vec<Vec<f64>>,
+    /// Each component's weight, and the sums over all rows.
+    weights: Vec<f64>,
+    sums: Vec<f64>,
+    /// A covariance.
+    square: Vec<f64>,
 }
 
 fn chol_len(cov: CovarianceType, k: usize, d: usize) -> usize {
@@ -405,17 +418,14 @@ impl FittedGaussianMixture {
     }
 
     /// Weights, means and covariances from the responsibilities.
-    fn m_step(&mut self, x: &Matrix, resp: &Matrix, reg: f64) -> Result<()> {
+    fn m_step(&mut self, x: &Matrix, resp: &Matrix, reg: f64, room: &mut Room) -> Result<()> {
         let (n, d) = x.shape();
         let k = self.weights.len();
         let w = k + 1;
         // Pass 1: Σ r and Σ r x per component.
         let count = par::block_count(n, k * (d + 1));
-        let mut states = Vec::with_capacity(count);
-        for _ in 0..count {
-            states.push(try_vec(k * (d + 1), 0.0)?);
-        }
-        par::blocks(&mut states, n, k * d, |range, s| {
+        let states = blank(&mut room.blocks, count, k * (d + 1))?;
+        par::blocks(states, n, k * d, |range, s| {
             for i in range {
                 let row = x.row(i);
                 for c in 0..k {
@@ -430,9 +440,11 @@ impl FittedGaussianMixture {
                 }
             }
         });
-        let mut nk = try_vec(k, 0.0)?;
-        let mut sums = try_vec(k * d, 0.0)?;
-        for s in &states {
+        let nk = grown(&mut room.weights, k, 0.0)?;
+        nk.fill(0.0);
+        let sums = grown(&mut room.sums, k * d, 0.0)?;
+        sums.fill(0.0);
+        for s in &*states {
             for (a, v) in nk.iter_mut().zip(&s[..k]) {
                 *a += v;
             }
@@ -455,12 +467,9 @@ impl FittedGaussianMixture {
             CovarianceType::Diag | CovarianceType::Spherical => k * d,
         };
         let count = par::block_count(n, per + d);
-        let mut states = Vec::with_capacity(count);
-        for _ in 0..count {
-            states.push(try_vec(per + d, 0.0)?);
-        }
+        let states = blank(&mut room.blocks, count, per + d)?;
         let (means, cov) = (&self.means, self.cov);
-        par::blocks(&mut states, n, k * d * d, |range, s| {
+        par::blocks(states, n, k * d * d, |range, s| {
             let (acc, dev) = s.split_at_mut(per);
             for i in range {
                 let row = x.row(i);
@@ -498,8 +507,9 @@ impl FittedGaussianMixture {
                 }
             }
         });
-        let mut acc = try_vec(per, 0.0)?;
-        for s in &states {
+        let acc = grown(&mut room.sums, per, 0.0)?;
+        acc.fill(0.0);
+        for s in &*states {
             for (a, v) in acc.iter_mut().zip(&s[..per]) {
                 *a += v;
             }
@@ -507,7 +517,7 @@ impl FittedGaussianMixture {
         match cov {
             CovarianceType::Full | CovarianceType::Tied => {
                 let comps = if cov == CovarianceType::Full { k } else { 1 };
-                let mut m = Matrix::try_zeros(d, d)?;
+                let m = grown(&mut room.square, d * d, 0.0)?;
                 for c in 0..comps {
                     let div = if cov == CovarianceType::Full {
                         nk[c]
@@ -517,25 +527,18 @@ impl FittedGaussianMixture {
                     let base = c * d * d;
                     for a in 0..d {
                         for b in 0..=a {
-                            let v = acc[base + a * d + b] / div;
-                            m[(a, b)] = v;
-                            m[(b, a)] = v;
+                            m[a * d + b] = acc[base + a * d + b] / div;
                         }
-                        m[(a, a)] += reg;
+                        m[a * d + a] += reg;
                     }
-                    let ch = Cholesky::new(&m).map_err(|_| {
+                    // What is above the diagonal stays 0.
+                    let l = &mut self.chol[base..base + d * d];
+                    Cholesky::factor(m, l, d).map_err(|_| {
                         StatError::InvalidParameter(
                             "a component covariance is not positive definite; raise reg_covar",
                         )
                     })?;
-                    let l = ch.l();
-                    let mut ld = 0.0;
-                    for a in 0..d {
-                        for b in 0..d {
-                            self.chol[base + a * d + b] = if b <= a { l[(a, b)] } else { 0.0 };
-                        }
-                        ld += l[(a, a)].ln();
-                    }
+                    let ld = l.iter().step_by(d + 1).map(|v| v.ln()).sum();
                     if cov == CovarianceType::Full {
                         self.log_det[c] = ld;
                     } else {

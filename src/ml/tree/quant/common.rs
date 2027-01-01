@@ -13,7 +13,7 @@
 //! the next level's. Categories are put in one order a tree, by what the
 //! root's rows say of them, and a level's question cuts that order in two.
 
-use super::{Cand, QuantGrower, Recs, Shape};
+use super::{Cand, QuantGrower, Recs, Shape, MAX_CLASSES};
 use crate::error::Result;
 use crate::ml::tree::grow::{cat_order, Criterion, Few, Ridge, SearchCtx, Split};
 use crate::ml::{par, try_vec};
@@ -68,13 +68,24 @@ impl Common {
     }
 }
 
-/// Runs `f` with `len` zeros, on the stack for trees of one output.
-fn with_room<R>(len: usize, f: impl FnOnce(&mut [f64]) -> R) -> Result<R> {
-    let mut room = [0.0; 2 * (256 + 3)];
-    match room.get_mut(..len) {
-        Some(r) => Ok(f(r)),
-        None => Ok(f(&mut try_vec(len, 0.0)?)),
+/// Runs `f` with `len` zeros, on the stack for a histogram of as many outputs as
+/// trees here have.
+pub(super) fn with_room<R>(len: usize, f: impl FnOnce(&mut [f64]) -> R) -> Result<R> {
+    const ONE: usize = 2 * (256 + 3);
+    const ALL: usize = (2 * MAX_CLASSES + 1) * (256 + 3);
+    if len <= ONE {
+        Ok(on_stack::<ONE, R>(len, f))
+    } else if len <= ALL {
+        Ok(on_stack::<ALL, R>(len, f))
+    } else {
+        Ok(f(&mut try_vec(len, 0.0)?))
     }
+}
+
+/// Runs `f` with the first `len` of `N` zeros.
+#[inline(never)]
+fn on_stack<const N: usize, R>(len: usize, f: impl FnOnce(&mut [f64]) -> R) -> R {
+    f(&mut [0.0; N][..len])
 }
 
 impl<C: Criterion> QuantGrower<'_, C> {
@@ -259,7 +270,7 @@ impl<C: Criterion> QuantGrower<'_, C> {
             return Ok(None);
         };
         let set = if cats {
-            let mut bits = try_vec(bins.cuts[f].len().div_ceil(64).max(1), 0u64)?;
+            let mut bits = [0u64; 4];
             for &c in &common.order(q.pos)[..=cut] {
                 bits[usize::from(c >> 6)] |= 1 << (c & 63);
             }
@@ -405,9 +416,9 @@ mod tests {
         }
         .grow(&mut work, &mut [0.0; 5])
         .unwrap();
-        let rows: usize = grown.spans.iter().map(|s| s.end - s.start).sum();
+        let rows: usize = work.spans.iter().map(|s| s.end - s.start).sum();
         assert_eq!(rows, n);
-        (bins, grown.tree)
+        (bins, grown)
     }
 
     type Asked = (u32, u8, bool, Vec<u64>);

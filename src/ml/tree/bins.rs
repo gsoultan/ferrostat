@@ -58,10 +58,8 @@ impl Kinds {
         // Blocks of rows apart, each with its own findings, joined in order
         // so that the first bad value in the table is the one reported.
         let blocks = par::block_count(n, 0).min(n.max(1));
-        let mut found: Vec<Result<Self>> = Vec::with_capacity(blocks);
-        for _ in 0..blocks {
-            found.push(Ok(k.clone()));
-        }
+        let mut found: Vec<Option<Result<Self>>> = Vec::with_capacity(blocks);
+        found.resize_with(blocks, || None);
         par::blocks(&mut found, n, d, |rows, out| {
             let data = &x.as_slice()[rows.start * d..rows.end * d];
             // Nearly always every value is an ordinary number.
@@ -70,10 +68,10 @@ impl Kinds {
                 .fold(false, |odd, v| odd | !(v.abs() <= f64::MAX));
             if odd || !cats.is_empty() {
                 let mut mine = k.clone();
-                *out = mine.scan_rows(data, d).map(|()| mine);
+                *out = Some(mine.scan_rows(data, d).map(|()| mine));
             }
         });
-        for part in found {
+        for part in found.into_iter().flatten() {
             let part = part?;
             for (a, b) in k.cats.iter_mut().zip(&part.cats) {
                 *a = (*a).max(*b);
@@ -260,12 +258,16 @@ impl Bins {
                 .map(|c| c.chunks_mut(ROWS))
                 .collect();
             let mut by_row = codes.chunks_mut(ROWS * d.max(1));
-            let mut parts = Vec::with_capacity(n.div_ceil(ROWS));
+            // The rows' part of the codes by row, then of every column.
+            let mut parts: Vec<&mut [u8]> = Vec::with_capacity(n.div_ceil(ROWS) * (d + 1));
             for _ in 0..n.div_ceil(ROWS) {
-                let c: Vec<&mut [u8]> = by_col.iter_mut().filter_map(Iterator::next).collect();
-                parts.push((by_row.next().unwrap_or_default(), c));
+                parts.push(by_row.next().unwrap_or_default());
+                parts.extend(by_col.iter_mut().filter_map(Iterator::next));
             }
-            let one = |(b, (rows, cols)): (usize, &mut (&mut [u8], Vec<&mut [u8]>))| {
+            let one = |(b, parts): (usize, &mut [&mut [u8]])| {
+                let Some((rows, cols)) = parts.split_first_mut() else {
+                    return;
+                };
                 let data = &x.as_slice()[b * ROWS * d..n.min((b + 1) * ROWS) * d];
                 super::simd::wide(
                     #[inline(always)]
@@ -296,9 +298,9 @@ impl Bins {
                 );
             };
             if len * 8 < par::MIN_PARALLEL_WORK {
-                parts.iter_mut().enumerate().for_each(one);
+                parts.chunks_mut(d + 1).enumerate().for_each(one);
             } else {
-                parts.par_iter_mut().enumerate().for_each(one);
+                parts.par_chunks_mut(d + 1).enumerate().for_each(one);
             }
         }
         if unknown.into_inner() {

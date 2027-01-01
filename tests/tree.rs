@@ -2085,3 +2085,30 @@ fn lines_for_counts_never_run_away() {
         assert!(worst < 4.0, "{lines:?}: {worst} times too high");
     }
 }
+
+#[test]
+fn any_number_of_categories_can_be_split_on() {
+    // One more than fills a word of bits, where only the last category counts.
+    for k in [2usize, 64, 65, 128, 129, 192, 193, 255] {
+        for n in [1_500, 12_000] {
+            let x: Vec<f64> = (0..n).map(|i| (i * 7 % k) as f64).collect();
+            let y: Vec<f64> = (x.iter())
+                .map(|&c| if c == (k - 1) as f64 { 5.0 } else { 1.0 })
+                .collect();
+            let x = Matrix::from_vec(n, 1, x).unwrap();
+            let cats = [Category::codes(0)];
+            let rng = &mut Rng::seed_from_u64(1);
+            let t = DecisionTreeRegressor::new().categorical(&cats);
+            let t = t.fit(&x, &y).unwrap().predict(&x).unwrap();
+            assert!(t.iter().zip(&y).all(|(a, b)| (a - b).abs() < 1e-9), "{k}");
+            for even in [false, true] {
+                let m = GradientBoostingRegressor::new(60).learning_rate(0.3);
+                let m = m.categorical(&cats).symmetric(even).min_child_weight(0.0);
+                let p = m.fit(&x, &y, rng).unwrap().predict(&x).unwrap();
+                let worst = p.iter().zip(&y).map(|(a, b)| (a - b).abs());
+                let worst = worst.fold(0.0, f64::max);
+                assert!(worst < 0.5, "{k} of {n}, {even}: {worst}");
+            }
+        }
+    }
+}

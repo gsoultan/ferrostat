@@ -50,47 +50,50 @@ impl Steps {
         if nodes.len() >= LEAF as usize {
             return out;
         }
-        // Level by level, so that a level's nodes are near each other.
-        let mut level = vec![0u32];
-        let mut below = Vec::new();
-        let mut made = 1u32;
+        // Level by level, so that a level's nodes are near each other. Until its
+        // turn comes, a step has its node's place for its leaf.
         out.steps.reserve_exact(nodes.len());
         out.leaf.reserve_exact(nodes.len());
-        while !level.is_empty() {
-            for &i in &level {
-                let Some(n) = nodes.get(i as usize) else {
-                    return Self::default();
-                };
-                let at = out.steps.len() as u32;
-                if n.feature == LEAF {
-                    out.steps.push(Step {
-                        threshold: f64::INFINITY,
-                        feature: 0,
-                        next: at,
-                    });
-                    out.leaf.push(n.left);
-                    continue;
+        out.leaf.push(0);
+        // Where the level ends.
+        let mut end = 1;
+        for at in 0..nodes.len() {
+            let n = out.leaf.get(at).and_then(|&i| nodes.get(i as usize));
+            let Some(n) = n else {
+                // Some nodes are not the tree's, or a child is none of them.
+                if at == out.leaf.len() {
+                    break;
                 }
-                let Ok(f) = i32::try_from(n.feature) else {
-                    return Self::default();
-                };
-                out.steps.push(Step {
-                    // All that is not missing goes left of an infinite one,
-                    // what is missing, read as infinite, does not.
-                    threshold: n.threshold.min(f64::MAX),
-                    feature: if n.miss_left { -1 - f } else { f },
-                    next: made,
-                });
-                out.leaf.push(0);
-                below.extend([n.left, n.right]);
-                made += 2;
-                if made as usize > nodes.len() {
-                    return Self::default();
-                }
+                return Self::default();
+            };
+            if at == end {
+                out.depth += 1;
+                end = out.leaf.len();
             }
-            out.depth += usize::from(!below.is_empty());
-            level.clear();
-            std::mem::swap(&mut level, &mut below);
+            if n.feature == LEAF {
+                out.steps.push(Step {
+                    threshold: f64::INFINITY,
+                    feature: 0,
+                    next: at as u32,
+                });
+                out.leaf[at] = n.left;
+                continue;
+            }
+            let Ok(f) = i32::try_from(n.feature) else {
+                return Self::default();
+            };
+            if out.leaf.len() + 2 > nodes.len() {
+                return Self::default();
+            }
+            out.steps.push(Step {
+                // All that is not missing goes left of an infinite one,
+                // what is missing, read as infinite, does not.
+                threshold: n.threshold.min(f64::MAX),
+                feature: if n.miss_left { -1 - f } else { f },
+                next: out.leaf.len() as u32,
+            });
+            out.leaf[at] = 0;
+            out.leaf.extend([n.left, n.right]);
         }
         out
     }

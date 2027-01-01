@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased: training asks for no memory in its rounds
+
+- A round of boosting asks the system for memory for the trees it finishes alone: four
+  requests a tree, six if it has lines in its leaves. All else is kept from round to
+  round. 100 rounds for 300,000 rows made 19,000 to 142,000 requests, by the kind of
+  target, and now make 700 to 3,200, most of them before the first round.
+- The same goes for random forests (seven requests a tree, 73 to 84 before), isolation
+  forests (five, nine before), mixtures of Gaussians (none an iteration, 58 before)
+  and linear support vector machines (none, 15 before). Networks, k-means, logistic
+  regression, the lasso and kernel machines made none already. A test counts them for
+  all of these.
+- An isolation forest for a large table no longer writes a list of all rows for
+  every tree.
+- Training boosted trees on a column of exactly 65, 129 or 193 categories no longer
+  stops with a panic.
+
 ## Unreleased: networks for pictures learn faster and in less memory
 
 - Convolutions that look at each channel by itself, as those of `MobileNetV2` do, have

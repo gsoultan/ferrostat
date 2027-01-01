@@ -1161,8 +1161,7 @@ struct GeneralTask<'a> {
 }
 
 impl General {
-    /// Grows a tree in `f64`s and returns it with each leaf's range of
-    /// [`rows`](Self::rows). `row` writes a row's `w` statistics, its
+    /// Grows a tree in `f64`s. `row` writes a row's `w` statistics, its
     /// Hessian–gradient pairs.
     fn grow(
         &mut self,
@@ -1171,7 +1170,7 @@ impl General {
         row: impl Fn(usize, &mut [f64]) + Sync,
         rng: &mut Rng,
         importance: &mut [f64],
-    ) -> Result<(Tree, Vec<(usize, usize)>)> {
+    ) -> Result<Tree> {
         let n = t.bins.n;
         // With several classes a tree, their Hessians' sum comes first.
         let lead = usize::from(t.multi.is_some());
@@ -1195,7 +1194,7 @@ impl General {
             None => GrowWork::new(n, t.bins.d)?,
         };
         let work = self.work.insert(work);
-        let grown = match t.multi {
+        match t.multi {
             Some(crit) => Grower {
                 bins: t.bins,
                 stats: &self.stats,
@@ -1204,7 +1203,7 @@ impl General {
                 config: t.config,
                 shared: t.shared,
             }
-            .grow(t.rows, t.features, rng, importance, work)?,
+            .grow(t.rows, t.features, rng, importance, work),
             None => Grower {
                 bins: t.bins,
                 stats: &self.stats,
@@ -1213,14 +1212,17 @@ impl General {
                 config: t.config,
                 shared: t.shared,
             }
-            .grow(t.rows, t.features, rng, importance, work)?,
-        };
-        Ok((grown.tree, grown.leaf_rows))
+            .grow(t.rows, t.features, rng, importance, work),
+        }
     }
 
-    /// The rows of a leaf of the last tree, from its range.
-    fn rows(&self, start: usize, end: usize) -> &[u32] {
-        self.work.as_ref().map_or(&[], |w| &w.idx[start..end])
+    /// The rows of leaf `l` of the last tree.
+    fn rows(&self, l: usize) -> &[u32] {
+        let own = self.work.as_ref().and_then(|w| {
+            let &(start, end) = w.leaf_rows.get(l)?;
+            w.idx.get(start..end)
+        });
+        own.unwrap_or_default()
     }
 }
 
@@ -1865,7 +1867,7 @@ fn boost_in(
                     q.looks.output = g;
                     q.idx.clear();
                     q.idx.extend(0..r.rows.len() as u32);
-                    let grown = if multi {
+                    let mut tree = if multi {
                         QuantGrower {
                             bins: &bins,
                             crit: &multi_crit,
@@ -1884,7 +1886,6 @@ fn boost_in(
                         }
                         .grow(q, &mut importance)?
                     };
-                    let mut tree = grown.tree;
                     if let Some(liner) = &mut liner {
                         liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
                             r.stat(g, i)
@@ -1898,7 +1899,7 @@ fn boost_in(
                     for ((s, v), &(lo, hi)) in sums
                         .chunks_exact(2 * pairs)
                         .zip(tree.values.chunks_exact_mut(pairs))
-                        .zip(&grown.bounds)
+                        .zip(&q.bounds)
                     {
                         if multi {
                             multi_crit.leaf_pairs(s, v);
@@ -1909,7 +1910,7 @@ fn boost_in(
                     tree
                 } else {
                     // Too uneven for whole numbers: all rows, in `f64`s.
-                    let (tree, _) = general.grow(
+                    let tree = general.grow(
                         &GeneralTask {
                             bins: &bins,
                             crit: &crit,
@@ -1991,7 +1992,7 @@ fn boost_in(
                 q.looks.output = class;
                 q.idx.clear();
                 q.idx.extend_from_slice(&rows);
-                let mut grown = if multi {
+                let mut tree = if multi {
                     QuantGrower {
                         bins: &bins,
                         crit: &multi_crit,
@@ -2011,33 +2012,31 @@ fn boost_in(
                     .grow(q, &mut importance)?
                 };
                 if let Obj::Quantile(a) = obj {
-                    for s in &grown.spans {
-                        let l = grown.tree.nodes[s.node as usize].left as usize;
+                    for s in &q.spans {
+                        let l = tree.nodes[s.node as usize].left as usize;
                         let rows = &q.idx[s.start..s.end];
-                        refit_leaf(&mut grown.tree, l, rows, y, &scores, a, &mut buf);
+                        refit_leaf(&mut tree, l, rows, y, &scores, a, &mut buf);
                     }
                 }
                 if let Some(liner) = &mut liner {
                     let gr = &grads;
-                    liner.fit(&mut grown.tree, &bins, params.lambda, cap, shared, |i| {
+                    liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
                         [gr[2 * i], gr[2 * i + 1]]
                     })?;
-                    grown.tree.scale(params.learning_rate);
-                    liner.add_to(&grown.tree, &bins, &mut scores, k, 1, |s, _, v| {
-                        s[class] += v;
-                    });
-                    round_trees.push(grown.tree);
+                    tree.scale(params.learning_rate);
+                    liner.add_to(&tree, &bins, &mut scores, k, 1, |s, _, v| s[class] += v);
+                    round_trees.push(tree);
                     continue;
                 }
-                grown.tree.scale(params.learning_rate);
+                tree.scale(params.learning_rate);
                 if all_rows {
-                    grown.add_to(&bins, &q.idx, &mut scores, k, class);
+                    q.add_to(&tree, &bins, &mut scores, k, class);
                 } else {
-                    add_walking(&grown.tree, &bins, &mut scores, k, class);
+                    add_walking(&tree, &bins, &mut scores, k, class);
                 }
-                grown.tree
+                tree
             } else {
-                let (mut tree, leaf_rows) = general.grow(
+                let mut tree = general.grow(
                     &GeneralTask {
                         bins: &bins,
                         crit: &crit,
@@ -2066,8 +2065,8 @@ fn boost_in(
                     &mut importance,
                 )?;
                 if let Obj::Quantile(a) = obj {
-                    for (l, &(s, e)) in leaf_rows.iter().enumerate() {
-                        refit_leaf(&mut tree, l, general.rows(s, e), y, &scores, a, &mut buf);
+                    for l in 0..tree.values.len() {
+                        refit_leaf(&mut tree, l, general.rows(l), y, &scores, a, &mut buf);
                     }
                 }
                 if let Some(liner) = &mut liner {

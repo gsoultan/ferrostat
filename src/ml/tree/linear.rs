@@ -100,7 +100,7 @@ pub(crate) struct Term {
 }
 
 /// The lines of a tree's leaves.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Lines {
     /// Where each leaf's terms start, and the end of the last's.
     starts: Vec<u32>,
@@ -135,14 +135,11 @@ impl Lines {
         sum
     }
 
-    /// Room for the terms of `leaves`, which are pushed leaf by leaf.
-    fn empty(leaves: usize) -> Self {
-        let mut starts = Vec::with_capacity(leaves + 1);
-        starts.push(0);
-        Self {
-            starts,
-            terms: Vec::with_capacity(leaves * MOST.min(4)),
-        }
+    /// Forgets all lines, so that new ones can be pushed leaf by leaf.
+    fn clear(&mut self) {
+        self.starts.clear();
+        self.starts.push(0);
+        self.terms.clear();
     }
 
     /// No terms for each of `leaves`.
@@ -185,6 +182,19 @@ pub(super) struct Liner {
     leaves: Vec<u8>,
     many: Vec<u32>,
     sums: Vec<Sums>,
+    draft: Draft,
+}
+
+/// The features that a leaf's path splits on, and how many.
+type Path = ([u32; MOST], usize);
+
+/// What giving a tree its lines writes down, kept from tree to tree.
+#[derive(Default)]
+pub(super) struct Draft {
+    /// Each node's parent.
+    up: Vec<u32>,
+    paths: Vec<Path>,
+    lines: Lines,
 }
 
 /// What lines take the features' values for.
@@ -261,32 +271,43 @@ impl Id for u32 {
 /// The rows of a block, leaf by leaf.
 struct Sorted {
     order: [u16; BLOCK],
-    /// Where each leaf's rows end.
-    ends: Vec<u16>,
+    /// Where each leaf's rows end: of at most 256 leaves, or of more.
+    few: [u16; 257],
+    more: Vec<u16>,
+    len: usize,
 }
 
 impl Sorted {
     fn new() -> Self {
         Self {
             order: [0; BLOCK],
-            ends: Vec::new(),
+            few: [0; 257],
+            more: Vec::new(),
+            len: 0,
         }
     }
 
     /// Sorts rows by their `leaves`, of which there are `count`, by counting.
     fn sort<L: Id>(&mut self, leaves: &[L], count: usize) {
-        self.ends.clear();
-        self.ends.resize(count + 1, 0);
+        self.len = count + 1;
+        let ends = match self.few.get_mut(..self.len) {
+            Some(few) => few,
+            None => {
+                self.more.resize(self.len, 0);
+                &mut self.more[..]
+            }
+        };
+        ends.fill(0);
         for l in leaves {
-            self.ends[l.at() + 1] += 1;
+            ends[l.at() + 1] += 1;
         }
         let mut sum = 0;
-        for e in &mut self.ends {
+        for e in &mut *ends {
             sum += *e;
             *e = sum;
         }
         for (j, l) in leaves.iter().enumerate() {
-            let at = &mut self.ends[l.at()];
+            let at = &mut ends[l.at()];
             self.order[usize::from(*at)] = j as u16;
             *at += 1;
         }
@@ -296,7 +317,8 @@ impl Sorted {
     #[inline(always)]
     fn each(&self, mut f: impl FnMut(usize, &[u16])) {
         let mut from = 0;
-        for (l, &to) in self.ends.iter().enumerate() {
+        let ends = self.few.get(..self.len).unwrap_or(&self.more);
+        for (l, &to) in ends.iter().enumerate() {
             for rows in self.order[from..usize::from(to)].chunks(SIDE) {
                 f(l, rows);
             }
@@ -335,7 +357,7 @@ struct Fit<'a> {
     tree: &'a Tree,
     bins: &'a Bins,
     at: &'a Values,
-    paths: &'a [([u32; MOST], usize)],
+    paths: &'a [Path],
 }
 
 impl Fit<'_> {
@@ -375,7 +397,7 @@ impl Fit<'_> {
     fn add(
         &self,
         fma: bool,
-        (path, len): &([u32; MOST], usize),
+        (path, len): &Path,
         first: usize,
         rows: &[u16],
         sums: &mut Sums,
@@ -663,11 +685,12 @@ fn left(fit: &[Point; 256], test: &[Point; 256], slope: f64) -> f64 {
         }
         (top.0, a, top.1, b)
     };
-    let mut parts = vec![best(0, 256)];
+    let mut parts = [(0.0, 0, 0, 0); STEPS];
+    parts[0] = best(0, 256);
     let mut now = own + off(0, 256);
     let mut least = now;
-    for _ in 1..STEPS {
-        let Some(i) = (0..parts.len()).max_by(|&i, &j| parts[i].0.total_cmp(&parts[j].0)) else {
+    for have in 1..STEPS {
+        let Some(i) = (0..have).max_by(|&i, &j| parts[i].0.total_cmp(&parts[j].0)) else {
             break;
         };
         let (gain, a, c, b) = parts[i];
@@ -677,34 +700,35 @@ fn left(fit: &[Point; 256], test: &[Point; 256], slope: f64) -> f64 {
         now += off(a, c) + off(c, b) - off(a, b);
         least = least.min(now);
         parts[i] = best(a, c);
-        parts.push(best(c, b));
+        parts[have] = best(c, b);
     }
     least
 }
 
-/// The features each leaf's path splits on, nearest to the leaf first.
-fn paths(t: &Tree) -> Vec<([u32; MOST], usize)> {
-    let mut up = vec![None; t.nodes.len()];
-    let mut out = vec![([0; MOST], 0); t.values.len()];
+/// Writes the features each leaf's path splits on to `out`, nearest to the leaf first,
+/// and each node's parent to `up`.
+fn paths(t: &Tree, up: &mut Vec<u32>, out: &mut Vec<Path>) {
+    up.clear();
+    up.resize(t.nodes.len(), u32::MAX);
+    out.clear();
+    out.resize(t.values.len(), ([0; MOST], 0));
     for (i, n) in t.nodes.iter().enumerate() {
         // Children come after their parent.
         if n.feature != LEAF {
-            up[n.left as usize] = Some(i);
-            up[n.right as usize] = Some(i);
+            up[n.left as usize] = i as u32;
+            up[n.right as usize] = i as u32;
             continue;
         }
         let (path, len) = &mut out[n.left as usize];
-        let mut p = up[i];
-        while let Some(at) = p {
-            let n = &t.nodes[at];
+        let mut at = i;
+        while let Some(n) = t.nodes.get(up[at] as usize) {
             if *len < MOST && n.set == NO_SET && !path[..*len].contains(&n.feature) {
                 path[*len] = n.feature;
                 *len += 1;
             }
-            p = up[at];
+            at = up[at] as usize;
         }
     }
-    out
 }
 
 impl Values {
@@ -874,17 +898,22 @@ fn sort_in(
 ) {
     let (n, d) = (bins.n, bins.d);
     let mut columns: Vec<_> = fine.iter_mut().map(|f| f.chunks_mut(CHUNK)).collect();
-    let mut parts = Vec::with_capacity(n.div_ceil(CHUNK));
-    for at in (0..n).step_by(CHUNK) {
-        let own: Vec<Option<&mut [u8]>> = columns.iter_mut().map(Iterator::next).collect();
-        parts.push((at..n.min(at + CHUNK), own));
+    // By chunk, then by feature, nothing for those that have no column.
+    let mut parts: Vec<&mut [u8]> = Vec::with_capacity(n.div_ceil(CHUNK) * d);
+    for _ in 0..n.div_ceil(CHUNK) {
+        parts.extend(columns.iter_mut().map(|c| c.next().unwrap_or_default()));
     }
-    let one = |(rows, own): &mut (Range<usize>, Vec<Option<&mut [u8]>>)| {
+    let one = |(q, own): (usize, &mut [&mut [u8]])| {
+        let rows = q * CHUNK..n.min((q + 1) * CHUNK);
         let data = &x.as_slice()[rows.start * d..rows.end * d];
         let mut none = [0u8; CHUNK];
         for ((f, place), out) in places.iter().enumerate().zip(own) {
             let Some(place) = place else { continue };
-            let out = out.as_deref_mut().unwrap_or(&mut none[..rows.len()]);
+            let out = if out.is_empty() {
+                &mut none[..rows.len()]
+            } else {
+                &mut **out
+            };
             let codes = &bins.column(f)[rows.clone()];
             let apart = super::simd::wide(
                 #[inline(always)]
@@ -911,9 +940,9 @@ fn sort_in(
         }
     };
     if n * d < par::MIN_PARALLEL_WORK {
-        parts.iter_mut().for_each(one);
+        parts.chunks_mut(d).enumerate().for_each(one);
     } else {
-        parts.par_iter_mut().for_each(one);
+        parts.par_chunks_mut(d).enumerate().for_each(one);
     }
 }
 
@@ -937,6 +966,7 @@ impl Liner {
             leaves: try_vec(n, 0u8)?,
             many: Vec::new(),
             sums: Vec::new(),
+            draft: Draft::default(),
         };
         // The bins' only values, by feature and code, where they have but one.
         let mut ones = try_vec(d, [None; 256])?;
@@ -1399,8 +1429,14 @@ impl Liner {
         shared: Shared<'_>,
         stat: impl Fn(usize) -> [f32; 2] + Sync,
     ) -> Result<()> {
-        let paths = paths(t);
-        let count = paths.len();
+        let mut draft = std::mem::take(&mut self.draft);
+        let Draft {
+            up,
+            paths: at,
+            lines,
+        } = &mut draft;
+        paths(t, up, at);
+        let count = at.len();
         let n = bins.n;
         let blocks = n.div_ceil(BLOCK).max(1);
         // Sums of some blocks at a time, the same whatever the cores.
@@ -1414,7 +1450,7 @@ impl Liner {
             tree: t,
             bins,
             at: &self.at,
-            paths: &paths,
+            paths: at,
         };
         if count <= 256 {
             fit.rows(&mut self.leaves, per, &mut self.sums, stat)?;
@@ -1433,21 +1469,24 @@ impl Liner {
         if shared.on() {
             share(all, shared)?;
         }
-        let mut lines = Lines::empty(count);
+        lines.clear();
         let mut sums = std::mem::take(&mut self.sums);
-        for (l, ((path, m), s)) in paths.iter().zip(&mut sums).enumerate() {
-            self.line(t, &mut lines, bins, l, &path[..*m], s, [lambda, cap]);
+        for (l, ((path, m), s)) in at.iter().zip(&mut sums).enumerate() {
+            self.line(t, lines, bins, l, &path[..*m], s, [lambda, cap]);
         }
         self.sums = sums;
-        t.lines = Some(lines);
+        t.lines = Some(lines.clone());
+        self.draft = draft;
         Ok(())
     }
 
     /// The same where a device added the rows up: `sums` gives each leaf's sums
     /// for the features of its path, and `told` gets its line for them, as its
     /// value at the features' means over all rows and its slopes.
+    #[allow(clippy::too_many_arguments)]
     pub fn fit_from(
         &self,
+        draft: &mut Draft,
         t: &mut Tree,
         bins: &Bins,
         lambda: f64,
@@ -1455,17 +1494,22 @@ impl Liner {
         mut sums: impl FnMut(usize, &[u32]) -> Sums,
         mut told: impl FnMut(usize, &[u32], f64, &[f64]),
     ) {
-        let paths = paths(t);
-        let mut lines = Lines::empty(paths.len());
-        for (l, (path, m)) in paths.iter().enumerate() {
+        let Draft {
+            up,
+            paths: at,
+            lines,
+        } = draft;
+        paths(t, up, at);
+        lines.clear();
+        for (l, (path, m)) in at.iter().enumerate() {
             let path = &path[..*m];
             let mut s = sums(l, path);
-            let (w, mean) = self.line(t, &mut lines, bins, l, path, &mut s, [lambda, cap]);
+            let (w, mean) = self.line(t, lines, bins, l, path, &mut s, [lambda, cap]);
             let slopes = &w[1..=path.len()];
             let off: f64 = slopes.iter().zip(&mean[1..]).map(|(w, m)| w * m).sum();
             told(l, path, w[0] - off, slopes);
         }
-        t.lines = Some(lines);
+        t.lines = Some(lines.clone());
     }
 
     /// Solves for the line of leaf `l`, whose path splits on `path`, and gives

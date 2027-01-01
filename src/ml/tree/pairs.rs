@@ -9,14 +9,14 @@
 use super::group::Shared;
 use super::grow::Ridge;
 use crate::error::Result;
-use crate::ml::try_vec;
+use crate::ml::{grown, try_vec};
 use looma::prelude::*;
 
 /// Groups of bins a feature is cut into for the look.
 pub(super) const CELLS: usize = 16;
 /// A pair's sums: the first feature's group, then the second's. Hessians in
 /// the upper halves, gradients in the lower.
-type Grid = [[i64; CELLS]; CELLS];
+pub(super) type Grid = [[i64; CELLS]; CELLS];
 /// The most rows a look takes.
 pub(super) const SAMPLE: usize = 1 << 15;
 
@@ -26,6 +26,22 @@ const MOST: usize = 32;
 pub(super) const DEPTH: usize = 2;
 /// The most trees that go by without a look after one that found nothing.
 const REST: u32 = 8;
+
+/// What looks write down, kept from one to the next.
+#[derive(Default)]
+pub(super) struct Room {
+    /// The features looked at, by their place among the tree's.
+    pub feats: Vec<usize>,
+    pub rest: Vec<usize>,
+    pub sums: Vec<f64>,
+    /// By feature, the group of each code.
+    pub groups: Vec<[u8; 256]>,
+    pub cells: Vec<u8>,
+    pub stats: Vec<i64>,
+    pub codes: Vec<u8>,
+    pub grids: Vec<Grid>,
+    pub pairs: Vec<Pair>,
+}
 
 /// When to look, for each output's trees.
 #[derive(Default)]
@@ -62,12 +78,18 @@ impl Looks {
 
     /// Keeps no more of `features` than a look takes: those that `gains`
     /// ranks first, and others in turn.
-    pub fn draw(&self, features: &mut Vec<usize>, gains: impl Fn(usize) -> f64) {
+    pub fn draw(
+        &self,
+        features: &mut Vec<usize>,
+        rest: &mut Vec<usize>,
+        gains: impl Fn(usize) -> f64,
+    ) {
         if features.len() <= MOST {
             return;
         }
-        features.sort_by(|&a, &b| gains(b).total_cmp(&gains(a)));
-        let rest = features.split_off(MOST / 2);
+        features.sort_unstable_by(|&a, &b| gains(b).total_cmp(&gains(a)).then(a.cmp(&b)));
+        rest.clear();
+        rest.extend(features.drain(MOST / 2..));
         let at = self.turn * (MOST / 2) % rest.len();
         features.extend(rest.iter().cycle().skip(at).take(MOST / 2));
         features.sort_unstable();
@@ -200,11 +222,13 @@ impl Look<'_> {
     }
 
     /// Every feature's best split, scored with those that would follow.
-    pub fn all(&self) -> Result<Vec<Pair>> {
+    pub fn all<'b>(&self, grids: &mut Vec<Grid>, best: &'b mut Vec<Pair>) -> Result<&'b [Pair]> {
         let d = self.d;
-        let mut grids: Vec<Grid> = try_vec(d * d, [[0; CELLS]; CELLS])?;
+        let zero = [[0; CELLS]; CELLS];
+        let grids = grown(grids, d * d, zero)?;
         grids.par_chunks_mut(d).enumerate().for_each(|(f, grids)| {
             for (g, grid) in grids.iter_mut().enumerate().skip(f + 1) {
+                *grid = zero;
                 self.count(f, g, grid);
             }
         });
@@ -223,7 +247,7 @@ impl Look<'_> {
                 }
             }
         }
-        let mut best = try_vec(d, NONE)?;
+        let best = grown(best, d, NONE)?;
         best.par_iter_mut()
             .zip(grids.par_chunks_mut(d))
             .enumerate()
@@ -339,7 +363,8 @@ mod tests {
             },
             shared: Shared(None),
         };
-        let all = look.all().unwrap();
+        let (mut grids, mut best) = (Vec::new(), Vec::new());
+        let all = look.all(&mut grids, &mut best).unwrap();
         let best = all
             .iter()
             .max_by(|a, b| a.score.total_cmp(&b.score))
@@ -381,9 +406,10 @@ mod tests {
     fn draws_the_best_features_and_the_rest_in_turn() {
         let mut l = Looks::default();
         let mut seen = [false; 90];
+        let mut rest = Vec::new();
         for _ in 0..5 {
             let mut f: Vec<usize> = (0..90).collect();
-            l.draw(&mut f, |p| if p >= 80 { 1.0 } else { 0.0 });
+            l.draw(&mut f, &mut rest, |p| if p >= 80 { 1.0 } else { 0.0 });
             assert_eq!(f.len(), MOST);
             assert!((80..90).all(|p| f.contains(&p)));
             f.iter().for_each(|&p| seen[p] = true);

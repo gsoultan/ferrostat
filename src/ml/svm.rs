@@ -4,11 +4,11 @@
 use super::kernel::{Groups, Kern, Machine, GROUP};
 use super::tree::with_block;
 use super::{
-    check_finite, check_len, check_predict, check_train, classes_of, par, try_vec, with_scratch,
-    Predict,
+    blank, check_finite, check_len, check_predict, check_train, classes_of, par, try_vec,
+    with_scratch, Predict,
 };
 use crate::error::{Result, StatError};
-use crate::linalg::Matrix;
+use crate::linalg::{Cholesky, Matrix};
 use crate::ml::saved::{self, Builder, Describe, Restore, Scaling, Tables, DAMAGED, OTHER, V};
 use crate::model::Model;
 use crate::random::Rng;
@@ -1808,13 +1808,30 @@ impl DualWork {
 struct PrimalWork {
     o: Vec<f64>,
     q: Vec<f64>,
+    /// The gradient and Hessian of each block of rows, and the loss of each.
+    states: Vec<Vec<f64>>,
+    losses: Vec<f64>,
+    /// The Hessian, its factor, the gradient and the step.
+    hess: Vec<f64>,
+    factor: Vec<f64>,
+    g: Vec<f64>,
+    step: Vec<f64>,
 }
 
 impl PrimalWork {
-    fn new(n: usize, _m: usize) -> Result<Self> {
+    fn new(n: usize, m: usize) -> Result<Self> {
+        let state = m + m * m;
+        let mut states = Vec::new();
+        blank(&mut states, par::block_count(n, state), state)?;
         Ok(Self {
             o: try_vec(n, 0.0)?,
             q: try_vec(n, 0.0)?,
+            states,
+            losses: try_vec(par::block_count(n, 1), 0.0)?,
+            hess: try_vec(m * m, 0.0)?,
+            factor: try_vec(m * m, 0.0)?,
+            g: try_vec(m, 0.0)?,
+            step: try_vec(m, 0.0)?,
         })
     }
 }
@@ -1946,10 +1963,9 @@ impl Linear<'_> {
 
     /// The primal objective `½‖w + t·s‖² + C Σ max(0, 1 − yᵢ(oᵢ + t·qᵢ))²`
     /// with `‖w + t·s‖²` given.
-    fn primal_loss(&self, p: usize, o: &[f64], q: &[f64], t: f64) -> Result<f64> {
-        let n = o.len();
-        let mut states = try_vec(par::block_count(n, 1), 0.0)?;
-        par::blocks(&mut states, n, 4, |range, acc| {
+    fn primal_loss(&self, p: usize, o: &[f64], q: &[f64], t: f64, parts: &mut [f64]) -> f64 {
+        parts.fill(0.0);
+        par::blocks(parts, o.len(), 4, |range, acc| {
             for i in range {
                 let yi = self.sign(p, i);
                 let v = 1.0 - yi * (o[i] + t * q[i]);
@@ -1958,7 +1974,7 @@ impl Linear<'_> {
                 }
             }
         });
-        Ok(self.c * states.iter().sum::<f64>())
+        self.c * parts.iter().sum::<f64>()
     }
 
     /// Newton's method on the primal of the squared-hinge SVM, with the
@@ -1967,26 +1983,24 @@ impl Linear<'_> {
     fn primal(&self, p: usize, work: &mut PrimalWork, w: &mut [f64]) -> Result<(usize, bool)> {
         let (n, d) = self.x.shape();
         let m = d + 1;
-        let state = m + m * m;
-        let count = par::block_count(n, state);
-        let mut states = Vec::new();
-        states
-            .try_reserve_exact(count)
-            .map_err(|_| StatError::InvalidParameter("out of memory"))?;
-        for _ in 0..count {
-            states.push(try_vec(state, 0.0)?);
-        }
-        let mut hess = Matrix::try_zeros(m, m)?;
-        let mut g = try_vec(m, 0.0)?;
-        w.iter_mut().for_each(|v| *v = 0.0);
-        work.o.iter_mut().for_each(|v| *v = 0.0);
+        let PrimalWork {
+            o,
+            q,
+            states,
+            losses,
+            hess,
+            factor,
+            g,
+            step,
+        } = work;
+        w.fill(0.0);
+        o.fill(0.0);
         let two_c = 2.0 * self.c;
         let mut g0 = 0.0;
         for iter in 0..=self.max_iter {
             self.here.check()?;
             // Gradient and Hessian of the active rows, in fixed blocks.
-            let o = &work.o;
-            par::blocks(&mut states, n, m * m / 2 + m, |range, acc| {
+            par::blocks(states, n, m * m / 2 + m, |range, acc| {
                 acc.iter_mut().for_each(|a| *a = 0.0);
                 let (gs, hs) = acc.split_at_mut(m);
                 for i in range {
@@ -2009,22 +2023,17 @@ impl Linear<'_> {
                 }
             });
             g.copy_from_slice(w);
-            hess.as_mut_slice().iter_mut().for_each(|h| *h = 0.0);
-            for s in &states {
+            hess.fill(0.0);
+            for s in &*states {
                 for (a, v) in g.iter_mut().zip(&s[..m]) {
                     *a += two_c * v;
                 }
-                for (h, v) in hess.as_mut_slice().iter_mut().zip(&s[m..]) {
+                for (h, v) in hess.iter_mut().zip(&s[m..]) {
                     *h += two_c * v;
                 }
             }
-            for a in 0..m {
-                hess[(a, a)] += 1.0;
-                for b in 0..a {
-                    hess[(b, a)] = hess[(a, b)];
-                }
-            }
-            let gnorm = dot(&g, &g).sqrt();
+            hess.iter_mut().step_by(m + 1).for_each(|h| *h += 1.0);
+            let gnorm = dot(g, g).sqrt();
             if iter == 0 {
                 g0 = gnorm;
             }
@@ -2034,31 +2043,32 @@ impl Linear<'_> {
             if iter == self.max_iter {
                 break;
             }
-            let neg: Vec<f64> = g.iter().map(|v| -v).collect();
-            let step = crate::linalg::Cholesky::new(&hess)?.solve(&neg)?;
-            let q = &mut work.q;
+            (step.iter_mut().zip(&*g)).for_each(|(s, g)| *s = -g);
+            Cholesky::factor(hess, factor, m)?;
+            Cholesky::solve_in(factor, step);
+            let step = &*step;
             par::rows(q, 1, m, |first, block| {
                 for (j, v) in block.iter_mut().enumerate() {
-                    *v = self.zdot(first + j, &step);
+                    *v = self.zdot(first + j, step);
                 }
             });
             // Armijo backtracking on f(w + t·s).
-            let (ww, ws, ss) = (dot(w, w), dot(w, &step), dot(&step, &step));
-            let gs = dot(&g, &step);
-            let f0 = 0.5 * ww + self.primal_loss(p, &work.o, &work.q, 0.0)?;
+            let (ww, ws, ss) = (dot(w, w), dot(w, step), dot(step, step));
+            let gs = dot(g, step);
+            let f0 = 0.5 * ww + self.primal_loss(p, o, q, 0.0, losses);
             let mut t = 1.0;
             loop {
                 let reg = 0.5 * (ww + 2.0 * t * ws + t * t * ss);
-                let f = reg + self.primal_loss(p, &work.o, &work.q, t)?;
+                let f = reg + self.primal_loss(p, o, q, t, losses);
                 if f <= f0 + 0.01 * t * gs || t < 1e-12 {
                     break;
                 }
                 t *= 0.5;
             }
-            for (a, v) in w.iter_mut().zip(&step) {
+            for (a, v) in w.iter_mut().zip(step) {
                 *a += t * v;
             }
-            for (a, v) in work.o.iter_mut().zip(&work.q) {
+            for (a, v) in o.iter_mut().zip(&*q) {
                 *a += t * v;
             }
         }

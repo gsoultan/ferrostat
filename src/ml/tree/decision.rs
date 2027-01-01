@@ -9,7 +9,8 @@ use super::walk::{each_leaf, with_block};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{
-    argmax, check_finite, check_len, check_out, classes_of, par, try_vec, Predict, PredictProba,
+    argmax, check_finite, check_len, check_out, classes_of, grown, par, try_vec, Lent, Predict,
+    PredictProba,
 };
 use crate::random::Rng;
 use crate::watch::Steps;
@@ -321,17 +322,18 @@ macro_rules! forest_setters {
 // ---------------------------------------------------------------------------
 // Growing one tree or a forest.
 
-/// Grows the trees `which` in parallel with `one`, which may keep buffers
-/// from one tree to the next. Tree `t` draws from `Rng::stream(key, t)`, so
+/// Grows the trees `which` in parallel with `one`, which writes down what it does in
+/// what is `kept` from one tree to the next. Tree `t` draws from `Rng::stream(key, t)`, so
 /// the forest does not depend on the thread count. Trees that `count` are
 /// steps of the fit.
-fn grow_all<W>(
+fn grow_all<W: Default + Send>(
+    kept: &Lent<W>,
     which: Range<usize>,
     work: usize,
     key: u64,
     steps: &Steps,
     count: bool,
-    one: impl Fn(u64, Rng, &mut Option<W>, &Steps) -> Result<Grown> + Sync,
+    one: impl Fn(u64, Rng, &mut W, &Steps) -> Result<Grown> + Sync,
 ) -> Result<Vec<Grown>> {
     let mut slots: Vec<Option<Result<Grown>>> = Vec::new();
     slots
@@ -339,13 +341,14 @@ fn grow_all<W>(
         .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
     slots.resize_with(which.len(), || None);
     par::rows(&mut slots, 1, work.saturating_mul(16), |first, block| {
-        let mut work = None;
+        let mut work = kept.take().unwrap_or_default();
         for (j, slot) in block.iter_mut().enumerate() {
             let t = (which.start + first + j) as u64;
             let tree = one(t, Rng::stream(key, t), &mut work, steps);
             let on = steps.add(usize::from(count && tree.is_ok()));
             *slot = Some(on.and(tree));
         }
+        kept.give(work);
     });
     let grown = slots.into_iter();
     grown
@@ -384,7 +387,7 @@ fn grow_tree<C: Criterion>(
     let steps = Steps::new(1);
     let mut rng = Rng::stream(key, 0);
     steps.check()?;
-    let grown = grow_one(grower, features, None, &mut rng, &mut None)?;
+    let grown = grow_one(grower, features, None, &mut rng, &mut Work::default())?;
     steps.add(1)?;
     let (mut trees, importance) = finish(vec![grown], grower.bins.d, cats)?;
     let tree = trees.pop();
@@ -432,7 +435,7 @@ impl Forest<'_> {
             && self.params.max_leaves.is_none()
             && packed::fits::<T>(self.features.len(), self.bins.n);
         suits.then(|| {
-            self.grow(|config, (t, draws), rng, _: &mut Option<()>, steps| {
+            self.grow(|config, (t, draws), rng, work, steps| {
                 let grower = PackedGrower {
                     bins: self.bins,
                     raw: self.raw,
@@ -442,7 +445,7 @@ impl Forest<'_> {
                     config: *config,
                     features: self.features,
                 };
-                grower.grow(self.bootstrap.then_some((t, draws)), rng, steps)
+                grower.grow(self.bootstrap.then_some((t, draws)), rng, work, steps)
             })
         })
     }
@@ -466,19 +469,19 @@ impl Forest<'_> {
 
     /// Grows the forest with `one`, which grows its `t`th tree from so many
     /// draws.
-    fn grow<W>(
+    fn grow<W: Default + Send>(
         &self,
-        one: impl Fn(&GrowConfig, (u64, usize), &mut Rng, &mut Option<W>, &Steps) -> Result<Grown>
-            + Sync,
+        one: impl Fn(&GrowConfig, (u64, usize), &mut Rng, &mut W, &Steps) -> Result<Grown> + Sync,
     ) -> Result<(Vec<Tree>, Vec<f64>)> {
         let (n, d) = (self.bins.n, self.bins.d);
         let steps = Steps::new(self.n_trees);
+        let kept = Lent::new();
         let some = |config: GrowConfig, which: Range<usize>, draws: usize, count: bool| {
-            let one = |t, mut rng, work: &mut Option<W>, steps: &Steps| {
+            let one = |t, mut rng, work: &mut W, steps: &Steps| {
                 one(&config, (t, draws), &mut rng, work, steps)
             };
             let work = draws.saturating_mul(d);
-            grow_all(which, work, self.key, &steps, count, one)
+            grow_all(&kept, which, work, self.key, &steps, count, one)
         };
         let mut config = self.config;
         let mut sizes = self.sizes().into_iter();
@@ -540,6 +543,16 @@ impl Forest<'_> {
     }
 }
 
+/// What growing trees one after another writes down.
+#[derive(Default)]
+struct Work {
+    grow: Option<GrowWork>,
+    /// How often each row was drawn, the rows drawn, and some that were not.
+    counts: Vec<u32>,
+    rows: Vec<u32>,
+    left: Vec<u32>,
+}
+
 /// Grows a tree on all rows, or as the `drawn`th of a forest on so many draws
 /// of them.
 fn grow_one<C: Criterion>(
@@ -547,23 +560,24 @@ fn grow_one<C: Criterion>(
     features: &[u32],
     drawn: Option<(u64, usize)>,
     rng: &mut Rng,
-    work: &mut Option<GrowWork>,
+    work: &mut Work,
 ) -> Result<Grown> {
     let (n, d) = (grower.bins.n, grower.bins.d);
-    let w = match work {
+    let w = match &mut work.grow {
         Some(w) => w,
-        None => work.insert(GrowWork::new(n, d)?),
+        None => work.grow.insert(GrowWork::new(n, d)?),
     };
-    let mut out = Vec::new();
+    work.left.clear();
     let rows = if let Some((t, draws)) = drawn {
         // Drawn with replacement, and listed in row order (duplicates
         // repeated) so histogram passes read the codes sequentially.
-        let mut counts = try_vec(n, 0u32)?;
+        let counts = grown(&mut work.counts, n, 0)?;
+        counts.fill(0);
         for _ in 0..draws {
             let i = rng.below(n as u64)? as usize;
             counts[i] += 1;
         }
-        let mut rows = try_vec(draws, 0u32)?;
+        let rows = grown(&mut work.rows, draws, 0)?;
         let mut k = 0;
         for (i, &c) in counts.iter().enumerate() {
             for _ in 0..c {
@@ -571,21 +585,23 @@ fn grow_one<C: Criterion>(
                 k += 1;
             }
         }
-        out = tuned::left_out(&counts, t);
+        tuned::left_out(counts, t, &mut work.left);
         rows
     } else {
-        (0..n as u32).collect()
+        let rows = grown(&mut work.rows, n, 0)?;
+        (rows.iter_mut().zip(0..)).for_each(|(r, i)| *r = i);
+        rows
     };
     let mut gains = try_vec(d, 0.0)?;
-    let grown = grower.grow(&rows, features, rng, &mut gains, w)?;
-    let sizes = grown.leaf_rows.iter().map(|&(a, b)| (b - a) as f32);
+    let tree = grower.grow(rows, features, rng, &mut gains, w)?;
+    let sizes = w.leaf_rows.iter().map(|&(a, b)| (b - a) as f32);
     Ok(Grown {
         sizes: sizes.collect(),
         away: match grower.raw {
-            Some(x) => tuned::leaves(&grown.tree, x, out),
+            Some(x) => tuned::leaves(&tree, x, &work.left),
             None => Vec::new(),
         },
-        tree: grown.tree,
+        tree,
         gains,
     })
 }

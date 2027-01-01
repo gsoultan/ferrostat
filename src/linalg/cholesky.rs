@@ -19,8 +19,13 @@ impl Cholesky {
             return Err(StatError::NotSquare { rows: n, cols: c });
         }
         let mut l = Matrix::zeros(n, n);
-        let ad = a.as_slice();
-        let ld = l.as_mut_slice();
+        Self::factor(a.as_slice(), l.as_mut_slice(), n)?;
+        Ok(Self { l })
+    }
+
+    /// Writes the factor of the `n` by `n` matrix `ad` to `ld`, whose upper triangle
+    /// it leaves as it is.
+    pub(crate) fn factor(ad: &[f64], ld: &mut [f64], n: usize) -> Result<()> {
         // Row-by-row (Cholesky–Banachiewicz): every inner product runs over
         // two contiguous row prefixes.
         for i in 0..n {
@@ -40,7 +45,7 @@ impl Cholesky {
             }
             row_i[i] = d.sqrt();
         }
-        Ok(Self { l })
+        Ok(())
     }
 
     /// The lower-triangular factor `L`.
@@ -105,16 +110,22 @@ impl Cholesky {
 
     /// Overwrites `y` (holding `b`) with the solution of `L Lᵀ x = b`.
     fn substitute(&self, y: &mut [f64]) {
-        let n = self.l.rows();
+        Self::solve_in(self.l.as_slice(), y);
+    }
+
+    /// [`substitute`](Self::substitute) for the factor `l`, as
+    /// [`factor`](Self::factor) writes it.
+    pub(crate) fn solve_in(l: &[f64], y: &mut [f64]) {
+        let n = y.len();
         // Forward substitution, L y = b.
         for i in 0..n {
-            let row = self.l.row(i);
+            let row = &l[i * n..(i + 1) * n];
             y[i] = (y[i] - dot(&row[..i], &y[..i])) / row[i];
         }
         // Back substitution, Lᵀ x = y, reading L by rows: once x_i is known,
         // remove its contribution from the equations above it.
         for i in (0..n).rev() {
-            let row = self.l.row(i);
+            let row = &l[i * n..(i + 1) * n];
             let xi = y[i] / row[i];
             y[i] = xi;
             for (yk, &lik) in y[..i].iter_mut().zip(&row[..i]) {

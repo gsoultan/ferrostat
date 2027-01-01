@@ -21,7 +21,7 @@ use super::grow::{Tree, LEAF, NO_SET};
 use super::linear::Liner;
 use super::quant::TOO_LARGE;
 use crate::error::Result;
-use crate::ml::{par, try_vec};
+use crate::ml::{grown, par, try_vec};
 use looma::prelude::*;
 
 /// Rows handled together: a byte or a few a row stay in the fastest cache.
@@ -52,8 +52,8 @@ pub(super) struct Rounds {
     scores: Vec<Side<f64>>,
     /// By 64 rows, then by output its Hessians and its gradients.
     grads: Vec<Side<f32>>,
-    /// Per group: the rows drawn, `n` places cut into blocks.
-    picks: Vec<Vec<u32>>,
+    /// By block, then by group: the rows drawn, in as many places as a block has.
+    picks: Vec<u32>,
     /// Per group and block, how many rows were drawn.
     kept: Vec<u32>,
     /// Per group, where every row is in the last tree.
@@ -62,6 +62,14 @@ pub(super) struct Rounds {
     pub rows: Vec<u32>,
     pub drawn: Vec<f32>,
     rates: Vec<Rate>,
+    /// The statistics of the rows that rates are set from, those of one group,
+    /// and their sizes.
+    probe: Vec<Side<f32>>,
+    one: Vec<f32>,
+    sizes: Vec<f32>,
+    /// The sums of some rows by node and statistic, and those of all by leaf.
+    sums: Vec<f64>,
+    by_leaf: Vec<f64>,
 }
 
 /// Every row's node in a tree of at most 256 nodes, or its leaf in a larger
@@ -191,12 +199,10 @@ impl Rounds {
                 *s = [b; SIDE];
             }
         }
-        let mut picks = Vec::with_capacity(groups);
+        let blocks = n.div_ceil(BLOCK);
+        let drawn = (blocks * BLOCK).checked_mul(groups).ok_or(TOO_LARGE)?;
         let mut places = Vec::with_capacity(groups);
-        for _ in 0..groups {
-            picks.push(try_vec(n, 0u32)?);
-            places.push(Places::default());
-        }
+        places.resize_with(groups, Places::default);
         Ok(Self {
             n,
             k,
@@ -204,12 +210,17 @@ impl Rounds {
             pairs: k / groups,
             scores,
             grads: try_vec(sides, [0.0; SIDE])?,
-            picks,
-            kept: try_vec(groups * n.div_ceil(BLOCK), 0)?,
+            picks: try_vec(drawn, 0u32)?,
+            kept: try_vec(groups * blocks, 0)?,
             places,
             rows: Vec::new(),
             drawn: Vec::new(),
             rates: try_vec(groups, Rate::default())?,
+            probe: Vec::new(),
+            one: Vec::new(),
+            sizes: Vec::new(),
+            sums: Vec::new(),
+            by_leaf: Vec::new(),
         })
     }
 
@@ -220,7 +231,7 @@ impl Rounds {
         // The rates, from rows spread evenly, their scores brought up to
         // date on the side.
         let runs = (n / SIDE).clamp(1, PROBE / SIDE);
-        let mut probe = try_vec(runs * 2 * k, [0.0f32; SIDE])?;
+        let probe = grown(&mut self.probe, runs * 2 * k, [0.0f32; SIDE])?;
         let mut rows = 0;
         for (r, out) in probe.chunks_exact_mut(2 * k).enumerate() {
             let side = r * (n / SIDE) / runs;
@@ -235,49 +246,29 @@ impl Rounds {
             gradients(obj, f, &y[first..first + len], out);
             rows += len;
         }
-        let mut one = try_vec(rows * w, 0.0f32)?;
-        let mut sizes = Vec::new();
+        let one = grown(&mut self.one, rows * w, 0.0f32)?;
         for (g, rate) in self.rates.iter_mut().enumerate() {
             for (i, o) in one.chunks_exact_mut(w).enumerate() {
-                read(&probe, 2 * k, g * w, i, o);
+                read(probe, 2 * k, g * w, i, o);
             }
-            *rate = Rate::new(&one, w, want, n, &mut sizes);
+            *rate = Rate::new(one, w, want, n, &mut self.sizes);
         }
 
         let mut scores = std::mem::take(&mut self.scores);
         let mut grads = std::mem::take(&mut self.grads);
         let mut picks = std::mem::take(&mut self.picks);
         let mut kept = std::mem::take(&mut self.kept);
-        let blocks = n.div_ceil(BLOCK);
-        {
-            // Each block's own part of every buffer.
-            let mut parts = Vec::with_capacity(blocks);
-            let mut picked: Vec<_> = picks.iter_mut().map(|p| p.chunks_mut(BLOCK)).collect();
-            for (((s, g), y), kept) in scores
-                .chunks_mut(BLOCK / SIDE * k)
-                .zip(grads.chunks_mut(BLOCK / SIDE * 2 * k))
-                .zip(y.chunks(BLOCK))
-                .zip(kept.chunks_mut(self.groups))
-            {
-                // In place for a few groups.
-                let mut few: [&mut [u32]; 4] = Default::default();
-                let mut more = Vec::new();
-                let next = picked.iter_mut().filter_map(Iterator::next);
-                if self.groups <= few.len() {
-                    few.iter_mut().zip(next).for_each(|(o, p)| *o = p);
-                } else {
-                    more.extend(next);
-                }
-                parts.push((s, g, y, kept, few, more));
-            }
-            parts
-                .par_iter_mut()
-                .enumerate()
-                .for_each(|(b, (s, g, y, kept, few, more))| {
-                    let p = few.get_mut(..self.groups).unwrap_or(more);
-                    self.block(obj, b * BLOCK, s, g, y, kept, p, seed as u32);
-                });
-        }
+        scores
+            .par_chunks_mut(BLOCK / SIDE * k)
+            .zip(grads.par_chunks_mut(BLOCK / SIDE * 2 * k))
+            .zip(picks.par_chunks_mut(BLOCK * self.groups))
+            .zip(kept.par_chunks_mut(self.groups))
+            .enumerate()
+            .for_each(|(b, (((s, g), picks), kept))| {
+                let first = b * BLOCK;
+                let y = &y[first..n.min(first + BLOCK)];
+                self.block(obj, first, s, g, y, kept, picks, seed as u32);
+            });
         self.scores = scores;
         self.grads = grads;
         self.picks = picks;
@@ -295,7 +286,7 @@ impl Rounds {
         grads: &mut [Side<f32>],
         y: &[f64],
         kept: &mut [u32],
-        picks: &mut [&mut [u32]],
+        picks: &mut [u32],
         seed: u32,
     ) {
         let (k, w) = (self.k, 2 * self.pairs);
@@ -320,7 +311,7 @@ impl Rounds {
                         .rates
                         .iter()
                         .zip(&mut *kept)
-                        .zip(&mut *picks)
+                        .zip(picks.as_chunks_mut::<BLOCK>().0)
                         .enumerate()
                     {
                         let mut square = [0.0f32; SIDE];
@@ -358,9 +349,9 @@ impl Rounds {
             .try_reserve(kept.clone().map(|&v| v as usize).sum())
             .map_err(|_| TOO_LARGE)?;
         for (b, &m) in kept.enumerate() {
-            let at = b * BLOCK;
+            let at = (b * self.groups + g) * BLOCK;
             self.rows
-                .extend_from_slice(&self.picks[g][at..at + m as usize]);
+                .extend_from_slice(&self.picks[at..at + m as usize]);
         }
         let len = self.rows.len() * w;
         self.drawn
@@ -382,13 +373,7 @@ impl Rounds {
 
     /// Finds every row's leaf in group `g`'s new tree and returns the
     /// leaves' sums of its statistics, as Hessian–gradient pairs.
-    pub fn place(
-        &mut self,
-        g: usize,
-        t: &Tree,
-        bins: &Bins,
-        shared: Shared<'_>,
-    ) -> Result<Vec<f64>> {
+    pub fn place(&mut self, g: usize, t: &Tree, bins: &Bins, shared: Shared<'_>) -> Result<&[f64]> {
         let (n, k, w) = (self.n, self.k, 2 * self.pairs);
         let place = &mut self.places[g];
         place.narrow = t.nodes.len() <= 256;
@@ -409,7 +394,8 @@ impl Rounds {
             t.values.len() / t.width
         };
         let len = slots * w;
-        let mut sums = try_vec(parts * len, 0.0f64)?;
+        let sums = grown(&mut self.sums, parts * len, 0.0)?;
+        sums.fill(0.0);
         let grads = &self.grads[..];
         if place.narrow {
             place.nodes[..n]
@@ -455,7 +441,7 @@ impl Rounds {
         }
         // From sums by statistic, then by node, to pairs by leaf.
         let leaves = t.values.len() / t.width;
-        let mut by_leaf = try_vec(leaves * w, 0.0)?;
+        let by_leaf = grown(&mut self.by_leaf, leaves * w, 0.0)?;
         for (c, all) in all.chunks_exact(slots).enumerate() {
             for (at, &s) in all.iter().enumerate() {
                 let l = match t.nodes.get(at) {
@@ -466,7 +452,7 @@ impl Rounds {
                 by_leaf[l * w + c] = s;
             }
         }
-        shared.sum(&mut by_leaf)?;
+        shared.sum(by_leaf)?;
         Ok(by_leaf)
     }
 
