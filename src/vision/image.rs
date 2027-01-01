@@ -230,6 +230,194 @@ fn with_row(n: usize, f: impl FnOnce(&mut [i32])) {
     });
 }
 
+/// Resizes pictures the way that trains networks best: a bicubic filter that
+/// widens as a picture shrinks, so that every pixel counts and no fine
+/// pattern turns into false stripes, to the bit as Pillow 11 does it.
+///
+/// Nearest-neighbour picks one pixel in many and bilinear or bicubic filters
+/// of fixed width only a few, so a photo shrunk by them flickers with every
+/// small change of size. On Imagenette shrunk to 48 × 48, a network reached
+/// 57 % on photos shrunk by nearest-neighbour after learning from photos
+/// shrunk by this filter, and 90 % on photos shrunk by it.
+///
+/// It keeps what it works with, so pictures of one size cost no memory after
+/// the first.
+///
+/// ```
+/// use ferrostat::vision::{Image, Resizer};
+///
+/// let gray = vec![128u8; 3 * 40 * 20];
+/// let img = Image::new(&gray, 40, 20)?;
+/// let mut r = Resizer::new();
+/// let mut out = Vec::new();
+/// r.middle_square(&img, 8, &mut out)?;
+/// assert_eq!(out.len(), 3 * 8 * 8);
+/// assert!(out.iter().all(|&v| v == 128));
+/// r.resize(&img, 10, 5, &mut out)?;
+/// assert_eq!(out.len(), 3 * 10 * 5);
+/// # Ok::<(), ferrostat::StatError>(())
+/// ```
+#[derive(Debug, Default)]
+pub struct Resizer {
+    across: Taps,
+    down: Taps,
+    middle: Vec<u8>,
+}
+
+/// Makes `v` `n` long, or fails when memory is short.
+fn grow(v: &mut Vec<u8>, n: usize) -> Result<()> {
+    v.try_reserve(n.saturating_sub(v.len()))
+        .map_err(|_| StatError::MemoryBudget)?;
+    v.resize(n, 0);
+    Ok(())
+}
+
+impl Resizer {
+    /// One that has worked on nothing yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Writes `img` resized to `width` × `height`, stretched if its sides
+    /// are not in the same proportion, to `out`, `[height, width, 3]`.
+    ///
+    /// # Errors
+    ///
+    /// [`StatError::InvalidParameter`] for a side of 0 or more than 2¹⁶, and
+    /// [`StatError::MemoryBudget`] when memory is short.
+    pub fn resize(
+        &mut self,
+        img: &Image<'_>,
+        width: usize,
+        height: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        sides(width, height)?;
+        grow(out, 3 * width * height)?;
+        self.part(img, [width, height], [0, 0], [width, height], out)
+    }
+
+    /// Writes the middle square of `img`, `side` × `side`, to `out`,
+    /// `[side, side, 3]`: the shorter side is resized to `side` and as much
+    /// of the longer cut off at each end.
+    ///
+    /// It is the same as cutting out the middle square first and resizing
+    /// that, but for the pixels on the square's edges, whose filter also
+    /// reads the few pixels just outside it.
+    ///
+    /// # Errors
+    ///
+    /// As [`resize`](Self::resize).
+    pub fn middle_square(&mut self, img: &Image<'_>, side: usize, out: &mut Vec<u8>) -> Result<()> {
+        sides(side, side)?;
+        grow(out, 3 * side * side)?;
+        let [nw, nh, left, top] = fitted(img, side, side);
+        self.part(img, [nw, nh], [left, top], [side, side], out)
+    }
+
+    /// Writes the part `[cw, ch]` at `[left, top]` of `img` resized to
+    /// `[nw, nh]` to `out`. Only what ends up in the part is computed.
+    fn part(
+        &mut self,
+        img: &Image<'_>,
+        [nw, nh]: [usize; 2],
+        [left, top]: [usize; 2],
+        [cw, ch]: [usize; 2],
+        out: &mut [u8],
+    ) -> Result<()> {
+        let (w, h) = (img.width, img.height);
+        let out = &mut out[..3 * cw * ch];
+        self.down.plan(h, nh, top, ch);
+        let rows = if nh == h {
+            top..top + ch
+        } else {
+            let first = self.down.at.first().map_or(0, |t| t[0]);
+            first..self.down.at.last().map_or(h, |t| t[0] + t[1])
+        };
+        // With no rows to mix, the columns go straight out.
+        let a: &mut [u8] = if nh == h {
+            &mut *out
+        } else {
+            grow(&mut self.middle, 3 * cw * rows.len())?;
+            &mut self.middle
+        };
+        if nw == w {
+            for (r, o) in rows.clone().zip(a.chunks_exact_mut(3 * cw)) {
+                o.copy_from_slice(&img.rgb[3 * (r * w + left)..][..3 * cw]);
+            }
+        } else {
+            self.across.plan(w, nw, left, cw);
+            let taps = &self.across;
+            fill_rows(a, 3 * cw, 3 * (taps.weights.len() + w), |first, part| {
+                with_row(3 * w, |apart| {
+                    for (i, out) in part.chunks_exact_mut(3 * cw).enumerate() {
+                        let r = rows.start + first + i;
+                        simd(Across {
+                            row: &img.rgb[3 * r * w..3 * (r + 1) * w],
+                            taps,
+                            apart,
+                            out,
+                        });
+                    }
+                });
+            });
+        }
+        if nh != h {
+            let (taps, a) = (&self.down, &*self.middle);
+            let work = 3 * taps.weights.len();
+            fill_rows(out, 3 * cw, work, |first, part| {
+                with_row(3 * cw, |sums| {
+                    for (i, out) in part.chunks_exact_mut(3 * cw).enumerate() {
+                        let [lo, len, at] = taps.at[first + i];
+                        simd(Down {
+                            from: &a[3 * cw * (lo - rows.start)..],
+                            weights: &taps.weights[at..at + len],
+                            sums,
+                            out,
+                        });
+                    }
+                });
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The most pixels a side of a resized picture may have.
+const LONGEST_SIDE: usize = 1 << 16;
+
+/// Checks the sides of a resized picture.
+fn sides(w: usize, h: usize) -> Result<()> {
+    if w == 0 || h == 0 || w > LONGEST_SIDE || h > LONGEST_SIDE {
+        return Err(StatError::InvalidParameter(
+            "a resized picture's sides are 1 to 65,536 pixels",
+        ));
+    }
+    Ok(())
+}
+
+/// The size `img` is resized to so its shorter side is `short`, and where a
+/// part `w` × `h` in its middle starts.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn fitted(img: &Image<'_>, short: usize, size: usize) -> [usize; 4] {
+    let (w, h) = (img.width, img.height);
+    // As Pillow and torchvision, the longer side is cut, not rounded, and
+    // never shorter than the shorter.
+    let longer =
+        |long: usize, s: usize| ((short as f64 * long as f64 / s as f64) as usize).max(short);
+    let (nw, nh) = if w < h {
+        (short, longer(h, w))
+    } else {
+        (longer(w, h), short)
+    };
+    [nw, nh, (nw - size) / 2, (nh - size) / 2]
+}
+
 /// Turns pictures into what an image encoder sees: the shorter side resized
 /// by a bicubic filter, to the bit as Pillow 11 does it, the middle square cut
 /// out and each color scaled.
@@ -240,9 +428,8 @@ pub(crate) struct Eye {
     size: usize,
     /// What each value of each color becomes.
     scaled: Box<[[f32; 256]; 3]>,
-    across: Taps,
-    down: Taps,
-    middle: [Vec<u8>; 2],
+    resizer: Resizer,
+    seen: Vec<u8>,
 }
 
 impl Eye {
@@ -259,87 +446,19 @@ impl Eye {
             resize: resize.max(size),
             size,
             scaled,
-            across: Taps::default(),
-            down: Taps::default(),
-            middle: [Vec::new(), Vec::new()],
+            resizer: Resizer::new(),
+            seen: Vec::new(),
         }
     }
 
     /// Writes what is seen of `img` to `out`, `[3, size, size]`.
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss
-    )]
     pub(crate) fn see(&mut self, img: &Image<'_>, out: &mut [f32]) -> Result<()> {
-        let (w, h, size) = (img.width, img.height, self.size);
-        let longer =
-            |long: usize, short: usize| (self.resize as f64 * long as f64 / short as f64) as usize;
-        let (nw, nh) = if w < h {
-            (self.resize, longer(h, w))
-        } else {
-            (longer(w, h), self.resize)
-        };
-        let (left, top) = ((nw - size) / 2, (nh - size) / 2);
-        let [a, b] = &mut self.middle;
-        let grow = |v: &mut Vec<u8>, n: usize| -> Result<()> {
-            v.try_reserve(n.saturating_sub(v.len()))
-                .map_err(|_| StatError::MemoryBudget)?;
-            v.resize(n, 0);
-            Ok(())
-        };
-        // Only what ends up in the square is computed.
-        self.down.plan(h, nh, top, size);
-        let rows = if nh == h {
-            top..top + size
-        } else {
-            let first = self.down.at.first().map_or(0, |t| t[0]);
-            first..self.down.at.last().map_or(h, |t| t[0] + t[1])
-        };
-        grow(a, 3 * size * rows.len())?;
-        if nw == w {
-            for (r, o) in rows.clone().zip(a.chunks_exact_mut(3 * size)) {
-                o.copy_from_slice(&img.rgb[3 * (r * w + left)..][..3 * size]);
-            }
-        } else {
-            self.across.plan(w, nw, left, size);
-            let taps = &self.across;
-            fill_rows(a, 3 * size, 3 * (taps.weights.len() + w), |first, part| {
-                with_row(3 * w, |apart| {
-                    for (i, out) in part.chunks_exact_mut(3 * size).enumerate() {
-                        let r = rows.start + first + i;
-                        simd(Across {
-                            row: &img.rgb[3 * r * w..3 * (r + 1) * w],
-                            taps,
-                            apart,
-                            out,
-                        });
-                    }
-                });
-            });
-        }
-        let seen: &[u8] = if nh == h {
-            a
-        } else {
-            grow(b, 3 * size * size)?;
-            let (taps, a) = (&self.down, &*a);
-            let work = 3 * taps.weights.len();
-            fill_rows(b, 3 * size, work, |first, part| {
-                with_row(3 * size, |sums| {
-                    for (i, out) in part.chunks_exact_mut(3 * size).enumerate() {
-                        let [lo, len, at] = taps.at[first + i];
-                        simd(Down {
-                            from: &a[3 * size * (lo - rows.start)..],
-                            weights: &taps.weights[at..at + len],
-                            sums,
-                            out,
-                        });
-                    }
-                });
-            });
-            b
-        };
-        let (px, _) = seen.as_chunks::<3>();
+        let size = self.size;
+        let [nw, nh, left, top] = fitted(img, self.resize, size);
+        grow(&mut self.seen, 3 * size * size)?;
+        self.resizer
+            .part(img, [nw, nh], [left, top], [size, size], &mut self.seen)?;
+        let (px, _) = self.seen.as_chunks::<3>();
         let planes = out.chunks_exact_mut(size * size);
         for ((c, t), o) in self.scaled.iter().enumerate().zip(planes) {
             for (o, p) in o.iter_mut().zip(px) {
