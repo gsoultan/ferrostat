@@ -11,7 +11,8 @@ mod wino;
 pub use files::PictureFiles;
 use std::sync::Mutex;
 
-use super::{check_len, try_vec};
+use super::tree::simd::wide;
+use super::{check_len, par, try_vec};
 use crate::engine::{takes_pictures, Device};
 use crate::error::{Result, StatError};
 use crate::random::Rng;
@@ -134,22 +135,32 @@ impl<'a> Pictures<'a> {
 
     /// By colour what its numbers and their squares add up to.
     fn sums(&self) -> Result<Vec<[f64; 2]>> {
-        let c = self.size[2];
-        let (n, one) = (self.len(), [[0.0f32, 1.0]]);
-        let mut sums = try_vec(c, [0.0f64; 2])?;
-        let mut picture = try_vec(self.each(), 0.0f32)?;
-        let plain: Vec<[f32; 2]> = one.repeat(c);
-        for i in 0..n {
-            self.draw(i, View::default(), &plain, &mut picture);
-            for p in picture.chunks_exact(c) {
-                for (s, v) in sums.iter_mut().zip(p) {
-                    let v = f64::from(*v);
-                    s[0] += v;
-                    s[1] += v * v;
+        let (n, each, c) = (self.len(), self.each(), self.size[2]);
+        let mut parts = try_vec(par::block_count(n, 2 * c), Vec::new())?;
+        for p in &mut parts {
+            *p = try_vec(c, [0.0f64; 2])?;
+        }
+        let first = if self.planes { each / c } else { 1 };
+        par::blocks(&mut parts, n, each, |own, sums| {
+            for i in own {
+                for (j, s) in sums.iter_mut().enumerate() {
+                    let at = i * each + j * first..(i + 1) * each;
+                    let more = match (self.pixels, self.planes) {
+                        (Pixels::Bytes(p), true) => of_bytes(&p[at][..first]),
+                        (Pixels::Bytes(p), _) => of_all(p[at].iter().step_by(c).copied()),
+                        (Pixels::Floats(p), true) => of_all(p[at][..first].iter().copied()),
+                        (Pixels::Floats(p), _) => of_all(p[at].iter().step_by(c).copied()),
+                    };
+                    *s = [s[0] + more[0], s[1] + more[1]];
                 }
             }
-        }
-        Ok(sums)
+        });
+        let sum = parts.into_iter().reduce(|mut a, b| {
+            let all = a.iter_mut().zip(b);
+            all.for_each(|(a, b)| *a = [a[0] + b[0], a[1] + b[1]]);
+            a
+        });
+        Ok(sum.unwrap_or_default())
     }
 
     /// What to take off each colour and multiply it by.
@@ -158,6 +169,32 @@ impl<'a> Pictures<'a> {
         let pixels = self.len() as f64 * h as f64 * w as f64;
         scale(&self.sums()?, pixels)
     }
+}
+
+/// What numbers and their squares add up to.
+fn of_all<T: Into<f64>>(v: impl Iterator<Item = T>) -> [f64; 2] {
+    v.map(T::into)
+        .fold([0.0; 2], |s, v| [s[0] + v, s[1] + v * v])
+}
+
+/// The same of bytes that are next to each other, which takes less time.
+fn of_bytes(v: &[u8]) -> [f64; 2] {
+    let mut all = [0.0; 2];
+    // As many squares as 32 bits hold the sum of.
+    for v in v.chunks(1 << 16) {
+        let mut own = [0u32; 2];
+        wide(
+            #[inline(always)]
+            || {
+                for &v in v {
+                    own[0] += u32::from(v);
+                    own[1] += u32::from(v) * u32::from(v);
+                }
+            },
+        );
+        all = [all[0] + f64::from(own[0]), all[1] + f64::from(own[1])];
+    }
+    all
 }
 
 /// What to take off each colour and multiply it by, if the numbers of `pixels`
@@ -508,12 +545,15 @@ impl ConvClassifier {
             ..
         } = *part;
         let seed = rng.next_u64();
-        let some = |i: usize, to: &mut [f32]| {
-            if let Some(r) = course.some(i) {
-                course.pictures()[r.half].draw(r.at, View::default(), &scale, to);
-            }
+        let some: Vec<Row> = (0..course.len().min(5000))
+            .filter_map(|i| course.some(i))
+            .collect();
+        let pictures = course.pictures();
+        let draw = |i: usize, to: &mut [f32]| {
+            let r = some[i];
+            pictures[r.half].draw(r.at, View::default(), &scale, to);
         };
-        let net = Net::new(part.plan.clone(), course.len().min(5000), some, rng)?;
+        let net = Net::new(part.plan.clone(), some.len(), draw, rng)?;
         let decay = DECAY * batch as f64;
         let rates = |step: usize| {
             let left = 1.0 - step as f64 / total as f64;
@@ -590,10 +630,14 @@ impl ConvClassifier {
             }
             t.end()?
         };
-        net.settle()?;
-        let works = (0..looma::current_num_threads())
-            .map(|_| Work::new(&net.plan, false))
-            .collect::<Result<_>>()?;
+        net.settle();
+        let mut works = Vec::new();
+        if self.device == Device::Cpu {
+            net.ready()?;
+            for _ in 0..looma::current_num_threads() {
+                works.push(Work::new(&net.plan, false)?);
+            }
+        }
         Ok(FittedConvClassifier {
             net,
             scale,
@@ -772,6 +816,9 @@ impl FittedConvClassifier {
     /// [`StatError::Unsupported`] for a GPU that the system doesn't have.
     pub fn to_device(mut self, device: Device) -> Result<Self> {
         device.check()?;
+        if device == Device::Cpu {
+            self.net.ready()?;
+        }
         self.device = device;
         self.away = Mutex::default();
         Ok(self)

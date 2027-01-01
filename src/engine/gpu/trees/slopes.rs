@@ -450,12 +450,12 @@ impl Forge {
     /// Makes ready for trees whose leaves have lines. `table` has, for every
     /// code of each feature, where its bin starts, as a share of the furthest
     /// that the feature is from its mean, and a 256th of its width, or 0 if it
-    /// counts as one value. `fine` writes where in their bins the values of a
-    /// feature are, unless it says that all bins count as one value.
-    pub fn slope(
+    /// counts as one value. `fine` has where in their bins the values of a feature
+    /// are, or nothing if all its bins count as one value.
+    pub fn slope<'a>(
         &mut self,
         table: &[[f32; 2]],
-        mut fine: impl FnMut(usize, &mut [u8]) -> bool,
+        fine: impl Fn(usize) -> &'a [u8],
     ) -> Result<()> {
         let (n, d, k) = (self.plan.rows, self.plan.features, self.plan.outputs);
         if table.len() != d * super::SLOTS || n > MOST {
@@ -468,15 +468,12 @@ impl Forge {
         let mut to = new(2 * table.len())?;
         to.write(bytes_of(table.as_flattened()))?;
         let mut places = new(super::words(stride * d))?;
-        let mut column = Vec::new();
-        column
-            .try_reserve_exact(stride)
-            .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
-        column.resize(stride, 0u8);
         for f in 0..d {
-            if fine(f, &mut column[..n]) {
-                places.write_at(f * stride / 4, &column)?;
+            let own = fine(f);
+            if !(own.is_empty() || own.len() == n) {
+                return Err(StatError::InvalidParameter("a column of another length"));
             }
+            places.write_at(f * stride / 4, own)?;
         }
         self.slopes = Some(Slopes {
             k: Kernels::kept(&self.dev, self.plan.depth, self.plan.grad, k)?,
@@ -651,11 +648,11 @@ mod tests {
                 }
         };
         let mut forge = t.forge(dev);
-        let put = |f: usize, out: &mut [u8]| {
-            out.copy_from_slice(&fine[f * n..(f + 1) * n]);
-            f % 4 != 0
+        let of = |f: usize| match f % 4 {
+            0 => &[],
+            _ => &fine[f * n..(f + 1) * n],
         };
-        forge.slope(&table, put).unwrap();
+        forge.slope(&table, of).unwrap();
         let mut score = vec![0.0f32; n * k];
         for round in 0..3 {
             let before = score.clone();
@@ -791,11 +788,9 @@ mod tests {
             let grow = |lot: usize| {
                 let mut forge = t.forge(dev);
                 forge.lot = lot;
-                let put = |f: usize, out: &mut [u8]| {
-                    out.copy_from_slice(&fine[f * 9_001..(f + 1) * 9_001]);
-                    true
-                };
-                forge.slope(&table, put).unwrap();
+                forge
+                    .slope(&table, |f| &fine[f * 9_001..(f + 1) * 9_001])
+                    .unwrap();
                 let mut all = Vec::new();
                 for round in 0..2 {
                     let told = forge.lined(round, |tree, sums, said| {
@@ -825,7 +820,7 @@ mod tests {
             let t = table(5_000, Grad::Squared, 1);
             let mut forge = t.forge(dev);
             assert!(forge.lined(0, |_, _, _| Ok(())).is_err(), "no room yet");
-            assert!(forge.slope(&[[0.0; 2]; 7], |_, _| false).is_err());
+            assert!(forge.slope(&[[0.0; 2]; 7], |_| &[]).is_err());
         }
     }
 }

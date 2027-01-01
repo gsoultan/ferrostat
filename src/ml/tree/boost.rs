@@ -399,11 +399,6 @@ const SPLIT_ROWS: usize = 1 << 17;
 /// of one with lines that adds to a logarithm.
 const CAP: f64 = 3.0;
 
-/// Trees have lines, unless set, for this many rounds at a learning rate of
-/// 1: for squared error, and for the other losses. What they leave is mostly
-/// noise and corners, for which plain leaves do as well in less time.
-const LINED: [f64; 2] = [3.0, 2.0];
-
 /// The line over all rows that each output's scores start with. Where whole
 /// lines would not lower the loss they are made shorter.
 fn start(
@@ -432,29 +427,8 @@ fn start(
     if matches!(obj, Obj::Squared) || lines.iter().all(Whole::is_flat) {
         return Ok(lines);
     }
-    let (n, d, k) = (bins.n, bins.d, base.len());
-    // The loss of all rows with lines `by` times as long.
-    let loss = |by: f64| -> Result<f64> {
-        let mut parts = try_vec(par::block_count(n, 1 + k), Vec::new())?;
-        for p in &mut parts {
-            *p = try_vec(1 + k, 0.0)?;
-        }
-        par::blocks(&mut parts, n, 32 * k, |rows, out| {
-            let Some((sum, f)) = out.split_first_mut() else {
-                return;
-            };
-            for i in rows {
-                let codes = &bins.codes[i * d..(i + 1) * d];
-                for ((f, line), base) in f.iter_mut().zip(&lines).zip(base) {
-                    *f = base + by * liner.tell(line, i, codes);
-                }
-                *sum += obj.loss(f, y[i]);
-            }
-        });
-        let mut sum = [parts.iter().map(|p| p[0]).sum()];
-        shared.sum(&mut sum)?;
-        Ok(sum[0])
-    };
+    // The loss of as many rows as place the cuts with lines `by` times as long.
+    let loss = |by: f64| liner.loss(bins, &lines, by, base, shared, |f, i| obj.loss(f, y[i]));
     let none = loss(0.0)?;
     let mut by = 1.0;
     while by > 1e-3 {
@@ -493,8 +467,7 @@ struct BoostParams {
     /// than one tree per class.
     multi_output: bool,
     device: Device,
-    /// Unless set, the first trees have lines where the other settings let
-    /// them.
+    /// Whether trees have lines, where the other settings let them.
     linear: Option<bool>,
     symmetric: Option<bool>,
     /// The kind of trees, where that is settled.
@@ -506,8 +479,8 @@ struct BoostParams {
 struct Plan {
     /// Whether all nodes of a level split on the same question.
     even: bool,
-    /// Whether the trees go on from a line over all rows, and the first ones
-    /// have lines in their leaves.
+    /// Whether the trees go on from a line over all rows, and have lines in their
+    /// leaves.
     lines: bool,
 }
 
@@ -743,23 +716,20 @@ macro_rules! boost_setters {
         /// Whether leaves hold a line over the features that their path splits
         /// on (up to the 7 nearest) instead of one number.
         ///
-        /// Unless this is set, the first trees do: those of the first 30
-        /// rounds at a learning rate of 0.1 for squared error and of the first
-        /// 20 for the other losses, in proportion more at a lower rate. That
-        /// takes about as long as one number everywhere, and where the target
-        /// changes smoothly it halves the error or better. A model of 50 rounds
-        /// or more tries small ones with and without lines first, each on half
-        /// of up to 20,000 rows, and has none if those predict the other half
-        /// better. `true` gives all trees lines; `false` gives them to none.
+        /// Where the target changes smoothly that halves the error or better, and
+        /// it takes little longer. Unless this is set, trees for more than 50,000
+        /// rows have lines. For fewer rows, a model of 50 rounds or more tries small
+        /// ones with and without lines first, each on half of up to 20,000 rows, and
+        /// has none if those predict the other half better.
         ///
         /// Trees with lines go on from one line over all rows. A feature is
-        /// part of it if that predicts rows it was not fitted on better than
-        /// steps alone, so not where the target jumps.
+        /// part of it if that predicts rows it was not fitted on clearly better
+        /// than steps alone, so not where the target jumps or bends.
         ///
         /// Past the values that a leaf saw in training its line goes on flat.
         /// All rows fit the lines, and `lambda` penalizes slopes too, for
-        /// features in units of their spread; `alpha` only affects which
-        /// splits are made. A leaf's line stays within
+        /// features in units of their spread or of how far the leaf reaches;
+        /// `alpha` only affects which splits are made. A leaf's line stays within
         /// [`max_delta_step`](Self::max_delta_step) of 0, or within 3 for
         /// classes, Poisson, Gamma and Tweedie losses if that is not set.
         ///
@@ -780,14 +750,13 @@ macro_rules! boost_setters {
         /// less, but takes less time to grow. A node that gains nothing from
         /// its level's question sits it out.
         ///
-        /// Unless this is set, small models of each kind are tried on some of the
-        /// rows, with lines and without (see
-        /// [`linear_leaves`](Self::linear_leaves)), and what predicts other rows
-        /// best is used. Where rounds times learning rate come to 20 or more,
-        /// trees are symmetric unless free ones do clearly better. Shorter
-        /// models of more than 100,000 rows, those of fewer than 50 rounds, and
-        /// those that a group trains get free trees without a trial, and longer
-        /// ones of fewer than 50 rounds or in a group symmetric ones.
+        /// Unless this is set, trees for more than 50,000 rows are free. For fewer
+        /// rows, small models of each kind are tried on some of them, with lines and
+        /// without (see [`linear_leaves`](Self::linear_leaves)), and what predicts
+        /// other rows best is used. Where rounds times learning rate come to 20 or
+        /// more, trees are symmetric unless free ones do clearly better. Models of
+        /// fewer than 50 rounds and those that a group trains get free trees without
+        /// a trial, or symmetric ones if rounds times learning rate come to 20.
         ///
         /// They can't be used with [`max_leaves`](Self::max_leaves),
         /// `colsample_bylevel` or `colsample_bynode` below 1, or one tree for
@@ -1102,7 +1071,7 @@ fn shared_bins(
         out.push(flat[at..at + n].to_vec());
         at += n;
     }
-    Bins::with_cuts(x, out, kinds)
+    Bins::with_cuts(x, out, kinds, true)
 }
 
 /// The constant raw score that best fits the whole group's targets.
@@ -1376,10 +1345,10 @@ const TRIAL_RATE: f64 = 0.5;
 /// word: it takes that long to tell how well symmetric trees do in the end.
 const TRIAL: [usize; 2] = [20, 20_000];
 const LAST: [usize; 2] = [60, 60_000];
-/// Rows from which short models get trees whose nodes each ask their own
+/// Tables of more rows get trees with lines whose nodes each ask their own
 /// question without a trial: so many leave little noise to learn, of which a
 /// trial on fewer has more.
-const MANY: usize = 100_000;
+const MANY: usize = 50_000;
 /// By how much of the loss trees without lines have to do better, and by how
 /// much free ones in a trial that has the last word.
 const CLEARLY: [f64; 2] = [0.005, 0.05];
@@ -1387,32 +1356,33 @@ const CLEARLY: [f64; 2] = [0.005, 0.05];
 /// Chooses the kind of trees among those that the settings allow: `can` tells
 /// whether trees may be symmetric and whether they may have lines.
 ///
-/// Small models of each kind are tried on some of the rows. A model of enough
-/// rounds gets symmetric trees unless free ones do better, and in a longer trial
-/// much better.
+/// Unless there are many rows, `total` in all, small models of each kind are tried
+/// on some of them. A model of enough rounds gets symmetric trees unless free ones
+/// do better, and in a longer trial much better.
 fn settle(
     params: &BoostParams,
     obj: Obj,
     x: &Matrix,
     y: &[f64],
     can: [bool; 2],
+    total: usize,
     shared: Shared<'_>,
 ) -> Result<Plan> {
     let (n, learned) = (x.rows(), params.n_rounds as f64 * params.learning_rate);
-    let long = learned >= LONG;
+    let many = total > MANY;
+    let long = learned >= LONG && !many;
     let tries = params.n_rounds >= WORTH && n >= 100 && !shared.on();
     let evens: &[bool] = match params.symmetric {
         _ if !can[0] => &[false],
         Some(true) => &[true],
         Some(false) => &[false],
-        None if !tries => &[long],
-        None if !long && n > MANY => &[false],
+        None if !tries || many => &[long],
         None => &[long, !long],
     };
     let lines: &[bool] = match params.linear {
         _ if !can[1] => &[false],
-        Some(true) => &[true],
-        _ => &[true, false],
+        None if !many => &[true, false],
+        _ => &[true],
     };
     let mut plans = [Plan {
         even: evens[0],
@@ -1576,14 +1546,16 @@ fn boost_in(
     // The rows of all members.
     let total = shared.rows(n)?;
     let mut buf = Vec::new();
-    let (bins, base) = if shared.on() {
+    // A device takes the codes by columns.
+    let by_rows = params.device == Device::Cpu || n <= EXACT_ROWS;
+    let (mut bins, base) = if shared.on() {
         (
             shared_bins(&prep.x, y, params.max_bins, &prep.kinds, shared)?,
             shared_base(obj, y, shared)?,
         )
     } else {
         (
-            Bins::for_targets(&prep.x, y, params.max_bins, &prep.kinds)?,
+            Bins::for_targets(&prep.x, y, params.max_bins, &prep.kinds, by_rows)?,
             obj.base(y, &mut buf)?,
         )
     };
@@ -1607,14 +1579,8 @@ fn boost_in(
         ((params.colsample_bynode * tree_features as f64).ceil() as usize).clamp(1, tree_features);
     let sample_rows = ((params.subsample * n as f64).round() as usize).clamp(1, n);
     let lines_fit = fits && params.linear != Some(false);
-    // How many rounds' trees have lines, if any have.
-    let lined = match params.linear {
-        Some(true) => usize::MAX,
-        _ => (LINED[usize::from(!matches!(obj, Obj::Squared))] / params.learning_rate.max(1e-6))
-            .ceil() as usize,
-    };
-    let cap = |lines: usize| match params.max_delta_step {
-        None if classes || lines > 0 && obj.log_link() => CAP,
+    let cap = |lines: bool| match params.max_delta_step {
+        None if classes || lines && obj.log_link() => CAP,
         _ => max_delta,
     };
     let nk = n
@@ -1644,12 +1610,12 @@ fn boost_in(
             .checked_shl(params.max_depth.min(40) as u32)
             .unwrap_or(usize::MAX),
     );
-    let want = |lines: usize| {
+    let want = |lines: bool| {
         let usual = match obj {
-            Obj::Squared if lines == 0 => usize::MAX,
-            Obj::Squared => 2 * SPLIT_ROWS,
-            _ if lines == 0 => SPLIT_ROWS,
-            _ => SPLIT_ROWS / 4 * 3,
+            Obj::Squared if lines => 2 * SPLIT_ROWS,
+            Obj::Squared => usize::MAX,
+            _ if lines => SPLIT_ROWS / 4 * 3,
+            _ => SPLIT_ROWS,
         };
         let rows = params.split_rows.unwrap_or(usual);
         rows.max(leaves.saturating_mul(1024))
@@ -1704,18 +1670,17 @@ fn boost_in(
         min_gain: 2.0 * params.gamma,
         learning_rate: params.learning_rate,
         even: false,
-        lined: 0,
     };
     let handing = params.device != Device::Cpu && simple && device.fits();
     let plan = match params.plan {
         Some(p) => p,
-        None => settle(params, obj, x, y, [!free, lines_fit], shared)?,
+        None => settle(params, obj, x, y, [!free, lines_fit], total, shared)?,
     };
-    let lines = if plan.lines { lined } else { 0 };
-    (device.even, device.cap, device.lined) = (plan.even, cap(lines), lines);
+    let lines = plan.lines;
+    (device.even, device.cap) = (plan.even, cap(lines));
     let draw = match obj {
         Obj::Squared => want(lines),
-        _ => want(0),
+        _ => want(false),
     };
     device.draw = Some(draw).filter(|&w| w < n / 2);
     let crit = BoostCrit {
@@ -1752,8 +1717,8 @@ fn boost_in(
         min_child_weight: params.min_child_weight,
     };
     let mut importance = try_vec(d, 0.0)?;
-    let mut liner = if lines > 0 {
-        Some(Liner::new(&prep.x, &bins, obj.log_link(), shared)?)
+    let mut liner = if lines {
+        Some(Liner::new(&prep.x, &bins, shared)?)
     } else {
         None
     };
@@ -1805,6 +1770,7 @@ fn boost_in(
         };
         return boost_in(steps, &params, obj, x, y, given, rng, shared);
     }
+    bins.by_rows()?;
     let (want, cap) = (want(lines), cap(lines));
     // The fast grower takes whole-number statistics; the general one small
     // tables, whose fits it makes exact, and the settings the fast one
@@ -1866,7 +1832,6 @@ fn boost_in(
     }
     for round in 0..params.n_rounds {
         steps.agree(shared)?;
-        let lined = round < lines;
         if !all_rows {
             sample_sorted(n, sample_rows, rng, &mut rows);
         }
@@ -1915,7 +1880,7 @@ fn boost_in(
                         .grow(q, &mut importance)?
                     };
                     let mut tree = grown.tree;
-                    if let Some(liner) = liner.as_mut().filter(|_| lined) {
+                    if let Some(liner) = &mut liner {
                         liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
                             r.stat(g, i)
                         })?;
@@ -1954,7 +1919,7 @@ fn boost_in(
                         rng,
                         &mut importance,
                     )?;
-                    if let Some(liner) = liner.as_mut().filter(|_| lined) {
+                    if let Some(liner) = &mut liner {
                         let mut tree = tree;
                         liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
                             r.stat(g, i)
@@ -2047,7 +2012,7 @@ fn boost_in(
                         refit_leaf(&mut grown.tree, l, rows, y, &scores, a, &mut buf);
                     }
                 }
-                if let Some(liner) = liner.as_mut().filter(|_| lined) {
+                if let Some(liner) = &mut liner {
                     let gr = &grads;
                     liner.fit(&mut grown.tree, &bins, params.lambda, cap, shared, |i| {
                         [gr[2 * i], gr[2 * i + 1]]
@@ -2100,7 +2065,7 @@ fn boost_in(
                         refit_leaf(&mut tree, l, general.rows(s, e), y, &scores, a, &mut buf);
                     }
                 }
-                if let Some(liner) = liner.as_mut().filter(|_| lined) {
+                if let Some(liner) = &mut liner {
                     let st = &general.stats;
                     liner.fit(&mut tree, &bins, params.lambda, cap, shared, |i| {
                         [st[2 * i] as f32, st[2 * i + 1] as f32]

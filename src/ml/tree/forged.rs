@@ -37,8 +37,6 @@ pub(super) struct Task<'a> {
     pub learning_rate: f64,
     /// Whether all nodes of a level split on the same question.
     pub even: bool,
-    /// How many rounds' trees have lines.
-    pub lined: usize,
 }
 
 impl Task<'_> {
@@ -84,16 +82,16 @@ impl Task<'_> {
     }
 
     /// Grows up to `rounds` rounds on from the scores `start`, less `from`
-    /// and output by output, and adds the features' gains to `importance`. The
-    /// first have lines, which `liner` fits. `stops` sees each round's trees,
-    /// right after they are grown if it is `eager`, and may end them. `None` says
-    /// that the CPU has to grow them, for the settings or the statistics' sizes.
+    /// and output by output, and adds the features' gains to `importance`. They
+    /// have lines if there is a `liner`, which fits them. `stops` sees each round's
+    /// trees, right after they are grown if it is `eager`, and may end them. `None`
+    /// says that the CPU has to grow them, for the settings or the statistics' sizes.
     pub fn grow(
         &self,
         start: &[f32],
         rounds: usize,
         eager: bool,
-        liner: Option<&Liner<'_>>,
+        liner: Option<&Liner>,
         importance: &mut [f64],
         mut stops: impl FnMut(usize, &mut [Tree]) -> Result<bool>,
     ) -> Result<Option<Vec<Tree>>> {
@@ -114,9 +112,9 @@ impl Task<'_> {
         let mut trees: Vec<Tree> = Vec::new();
         let mut asked = 0;
         if let Some(liner) = liner {
-            let (tops, table) = liner.table(self.bins)?;
-            forge.slope(&table, |f, out| liner.fine(self.bins, f, out))?;
-            while asked < self.lined.min(rounds) {
+            let (tops, table) = liner.table()?;
+            forge.slope(&table, |f| liner.fine(f))?;
+            while asked < rounds {
                 trees.try_reserve(k).map_err(|_| TOO_LARGE)?;
                 let grown = forge.lined(seed(asked), |nodes, sums, said| {
                     let (mut tree, leaves) = self.tree(nodes, importance);

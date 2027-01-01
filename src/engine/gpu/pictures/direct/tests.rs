@@ -566,62 +566,67 @@ fn kernels_do_what_plain_loops_do() {
                 moments: each(&|s| by_channel(&s.moments, shards, s.real[1])),
                 sums,
             };
-            let want = Case {
+            let case = |tanh: fn(f32) -> f32| Case {
                 plan: &plan,
                 start: &start,
                 takes: &takes,
                 pixels: &pixels,
                 own: &own,
-                // The stand-in's is as far off as NVIDIA's may be.
-                tanh: if real || exact {
-                    f32::tanh
-                } else {
-                    |x| x.tanh() * (1.0 + 2f32.powi(-11) * (1000.0 * x).sin())
-                },
+                tanh,
                 exact,
-            }
-            .run();
+            };
+            // As far off as NVIDIA's may be.
+            let about = |x: f32| x.tanh() * (1.0 + 2f32.powi(-11) * (1000.0 * x).sin());
+            let want = case(if real || exact { f32::tanh } else { about }).run();
+            // Loops with another tangent differ by more than that: now and then
+            // another number of 8 bits is the nearest, and another pixel the largest of
+            // its map, which alone learns. So may a real device.
+            let other = real.then(|| case(about).run());
             let mut worst = 0.0f64;
-            let mut near = |what: &str, a: &[f32], b: &[f32]| {
-                let off = off(a, b);
-                worst = worst.max(off);
-                if off > if real { 0.03 } else { 1e-3 } {
-                    println!("{name}, {size:?}, {what}: {off:.6}");
+            let mut near = |what: &str, got: &[f32], of: &dyn Fn(&Want) -> &[f32]| {
+                let gap = off(got, of(&want));
+                let chance = other.as_ref().map(|o| off(of(o), of(&want)));
+                let may = chance.map_or(1e-3, |by| 0.03 + 2.0 * by);
+                worst = worst.max(gap / may);
+                if gap > may {
+                    println!("{name}, {size:?}, {what}: {gap:.6}, not {may:.6}");
                 }
             };
             if let Some(m) = pupil.maps.as_ref().filter(|_| pupil.lot >= batch) {
-                for (i, v) in want.held.iter().enumerate() {
-                    let got = told(&m.held[i], batch, m.sides[i], v.of, true);
-                    near(&format!("held {i}"), &got.v, &v.v);
+                for (i, got) in m.held.iter().enumerate() {
+                    let got = told(got, batch, m.sides[i], want.held[i].of, true);
+                    near(&format!("held {i}"), &got.v, &|w| &w.held[i].v);
                 }
                 for (i, got) in m.inputs.iter().enumerate() {
-                    let v = &want.inputs[i];
-                    let got = told(got, batch, m.sides[i], v.of, false);
-                    near(&format!("inputs {i}"), &got.v, &v.v);
+                    let got = told(got, batch, m.sides[i], want.inputs[i].of, false);
+                    near(&format!("inputs {i}"), &got.v, &|w| &w.inputs[i].v);
                 }
             }
-            for (i, (a, b)) in own.moments.iter().zip(&want.moments).enumerate() {
-                near(&format!("moments {i}"), a, b);
+            for (i, got) in own.moments.iter().enumerate() {
+                near(&format!("moments {i}"), got, &|w| &w.moments[i]);
             }
-            near("head", &all_of(&pupil.grad)[..want.head.len()], &want.head);
-            for (i, (a, b)) in own.sums.iter().zip(&want.sums).enumerate().rev() {
-                near(&format!("sums {i}"), a, b);
+            let head = all_of(&pupil.grad);
+            near("head", &head[..want.head.len()], &|w| &w.head);
+            for (i, got) in own.sums.iter().enumerate().rev() {
+                near(&format!("sums {i}"), got, &|w| &w.sums[i]);
             }
             if exact {
-                println!("{name}, {size:?}: {worst:.6} off at most");
-                assert!(worst < 1e-3, "{name}, {size:?}");
+                println!("{name}, {size:?}: {worst:.6} of what may be");
+                assert!(worst < 1.0, "{name}, {size:?}");
                 continue;
             }
             assert!(pupil.maps.is_some(), "{name}");
             let got = gradients();
-            for (i, (a, b)) in got.iter().zip(&want.weights).enumerate() {
-                let each = a.len() / TAPS;
-                for (tap, (a, b)) in a.chunks(each).zip(b.chunks(each)).enumerate() {
-                    near(&format!("weights {i} at tap {tap}"), a, b);
+            for (i, all) in got.iter().enumerate() {
+                let each = all.len() / TAPS;
+                for (tap, got) in all.chunks(each).enumerate() {
+                    near(&format!("weights {i} at tap {tap}"), got, &|w| {
+                        &w.weights[i][tap * each..][..each]
+                    });
                 }
             }
-            println!("{name}, {size:?}: {worst:.6} off at most");
-            assert!(worst < if real { 0.03 } else { 1e-3 }, "{name}, {size:?}");
+            println!("{name}, {size:?}: {worst:.6} of what may be");
+            assert!(worst < 1.0, "{name}, {size:?}");
             // Without the first filters' offsets the rest is the same.
             if h < 16 {
                 learn(false);
