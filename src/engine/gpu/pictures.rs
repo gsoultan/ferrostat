@@ -16,9 +16,11 @@
 //! kept as it is, and normalized, bent and transformed by whoever reads it.
 //!
 //! GPUs with tensor cores have kernels of their own ([`cores`]) for the way
-//! through the network and back.
+//! through the network and back, and those whose tensor cores multiply numbers of 8
+//! bits others ([`direct`]) for a network that learns.
 
 mod cores;
+mod direct;
 
 use super::dialect::{Dialect, Ty, GROUP};
 use super::gemm::Matrix;
@@ -666,6 +668,27 @@ struct Kernels {
 enum Way {
     Plain(Plain),
     Cores(cores::Kernels),
+    Direct(direct::Kernels),
+}
+
+/// Which of them a device and a network take.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    Cores,
+    Direct,
+}
+
+impl Kind {
+    fn of(dev: &dyn Driver, plan: &Plan<'_>, learns: bool) -> Self {
+        if learns && direct::take(dev, plan) {
+            Self::Direct
+        } else if cores::take(dev, plan) {
+            Self::Cores
+        } else {
+            Self::Plain
+        }
+    }
 }
 
 /// Those that any GPU runs.
@@ -689,24 +712,24 @@ struct Plain {
     sum: u64,
 }
 
-/// Kernels, for how many colours, whether of bytes and whether for tensor cores,
-/// and their device.
-type Kept = (Arc<dyn Driver>, (usize, bool, bool), Arc<Kernels>);
+/// Kernels, for how many colours, whether of bytes and of which kind, and their
+/// device.
+type Kept = (Arc<dyn Driver>, (usize, bool, Kind), Arc<Kernels>);
 
 /// The kernels compiled so far, which live as long as the program.
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
 impl Kernels {
-    fn kept(dev: &Arc<dyn Driver>, colours: usize, bytes: bool, cores: bool) -> Result<Arc<Self>> {
-        let what = (colours, bytes, cores);
+    fn kept(dev: &Arc<dyn Driver>, colours: usize, bytes: bool, kind: Kind) -> Result<Arc<Self>> {
+        let what = (colours, bytes, kind);
         let mut all = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(k) = (all.iter()).find(|k| Arc::ptr_eq(&k.0, dev) && k.1 == what) {
             return Ok(Arc::clone(&k.2));
         }
-        let way = if cores {
-            Way::Cores(cores::Kernels::new(&**dev, colours, bytes)?)
-        } else {
-            Way::Plain(Plain::new(&**dev, colours, bytes)?)
+        let way = match kind {
+            Kind::Plain => Way::Plain(Plain::new(&**dev, colours, bytes)?),
+            Kind::Cores => Way::Cores(cores::Kernels::new(&**dev, colours, bytes)?),
+            Kind::Direct => Way::Direct(direct::Kernels::new(&**dev, colours, bytes)?),
         };
         let k = Arc::new(Self::new(&**dev, way)?);
         all.push((Arc::clone(dev), what, Arc::clone(&k)));
@@ -721,7 +744,7 @@ impl Kernels {
         // Nothing else multiplies numbers of a map.
         let kinds = match way {
             Way::Plain(_) => &KINDS[..],
-            Way::Cores(_) => &KINDS[..1],
+            Way::Cores(_) | Way::Direct(_) => &KINDS[..1],
         };
         Ok(Self {
             total: make(
@@ -824,7 +847,8 @@ struct Side {
     w: Mem,
     first: Mem,
     /// The weights at the points, for tensor cores also as the way back reads
-    /// them, and the gradient by them; for tensor cores that by the weights.
+    /// them, and the gradient by them; for tensor cores that by the weights. Plain
+    /// convolutions have the weights themselves, in bytes.
     ww: Mem,
     wt: Mem,
     gw: Mem,
@@ -904,6 +928,8 @@ pub(crate) struct Pupil {
     gram: [Mem; 3],
     /// What tensor cores move the weights with.
     forth: Option<cores::Forward>,
+    /// What plain convolutions have of maps.
+    maps: Option<direct::Maps>,
     errors: Mem,
 }
 
@@ -911,7 +937,7 @@ impl Pupil {
     /// Brings pictures and a network to a device.
     pub fn new(device: Device, plan: &Plan<'_>, start: &Weights) -> Result<Self> {
         let dev = opened(device)?;
-        let lot = lot_for(&*dev, plan);
+        let lot = lot_for(&*dev, plan, true);
         Self::with(&dev, plan, start, [lot, cores::NEAR], true)
     }
 
@@ -955,16 +981,15 @@ impl Pupil {
         for l in &plan.layers {
             takes_pictures(l.h, l.w)?;
         }
-        let cores = cores::take(&**dev, plan);
-        let short = cores || dev.dialect().half;
+        let kind = Kind::of(&**dev, plan, learns);
+        let (plain, direct) = (kind == Kind::Plain, kind == Kind::Direct);
+        let short = !plain || dev.dialect().half;
         // Kernels for tensor cores have channels by the block, the last of them
         // of zeros.
-        let some = |channels: usize| {
-            if cores {
-                cores::whole(channels)
-            } else {
-                channels
-            }
+        let some = |channels: usize| match kind {
+            Kind::Plain => channels,
+            Kind::Cores => cores::whole(channels),
+            Kind::Direct => direct::whole(channels),
         };
         let wider = |l: &Layer| Layer {
             inp: some(l.inp),
@@ -974,12 +999,9 @@ impl Pupil {
         let all: Vec<Layer> = plan.layers.iter().map(wider).collect();
         let (deep, wide) = (some(patch), some(width));
         // Tiles at the points.
-        let rows = |l: &Layer| {
-            if cores {
-                cores::rows(l, lot)
-            } else {
-                lot * l.tiles()
-            }
+        let rows = |l: &Layer| match kind {
+            Kind::Cores => cores::rows(l, lot),
+            _ => lot * l.tiles(),
         };
         let points = |l: &Layer, c: usize| POINTS * rows(l) * c;
         let held = count.saturating_add(plan.room.saturating_mul(each));
@@ -1006,7 +1028,9 @@ impl Pupil {
         let zeros = |n: usize| with(&try_zeros(n)?);
         let ghosts = plan.batch.div_ceil(SHARD);
         // Products on tensor cores may read on after the last block.
-        let more = if cores { cores::ROOM } else { 0 };
+        let more = if kind == Kind::Cores { cores::ROOM } else { 0 };
+        // What plain convolutions have elsewhere.
+        let other = |n: usize| if direct { 0 } else { n };
         let mut layers = Vec::with_capacity(all.len());
         for ((&at, l), w) in all.iter().zip(&plan.layers).zip(&start.layers) {
             let pairs = at.inp * at.out;
@@ -1019,21 +1043,27 @@ impl Pupil {
                 moments.write(bytes_of(&kept.repeat(ghosts)))?;
             }
             let mut weights = fit(&w[0], [l.inp, l.out], [at.inp, at.out])?;
-            if cores {
+            if !plain {
                 weights = cores::seated(&at, &weights)?;
             }
-            let (many, squares) = if cores {
-                (TAPS, cores::squares(&at))
-            } else {
+            let (many, squares) = if plain {
                 (POINTS, pairs.div_ceil(GROUP))
+            } else {
+                (TAPS, cores::squares(&at))
+            };
+            // Of halves, or for plain convolutions of bytes.
+            let factors = if direct {
+                TAPS * pairs / 2
+            } else {
+                POINTS * pairs + more
             };
             layers.push(Side {
                 at,
                 real: [l.inp, l.out],
                 w: with(&weights)?,
                 first: zeros(own(TAPS * pairs))?,
-                ww: real(POINTS * pairs + more)?,
-                wt: real(if cores { POINTS * pairs + more } else { 0 })?,
+                ww: real(factors)?,
+                wt: real(if plain { 0 } else { factors })?,
                 gw: new(own(many * pairs))?,
                 parts: new(squares)?,
                 long: zeros(1)?,
@@ -1041,9 +1071,9 @@ impl Pupil {
                 slow: zeros(own(at.out))?,
                 mean: with(&mean)?,
                 var: with(&var)?,
-                points: real(if cores { 0 } else { points(&at, at.inp) })?,
-                map: real(lot * at.after() * at.out)?,
-                places: new((rows(&at) * at.out).div_ceil(4))?,
+                points: real(if plain { points(&at, at.inp) } else { 0 })?,
+                map: real(other(lot * at.after() * at.out))?,
+                places: new(other((rows(&at) * at.out).div_ceil(4)))?,
                 moments,
                 sums: new(own(2 * ghosts * at.out))?,
             });
@@ -1051,30 +1081,44 @@ impl Pupil {
         let widest = |f: &dyn Fn(&Layer) -> usize| all.iter().map(f).max().unwrap_or(0);
         let before = widest(&|l| l.h * l.w * l.inp).max(ends * wide);
         // Tensor cores have room of their own for moving weights.
-        let plain = |n: usize| if cores { 0 } else { n };
-        let grams = plain(widest(&|l| (TAPS * l.inp).min(l.out).pow(2)));
-        let taps = plain(widest(&|l| TAPS * l.inp * l.out));
-        let forth = match cores {
-            true => Some(cores::Forward::new(dev, &layers, learns)?),
-            false => None,
+        let here = |n: usize| if plain { n } else { 0 };
+        let grams = here(widest(&|l| (TAPS * l.inp).min(l.out).pow(2)));
+        let taps = here(widest(&|l| TAPS * l.inp * l.out));
+        let room = |scale| cores::Forward::new(dev, &layers, learns, scale).map(Some);
+        let forth = match kind {
+            Kind::Plain => None,
+            Kind::Cores => room(None)?,
+            Kind::Direct => room(Some(direct::scale))?,
+        };
+        let maps = match kind {
+            Kind::Direct => Some(direct::Maps::new(dev, &all, lot, ghosts, deep)?),
+            _ => None,
         };
         let most = widest(&|l| l.out).max(deep);
         // Maps at the points that only one kernel after another needs.
-        let spare = if cores {
-            let [outputs, inputs] = cores::points(&all, lot, near);
-            [real(outputs + more)?, real(inputs + more)?]
-        } else {
-            let n = widest(&|l| points(l, l.inp.max(l.out)));
-            [real(n)?, real(own(n))?]
+        let spare = match kind {
+            Kind::Plain => {
+                let n = widest(&|l| points(l, l.inp.max(l.out)));
+                [real(n)?, real(own(n))?]
+            }
+            Kind::Cores => {
+                let [outputs, inputs] = cores::points(&all, lot, near);
+                [real(outputs + more)?, real(inputs + more)?]
+            }
+            Kind::Direct => [new(0)?, new(0)?],
         };
-        let parts = if cores {
-            let [maps, slopes] = cores::sums(&all, lot);
-            [new(maps)?, new(maps)?, new(own(slopes))?, new(own(slopes))?]
-        } else {
-            let of =
-                |size: usize, c: usize| 2 * lot.div_ceil(SHARD) * (SHARD * size).div_ceil(PART) * c;
-            let n = widest(&|l| of(l.after(), l.out)).max(of(h * w, patch));
-            [new(own(n))?, new(0)?, new(0)?, new(0)?]
+        let parts = match kind {
+            Kind::Plain => {
+                let parts = |size: usize| (SHARD * size).div_ceil(PART);
+                let of = |size: usize, c: usize| 2 * lot.div_ceil(SHARD) * parts(size) * c;
+                let n = widest(&|l| of(l.after(), l.out)).max(of(h * w, patch));
+                [new(own(n))?, new(0)?, new(0)?, new(0)?]
+            }
+            Kind::Cores => {
+                let [maps, slopes] = cores::sums(&all, lot);
+                [new(maps)?, new(maps)?, new(own(slopes))?, new(own(slopes))?]
+            }
+            Kind::Direct => [new(0)?, new(0)?, new(0)?, new(0)?],
         };
         let mut pixels = match plan.pixels {
             Pixels::Bytes(_) => new(held.div_ceil(4))?,
@@ -1096,7 +1140,7 @@ impl Pupil {
         errors.write(&[0; 4])?;
         let bytes = matches!(plan.pixels, Pixels::Bytes(_));
         let me = Self {
-            k: Kernels::kept(dev, colours, bytes, cores)?,
+            k: Kernels::kept(dev, colours, bytes, kind)?,
             size: plan.size,
             apart: plan.apart,
             classes: plan.classes,
@@ -1115,7 +1159,7 @@ impl Pupil {
             mix: with(&start.mix)?,
             offset: with(&start.offset)?,
             pace: zeros(patch)?,
-            first: real(lot * h * w * deep)?,
+            first: real(other(lot * h * w * deep))?,
             still,
             zero: zeros(deep)?,
             sums: new(2 * ghosts * deep)?,
@@ -1130,13 +1174,17 @@ impl Pupil {
             at: new(lot * wide)?,
             slopes: new(own(lot * wide))?,
             answers: new(lot * plan.classes)?,
-            delta: [real(own(lot * before))?, real(own(lot * before))?],
+            delta: [
+                real(other(own(lot * before)))?,
+                real(other(own(lot * before)))?,
+            ],
             spare,
             push: new(own(most))?,
             turned: [new(own(taps))?, zeros(taps)?],
             parts,
             gram: [new(own(grams))?, new(own(grams))?, new(own(grams))?],
             forth,
+            maps,
             layers,
             errors,
             dev: Arc::clone(dev),
@@ -1144,14 +1192,19 @@ impl Pupil {
         match &me.k.way {
             Way::Plain(k) => me.layers.iter().try_for_each(|s| me.turn(k, s, 0.0))?,
             Way::Cores(k) => cores::lay(&me, k)?,
+            Way::Direct(k) => direct::lay(&me, k)?,
         }
         Ok(me)
     }
 
-    /// Whether maps have numbers of 16 bits.
+    /// How many digits the least exact numbers of maps have, of two each.
     #[cfg(test)]
-    fn short(&self) -> bool {
-        self.dev.dialect().half || matches!(self.k.way, Way::Cores(_))
+    fn digits(&self) -> usize {
+        match self.k.way {
+            Way::Direct(_) => 4,
+            Way::Plain(_) if !self.dev.dialect().half => 24,
+            _ => 11,
+        }
     }
 
     /// Where the device's time went, if it has a clock.
@@ -1220,7 +1273,7 @@ impl Pupil {
         let offsets = rates.offset[0] > 0.0;
         for from in (0..self.batch).step_by(self.lot) {
             let lot = self.lot.min(self.batch - from);
-            self.ahead(first + from, from / SHARD, lot)?;
+            self.ahead(first + from, (from / SHARD, lot), offsets)?;
             self.back(from / SHARD, lot, from == 0, offsets)?;
         }
         self.forward(rates, offsets)
@@ -1242,11 +1295,13 @@ impl Pupil {
         .map(int)
     }
 
-    /// Takes `lot` pictures, the `first`th told and on, through the network.
-    fn ahead(&self, first: usize, ghost: usize, lot: usize) -> Result<()> {
+    /// Takes `lot` pictures, the `first`th told and on, through the network. It may have
+    /// to go back to the `offsets` of the first filters.
+    fn ahead(&self, first: usize, (ghost, lot): (usize, usize), offsets: bool) -> Result<()> {
         let k = match &self.k.way {
             Way::Plain(k) => k,
             Way::Cores(k) => return cores::ahead(self, k, first, ghost, lot),
+            Way::Direct(k) => return direct::ahead(self, k, first, (ghost, lot), offsets),
         };
         let [h, w, colours] = self.size;
         let [down, across, deep] = self.apart;
@@ -1407,6 +1462,7 @@ impl Pupil {
         let k = match &self.k.way {
             Way::Plain(k) => k,
             Way::Cores(k) => return cores::back(self, k, ghost, lot, first, offsets),
+            Way::Direct(k) => return direct::back(self, k, (ghost, lot), offsets),
         };
         self.times(
             0,
@@ -1512,8 +1568,10 @@ impl Pupil {
             self.square(k, s)?;
             self.turn(k, s, rates.turn)?;
         }
-        if let Way::Cores(k) = &k.way {
-            cores::forward(self, k, rates.turn)?;
+        match &k.way {
+            Way::Plain(_) => {}
+            Way::Cores(k) => cores::forward(self, k, rates.turn)?,
+            Way::Direct(k) => direct::forward(self, k, rates.turn)?,
         }
         push(
             &self.head,
@@ -1609,7 +1667,7 @@ impl Pupil {
             let kept = s.w.host()?;
             let w = match &self.k.way {
                 Way::Plain(_) => fit(kept, [s.at.inp, s.at.out], s.real)?,
-                Way::Cores(_) => fit(&cores::plain(&s.at, kept)?, [s.at.inp, s.at.out], s.real)?,
+                _ => fit(&cores::plain(&s.at, kept)?, [s.at.inp, s.at.out], s.real)?,
             };
             Ok([w, of(&s.bias)?, of(&s.mean)?, of(&s.var)?])
         };
@@ -1642,7 +1700,7 @@ impl Seer {
     /// it takes none itself, seen in up to `ways` ways.
     pub fn new(device: Device, plan: &Plan<'_>, start: &Weights, ways: usize) -> Result<Self> {
         let dev = opened(device)?;
-        Self::over(&dev, plan, start, ways, lot_for(&*dev, plan))
+        Self::over(&dev, plan, start, ways, lot_for(&*dev, plan, false))
     }
 
     fn over(
@@ -1721,7 +1779,7 @@ impl Seer {
         for (i, (_, share)) in ways.iter().enumerate() {
             for from in (0..n).step_by(net.lot) {
                 let lot = net.lot.min(n - from);
-                net.ahead(i * n + from, 0, lot)?;
+                net.ahead(i * n + from, (0, lot), false)?;
                 net.say(last, 0, lot)?;
                 let many = lot * net.classes;
                 net.go(
@@ -1747,11 +1805,11 @@ fn try_zeros(n: usize) -> Result<Vec<f32>> {
 }
 
 /// About how many pictures go through a network at a time.
-fn lot_for(dev: &dyn Driver, plan: &Plan<'_>) -> usize {
-    if cores::take(dev, plan) {
-        cores::LOT
-    } else {
-        LOT
+fn lot_for(dev: &dyn Driver, plan: &Plan<'_>, learns: bool) -> usize {
+    match Kind::of(dev, plan, learns) {
+        Kind::Plain => LOT,
+        Kind::Cores => cores::LOT,
+        Kind::Direct => direct::lot(plan),
     }
 }
 
@@ -1770,18 +1828,18 @@ fn fit(v: &[f32], from: [usize; 2], to: [usize; 2]) -> Result<Vec<f32>> {
 }
 
 /// The network as it answers on every device there is to test, with `lot`
-/// pictures at a time.
+/// pictures at a time, and how many digits its numbers have.
 #[cfg(test)]
 pub(crate) fn seers(
     plan: &Plan<'_>,
     start: &Weights,
     ways: usize,
     lot: usize,
-) -> Vec<(&'static str, bool, Result<Seer>)> {
+) -> Vec<(&'static str, usize, Result<Seer>)> {
     let all = super::tests::devices().iter();
     let over = |dev| Seer::over(dev, plan, start, ways, lot);
     all.map(|(name, dev)| (*name, over(dev)))
-        .map(|(name, s)| (name, s.as_ref().is_ok_and(|s| s.net.short()), s))
+        .map(|(name, s)| (name, s.as_ref().map_or(0, |s| s.net.digits()), s))
         .collect()
 }
 
@@ -1793,12 +1851,12 @@ pub(crate) fn pupils(
     start: &Weights,
     lot: usize,
     near: Option<usize>,
-) -> Vec<(&'static str, bool, Result<Pupil>)> {
+) -> Vec<(&'static str, usize, Result<Pupil>)> {
     let all = super::tests::devices().iter();
     let near = near.unwrap_or(cores::NEAR);
     let over = |dev| Pupil::with(dev, plan, start, [lot, near], true);
     all.map(|(name, dev)| (*name, over(dev)))
-        .map(|(name, net)| (name, net.as_ref().is_ok_and(Pupil::short), net))
+        .map(|(name, net)| (name, net.as_ref().map_or(0, Pupil::digits), net))
         .collect()
 }
 

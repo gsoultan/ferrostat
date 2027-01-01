@@ -13,6 +13,37 @@
 - `engine::device_clock` tells how long each kernel took on an NVIDIA or AMD GPU, and
   how long the processor waited for it, if `FERROSTAT_CLOCK` is in the environment.
 
+## Unreleased: boosted trees with lines in every round
+
+- Boosted trees for more than 50,000 rows now have lines in the leaves of all rounds,
+  not of the first 20 or 30 alone, and are free trees, without a trial of other kinds.
+  For fewer rows the trial stays, and its trees with lines have them in all rounds too.
+- Lines are fitted to nearly exact values, by which 256th of its bin each is in, in
+  place of the means of bins. A leaf's `lambda` for slopes is now in units of how far
+  the leaf reaches, which holds back lines through few rows. On 14 real tables of
+  67,000 to 600,000 rows the error of 300 rounds at a rate of 0.1 is 4.7% below
+  XGBoost's with the same settings (geometric mean).
+- The line over all rows that trees go on from is fitted to all of them, where it was
+  to 200,000, and takes a feature only where that is better than steps on rows it was
+  not fitted to: clearly better for amounts.
+- Such models take 1.5 to 2 times as long to train on the processor as before, and
+  about twice as long to answer as models with lines in their first trees alone.
+  `linear_leaves(false)` leaves the lines out.
+- The cuts of bins come from a sort by digits and the bins from cells of even width,
+  for which a GPU waits a third less before its first tree.
+
+## Unreleased: faster trees, networks and pictures on NVIDIA's GPUs
+
+- The trees of a round's outputs, up to four, grow in the same launches, and the
+  light children of a level have lists of their rows, which the next level counts
+  without looking at all others.
+- Networks for tables take a step with products of 16-bit numbers alone, and ask for
+  rows and weights ahead of their use.
+- Networks for pictures multiply 8-bit numbers on the tensor cores of GPUs since Ada
+  and Hopper, for half the energy, which is what holds such GPUs back.
+- What the processor does before and after it trains a network for pictures is spread
+  over its cores, and a GPU no longer waits for weights laid out for the processor.
+
 ## Unreleased: networks for pictures learn on tensor cores
 
 - NVIDIA's GPUs since Ampere take pictures through a network and back with products of

@@ -4,15 +4,18 @@
 //! registers of 32 threads, more of them in a clock than any other way. Here
 //! two kernels do with that what `nets` does with six or more: one takes a
 //! group's rows through a network and back, and one moves the weights by what
-//! came of it. Factors have 19 bits (or 16 for what bends columns), sums 32.
+//! came of it. Factors have 16 bits, sums 32.
 //!
-//! A row of the table is a record of its goal and its places in the columns,
-//! of 16 bits each, which another kernel makes of its numbers. Those of the rows
-//! held back come last.
+//! A row of the table is a record of its places in the columns, of 16 bits
+//! each, and its goal, which another kernel makes of its numbers. Those of the
+//! rows held back come last.
+//!
+//! A step is so short that it mostly waits for memory. So kernels ask for what
+//! they need long before they do, and as much as they can at the same time.
 
 mod rows;
 mod shape;
-pub(super) mod step;
+mod step;
 mod turn;
 
 use super::dialect::GROUP;
@@ -50,21 +53,24 @@ pub(crate) struct Cores {
     takes: [Mem; 2],
     told: usize,
     done: usize,
+    /// Where the lines of columns start and how much they rise in a step.
     lines: Mem,
     pieces: Mem,
-    /// How many blocks of weights are turned, and where they are.
-    blocks: (usize, Mem),
+    /// What the rates of each layer's turned weights are multiplied by.
+    rates: Mem,
+    /// What the slopes of the loss are multiplied by on their way back.
+    lift: f32,
     /// The networks' numbers one after another, then those of the pieces of
     /// columns that bend; and their moments.
     w: Mem,
     first: Mem,
     second: Mem,
-    /// What steps compute with: the numbers but for those of pieces, what
-    /// bending is worth at the knots, and what of it is so everywhere.
+    /// What steps compute with: the numbers but for those of pieces, what each
+    /// piece is worth, and what of bending is so everywhere.
     now: Mem,
     worth: Mem,
     fixed: Mem,
-    /// What came of each group's rows: the gradient, and the slopes by knots.
+    /// What came of each group's rows: the gradient, and the slopes by pieces.
     parts: Mem,
     slopes: Mem,
     /// The loss of each row held back, the sums of each part's, and what the
@@ -99,6 +105,22 @@ fn text(w: &Ways) -> String {
         }
     }
     t
+}
+
+/// The power of two that the slopes of the loss are multiplied by, so that
+/// numbers of 16 bits have room for them. The most that there is room for is
+/// 65,504, and the least step 6e-8.
+fn lift(goal: &Goal<'_>) -> f32 {
+    let most = match goal {
+        Goal::Squares(y) => 2.0 * y.iter().fold(0.0, |m: f32, y| m.max(y.abs())),
+        Goal::Counts(y) => y.iter().fold(0.0, |m: f32, y| m.max(y.abs())),
+        Goal::Classes(_) => 1.0,
+    };
+    let mut lift = 16.0;
+    while lift > f32::MIN_POSITIVE && lift * most > 4096.0 {
+        lift /= 2.0;
+    }
+    lift
 }
 
 /// The order in which the rows of a table lie: those learned from as they come,
@@ -224,9 +246,15 @@ impl Cores {
             bent => (bends, bent),
         };
         let shape = Sizes::new(plan.columns, bend, plan.outs, plan.goal.kind());
-        let Some(s) = shape.filter(|_| dev.cores() > 0 && held < rows) else {
+        let Some(mut s) = shape.filter(|_| dev.cores() > 0 && held < rows) else {
             return Ok(None);
         };
+        // Smaller groups, if that makes no more of them, or so few that each can
+        // run by itself.
+        let groups = |rows: usize| networks * plan.batch.div_ceil(rows);
+        if groups(s.rows() / s.tall) <= dev.cores().max(groups(s.rows())) {
+            s.tall = 1;
+        }
         // The numbers of a network's pieces, and all numbers.
         let own = s.bend * s.hidden[0] * 16;
         let count = networks * s.size + bent * own;
@@ -270,25 +298,12 @@ impl Cores {
             (0..).zip(&all).for_each(|(i, &r)| places[r as usize] = i);
         }
 
-        let mut lines = Vec::new();
-        for l in &plan.lines {
-            lines.extend(l.iter().flatten());
-        }
+        let ends = plan.lines.iter().flatten().flat_map(|l| l.windows(2));
+        let lines: Vec<f32> = ends
+            .flat_map(|w| [w[0], (w[1] - w[0]) / shape::STEPS])
+            .collect();
         let pieces: Vec<f32> = plan.pieces.iter().flatten().flatten().copied().collect();
-        let mut blocks = Vec::new();
-        for (((inputs, out), at), by) in s.layers().zip(&s.at).zip(&plan.by) {
-            for net in 0..networks {
-                for i in (0..inputs).step_by(32) {
-                    let many = (inputs - i).div_ceil(16).min(2);
-                    blocks.extend([
-                        int(net),
-                        int(at + i * out),
-                        int(many + 4 * (out / 8)),
-                        bits(by[usize::from(net >= bent)]),
-                    ]);
-                }
-            }
-        }
+        let rates: Vec<f32> = plan.by.iter().flatten().copied().collect();
         let at = [s.places(plan.cells), s.places(&[])];
         let mut w = try_vec(count, 0.0f32)?;
         for (net, start) in start.iter().enumerate() {
@@ -315,11 +330,12 @@ impl Cores {
             done: 0,
             lines: with(bytes_of(&lines))?,
             pieces: with(bytes_of(&pieces))?,
-            blocks: (blocks.len() / 4, with(bytes(&blocks))?),
+            rates: with(bytes_of(&rates))?,
+            lift: lift(&plan.goal),
             w: with(bytes_of(&w))?,
             first: zeros(count)?,
             second: zeros(count)?,
-            now: new(networks * s.size)?,
+            now: zeros(networks * s.now)?,
             worth: new(bent * own / 2)?,
             fixed: zeros(bent * (1 + s.bend) * s.hidden[0])?,
             parts: new(parts * s.size)?,
@@ -389,7 +405,14 @@ impl Cores {
             self.k.step,
             n * parts,
             &outs,
-            &[parts, self.bent, rows, first, each].map(int),
+            &[
+                int(parts),
+                int(self.bent),
+                int(rows),
+                int(first),
+                int(each),
+                bits(self.lift),
+            ],
         )?;
         self.push(Some((rates, rows)), parts)
     }
@@ -425,7 +448,7 @@ impl Cores {
     fn push(&mut self, by: Option<(&Rates, usize)>, parts: usize) -> Result<()> {
         let rates = match by {
             Some((r, rows)) => [
-                1.0 / rows as f32,
+                1.0 / (rows as f32 * self.lift),
                 r.turned[0],
                 r.turned[1],
                 r.bends[0],
@@ -436,9 +459,7 @@ impl Cores {
             ],
             None => [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0],
         };
-        let mut params = [self.blocks.0, self.networks, self.bent, parts]
-            .map(int)
-            .to_vec();
+        let mut params = [self.networks, self.bent, parts].map(int).to_vec();
         params.extend(rates.map(bits));
         let bufs = [
             self.w.written(),
@@ -449,10 +470,11 @@ impl Cores {
             self.fixed.written(),
             self.parts.device()?,
             self.slopes.device()?,
-            self.blocks.1.device()?,
+            self.rates.device()?,
             self.pieces.device()?,
         ];
-        let groups = self.blocks.0 + self.networks + self.bent * turn::groups(&self.s);
+        let [bends, blocks, lasts] = turn::groups(&self.s);
+        let groups = self.bent * bends + self.networks * (blocks + lasts);
         let groups = u32::try_from(groups).unwrap_or(u32::MAX);
         launch_of(
             &*self.dev,

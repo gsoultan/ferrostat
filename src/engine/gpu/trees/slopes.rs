@@ -7,13 +7,15 @@
 //! say to the scores.
 //!
 //! The products are rounded to integers, so that their sums are the same in
-//! whatever order the rows come. A group of threads adds up 4096 rows at a time
-//! in its shared memory, and then adds that to its own part of the device's.
+//! whatever order the rows come. A group of threads adds up 4096 rows in its
+//! shared memory, where it keeps the leaves' features too, and then adds that to
+//! the device's.
 
-use super::super::dialect::Ty;
-use super::super::mem::{launch, Mem};
+use super::super::mem::Mem;
 use super::super::Driver;
-use super::{groups, int, Forge, Grown, Text, BATCH, HEAP, NODE, SPAN};
+use super::{
+    int, Buf, Forge, Grad, Grown, Part, Parts, Text, B, BATCH, F, HEAP, I, NODE, OWN, SPAN,
+};
 use crate::error::{Result, StatError};
 use crate::map::bytes_of;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,17 +23,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// The most features of a line, as on the CPU: those split on nearest to the
 /// leaf.
 pub(crate) const LINE: usize = 7;
-/// The integers of a node's path: how many features it has, its leaf's place
-/// among the sums, and the features. A line has as many numbers.
-const PATH: usize = 16;
+/// The sums of a leaf that lie side by side, each in another bank of a group's
+/// shared memory: threads that run together wait for each other at a bank.
+const BANKS: usize = 32;
 /// What the largest product counts as: 4096 of them stay below 2³¹.
 const FINE: f32 = 524_000.0;
-/// The most parts that sums have.
-const PARTS: usize = 256;
-/// The most rows, whose sums' upper halves stay below 2³¹.
+/// The most rows: the sums' lower halves, below 2¹⁶ for each 4096 of them and for
+/// what each group has left at its end, stay below 2³².
 const MOST: usize = 1 << 27;
 
-/// How the sums of a tree of some depth are laid out.
+/// How the sums and lines of a tree of some depth are laid out. A leaf's place
+/// is where it would be if the tree were full.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Shape {
     leaves: usize,
@@ -47,6 +49,15 @@ impl Shape {
         }
     }
 
+    /// The place of the leaf of number `p`.
+    fn place(self, p: usize) -> usize {
+        let mut slot = p.max(1);
+        while slot < self.leaves {
+            slot *= 2;
+        }
+        slot & (self.leaves - 1)
+    }
+
     /// The sums of a leaf: of Hessians, gradients, squared gradients by the
     /// Hessian and rows; of Hessians and of gradients times each feature; and of
     /// Hessians times two features.
@@ -54,205 +65,281 @@ impl Shape {
         4 + 2 * self.line + self.line * (self.line + 1) / 2
     }
 
-    /// The integers of a part: two halves of each sum, and each feature's least
-    /// code and how far below 255 the largest is.
-    fn part(self) -> usize {
-        self.leaves * (2 * self.width() + 2 * self.line)
+    /// The room for all leaves' sums: the first of each leaf together, and then
+    /// the others by leaf.
+    fn cells(self) -> usize {
+        self.leaves * self.width().max(BANKS)
     }
 
-    /// The integers of a tree: a part's, and the largest Hessian, gradient and
-    /// square.
+    /// Where the `i`th sum of a leaf is.
+    fn cell(self, slot: usize, i: usize) -> usize {
+        if i < BANKS {
+            slot * BANKS + i
+        } else {
+            i * self.leaves + slot
+        }
+    }
+
+    /// The integers of a tree: two halves of each sum; by feature and leaf the
+    /// least code, and how far below 255 the largest is; and the largest Hessian,
+    /// gradient and square.
     fn all(self) -> usize {
-        self.part() + 4
+        2 * self.cells() + 2 * self.line * self.leaves + 3
+    }
+
+    /// The integers that hold a leaf's features.
+    fn way(self) -> usize {
+        self.line / 2 + 1
+    }
+
+    /// The numbers of the leaves' lines.
+    fn lines(self) -> usize {
+        self.leaves * (self.line + 1)
     }
 
     fn consts(self) -> String {
         format!(
-            "#define LEAVES {}\n#define LINE {}\n#define WIDTH {}\n#define PART {}\n#define ALL {}\n\
-             #define PATH {PATH}\n#define FINE {FINE:?}f\n",
+            "#define LEAVES {}\n#define LINE {}\n#define WIDTH {}\n#define BANKS {BANKS}\n\
+             #define CELLS {}\n#define ENDS (2 * LINE * LEAVES)\n#define ALL {}\n#define WAY {}\n\
+             #define FINE {FINE:?}f\n",
             self.leaves,
             self.line,
             self.width(),
-            self.part(),
+            self.cells(),
             self.all(),
+            self.way(),
         )
     }
 }
 
-/// What a line takes a feature's value for, as a share of the furthest from the
-/// feature's mean; and a number of at most 1 in units.
-const HELP: &str =
-    "DECL float value_(const GLOB float* table, const GLOB uchar* fine, uint at, int f, int c) {
-	const GLOB float* b = table + (f * SLOTS + c) * 2;
-	return b[1] == 0.0f ? b[0] : b[0] + b[1] * (float(fine[at]) + 0.5f);
+/// A leaf's place, a number of at most 1 in units, and what a value is.
+const HELP: &str = "DECL int slot_(int p) {
+	for (int l = 0; l < LINE; l++) if (p < LEAVES) p *= 2;
+	return p & (LEAVES - 1);
 }
 DECL int fix_(float v) { return int(v * FINE + (v < 0.0f ? -0.5f : 0.5f)); }
+DECL float value_(Two bin, int in_) { return bin.x + bin.y * (float(in_) + 0.5f); }
 ";
 
-/// The features that each leaf's path splits on, nearest to the leaf first.
-/// Buffers: paths; tree.
+/// The features that each leaf's path splits on, nearest to the leaf first: how
+/// many and the first in an integer, and then two in each, for trees that have a
+/// second level have at most 2¹⁶ features, and those that have a third 2¹⁵
+/// ([`MAX_HIST`](super::MAX_HIST)). Clears the sums. Buffers: paths, sums, turns;
+/// tree, scale.
 const PATHS: &str = "
-	int n = 0, own[LINE], slot = int(tid);
-	if (tid > 0 && i0[tid * 3] == -1) {
+	SHARED int split[HEAP * 2];
+	split[tid] = i0[tid * 3]; split[HEAP + tid] = i0[tid * 3 + 2];
+	float mh = i1[5] * 262144.0f, mg = i1[6] * 262144.0f, ms = i1[9] > 0.0f ? i1[9] : 1.0f;
+	SYNC;
+	int n = 0, own[LINE + 1];
+	for (int q = 0; q <= LINE; q++) own[q] = 0;
+	if (tid > 0 && split[tid] == -1) {
 		for (uint p = tid >> 1; p > 0 && n < LINE; p >>= 1) {
 			// A node that passes asks nothing.
-			if (fbits(i0[p * 3 + 2]) < 0.0f) continue;
-			int f = i0[p * 3];
+			if (fbits(split[HEAP + p]) < 0.0f) continue;
+			int f = split[p];
 			bool had = false;
 			for (int q = 0; q < n; q++) had = had || own[q] == f;
 			if (!had) own[n++] = f;
 		}
-		while (slot < LEAVES) slot *= 2;
+		GLOBAL int* to = &o0[slot_(int(tid))];
+		to[0] = n << 28 | own[0];
+		for (int q = 1; q < WAY; q++) to[q * LEAVES] = own[2 * q] << 16 | own[2 * q - 1];
 	}
-	GLOBAL int* to = &o0[(uint(@c) * HEAP + tid) * PATH];
-	to[0] = n;
-	to[1] = tid > 0 ? slot & (LEAVES - 1) : 0;
-	for (int q = 0; q < n; q++) to[2 + q] = own[q];
+	for (uint i = tid; i < 2 * CELLS + ENDS; i += GROUP) o1[i] = i < 2 * CELLS ? 0 : 255;
+	if (tid < 3) o1[2 * CELLS + ENDS + tid] = int(ubits(tid == 0 ? mh : tid == 1 ? mg : ms));
+	if (tid < 2) o2[tid] = 0;
 ";
 
-/// Adds up what the leaves' lines are fitted from, each group for every so many
-/// runs of rows. Buffers: parts; places, paths, codes and where in their bins
-/// values are, what codes stand for, features, g, h, scale.
-const SUMS: &str = "
-	SHARED int part[LEAVES * WIDTH];
-	SHARED int ends[LEAVES * 2 * LINE];
-	GLOBAL int* out = &o0[bid * PART];
-	for (uint i = tid; i < PART; i += GROUP) out[i] = i < LEAVES * 2 * WIDTH ? 0 : 255;
-	uint at = uint(@c) * uint(@stride);
-	float mh = i8[5] * 262144.0f, mg = i8[6] * 262144.0f, ms = i8[9] > 0.0f ? i8[9] : 1.0f;
-	for (uint span = bid; span < uint(@spans); span += uint(@groups)) {
-		for (uint i = tid; i < LEAVES * WIDTH; i += GROUP) part[i] = 0;
-		for (uint i = tid; i < LEAVES * 2 * LINE; i += GROUP) ends[i] = 255;
-		SYNC;
-		uint first = span * SPAN + tid * RUN;
-		for (uint r = first; r < first + RUN; r++) {
-			if (r >= uint(@n)) break;
-			const GLOBAL int* path = &i1[(uint(@c) * HEAP + uint(i0[at + r])) * PATH];
-			int m = path[0], leaf = path[1];
-			int to = leaf * WIDTH, end = leaf * 2 * LINE;
-			float g = i6[at + r], h = i7[at + r], z[LINE];
-			float wh = h / mh, wg = g / mg;
-			adds(&part[to], fix_(wh));
-			adds(&part[to + 1], fix_(wg));
-			adds(&part[to + 2], fix_(h > 0.0f ? g * g / h / ms : 0.0f));
-			adds(&part[to + 3], 1);
-			for (int q = 0; q < m; q++) {
-				int f = path[2 + q];
-				uint k = uint(f) * uint(@stride) + r;
-				int c = int(i2[k]);
-				z[q] = value_(i4, i3, k, f, c);
-				if (c <= i5[2 * f]) {
-					if (c < ends[end + q]) mins(&ends[end + q], c);
-					if (255 - c < ends[end + LINE + q]) mins(&ends[end + LINE + q], 255 - c);
-				}
-				float zh = wh * z[q];
-				adds(&part[to + 4 + q], fix_(zh));
-				adds(&part[to + 4 + LINE + q], fix_(wg * z[q]));
-				int row = to + 4 + 2 * LINE + q * (q + 1) / 2;
-				for (int e = 0; e <= q; e++) adds(&part[row + e], fix_(zh * z[e]));
+/// Brings the paths near, for the kernels that have places and paths as their
+/// first inputs.
+const NEAR: &str = "
+	uint n = uint(@n), stride = uint(@stride);
+	SHARED int way[LEAVES * WAY];
+	bring_<int, LEAVES * WAY>(way, i1, tid);
+	SYNC;
+";
+
+/// Of each of `ROWS` rows `r` its leaf's place and the features of that one's line.
+const LEAF: &str = "
+		int leaf[ROWS], f[ROWS * LINE];
+		for (uint q = 0; q < ROWS; q++) leaf[q] = int(i0[r[q]]);
+		for (uint q = 0; q < ROWS; q++) {
+			leaf[q] = slot_(leaf[q]);
+			for (uint e = 0; e < LINE; e++) {
+				int two = way[(e + 1) / 2 * LEAVES + uint(leaf[q])];
+				f[q * LINE + e] = e == 0 ? two & 0xfffffff : e % 2 != 0 ? two & 0xffff : two >> 16;
 			}
 		}
-		SYNC;
-		for (uint i = tid; i < LEAVES * WIDTH; i += GROUP) {
-			int v = part[i], lo = out[2 * i] + (v & 0xffff);
-			out[2 * i] = lo & 0xffff;
-			out[2 * i + 1] += (v >> 16) + (lo >> 16);
-		}
-		for (uint i = tid; i < LEAVES * 2 * LINE; i += GROUP) {
-			GLOBAL int* own = &out[LEAVES * 2 * WIDTH + i];
-			if (ends[i] < *own) *own = ends[i];
-		}
-		SYNC;
-	}
 ";
 
-/// Adds the parts up. Buffers: sums; parts, scale.
-const FOLD: &str = "
-	if (gid >= ALL) return;
-	GLOBAL int* out = &o0[uint(@c) * ALL];
-	if (gid >= PART) {
-		uint q = gid - PART;
-		out[gid] = q == 0 ? int(ubits(i1[5] * 262144.0f)) : q == 1 ? int(ubits(i1[6] * 262144.0f))
-			: q == 2 ? int(ubits(i1[9] > 0.0f ? i1[9] : 1.0f)) : 0;
-	} else if (gid >= LEAVES * 2 * WIDTH) {
-		int least = 255;
-		for (uint b = 0; b < uint(@groups); b++) {
-			int v = i0[b * PART + gid];
-			if (v < least) least = v;
+/// Their codes, where in its bin each value is, and those bins, of which
+/// `value_` makes a share of the furthest that the feature is from its mean. For
+/// the kernels that have codes, places in bins, and what codes stand for as the
+/// inputs after those of `NEAR`.
+const VALUES: &str = "
+		int k[ROWS * LINE], in_[ROWS * LINE];
+		Two bin[ROWS * LINE];
+		for (uint e = 0; e < ROWS * LINE; e++) {
+			uint of = uint(f[e]) * stride + r[e / LINE];
+			k[e] = int(i2[of]); in_[e] = int(i3[of]);
 		}
-		out[gid] = least;
-	} else if ((gid & 1u) == 0u) {
-		int lo = 0, hi = 0;
-		for (uint b = 0; b < uint(@groups); b++) {
-			lo += i0[b * PART + gid];
-			hi += i0[b * PART + gid + 1] + (lo >> 16);
-			lo &= 0xffff;
-		}
-		out[gid] = lo;
-		out[gid + 1] = hi;
-	}
+		for (uint e = 0; e < ROWS * LINE; e++) bin[e] = *(const GLOBAL Two*)&i4[(f[e] * SLOTS + k[e]) * 2];
 ";
 
-/// Adds what the leaves' lines say to the scores. Buffers: scores; places,
-/// paths, lines, codes and where in their bins values are, what codes stand for.
+/// Adds up what the leaves' lines are fitted from. A group takes the next rows
+/// whenever it is free: had each its own, a few groups would start when the others
+/// end. Buffers: sums, turns; places, paths, codes and where in their bins values
+/// are, what codes stand for, features, g, h, scale.
+const SUMS: &str = "
+#define ROWS 1
+	SHARED int part[CELLS];
+	SHARED int ends[ENDS];
+	float mh = i8[5] * 262144.0f, mg = i8[6] * 262144.0f, ms = i8[9] > 0.0f ? i8[9] : 1.0f;
+	NEAR
+	for (uint i = tid; i < ENDS; i += GROUP) ends[i] = 255;
+	int first = way[0];
+	for (bool more = true; more;) {
+		for (uint i = tid; i < CELLS; i += GROUP) part[i] = 0;
+		// As many rows as the integers hold.
+		for (uint turn = 0; turn < RUN; turn++) {
+			SYNC;
+			// There may be no shared memory left to tell the group the turn in, but
+			// that of the paths, of which the first thread keeps a copy.
+			if (tid == 0) way[0] = ADDG(o1, 1);
+			SYNC;
+			uint r[1] = {uint(way[0]) * GROUP + tid};
+			SYNC;
+			if (tid == 0) way[0] = first;
+			if (r[0] - tid >= n) { more = false; break; }
+			SYNC;
+			if (r[0] >= n) continue;
+			int last[LINE], v[BANKS];
+			float g = i6[r[0]], h = HESS(i7[r[0]]);
+			LEAF
+			for (int e = 0; e < LINE; e++) last[e] = i5[2 * f[e]];
+			VALUES
+			// While the bins are on their way.
+			int at = leaf[0], m = way[at] >> 28;
+			for (int e = 0; e < LINE; e++) {
+				// The missing one is beyond the last.
+				bool seen = e < m && k[e] <= last[e];
+				int low = seen ? k[e] : 255, high = seen ? 255 - k[e] : 255;
+				if (low < ends[e * LEAVES + at]) mins(&ends[e * LEAVES + at], low);
+				if (high < ends[(LINE + e) * LEAVES + at]) mins(&ends[(LINE + e) * LEAVES + at], high);
+			}
+			float wh = h / mh, wg = g / mg, z[LINE];
+			for (int e = 0; e < LINE; e++) z[e] = e < m ? value_(bin[e], in_[e]) : 0.0f;
+			for (int q = 0; q < BANKS; q++) v[q] = 0;
+			v[0] = fix_(wh); v[1] = fix_(wg); v[2] = fix_(h > 0.0f ? g * g / h / ms : 0.0f); v[3] = 1;
+			for (int e = 0, q = 4 + 2 * LINE; e < LINE; e++) {
+				v[4 + e] = fix_(wh * z[e]); v[4 + LINE + e] = fix_(wg * z[e]);
+				for (int o = 0; o <= e; o++, q++) {
+					int by = fix_(wh * z[e] * z[o]);
+					if (q < BANKS) v[q] = by;
+					else adds(&part[q * LEAVES + at], by);
+				}
+			}
+			// Threads that run together would wait for each other at a bank, so that
+			// each adds to another of its leaf's sums at a time: the one numbered
+			// `tid ^ s`, which the exchange brings to `v[s]`.
+			for (uint s = 1; s < BANKS; s <<= 1)
+				for (uint q = 0; q < BANKS; q++) {
+					if ((q & s) != 0u) continue;
+					int a = v[q], b = v[q + s];
+					v[q] = (tid & s) != 0u ? b : a; v[q + s] = (tid & s) != 0u ? a : b;
+				}
+			for (uint s = 0; s < BANKS; s++) adds(&part[(uint(at) * BANKS + tid % BANKS) ^ s], v[s]);
+		}
+		SYNC;
+		for (uint i = tid; i < CELLS; i += GROUP) {
+			int v = part[i];
+			if (v == 0) continue;
+			ADDG(&o0[i], v & 0xffff);
+			ADDG(&o0[CELLS + i], v >> 16);
+		}
+	}
+	for (uint i = tid; i < ENDS; i += GROUP) if (ends[i] < 255) MING(&o0[2 * CELLS + i], ends[i]);
+";
+
+/// Adds what the leaves' lines say to the scores. A group takes the next rows
+/// whenever it is free, as in [`SUMS`]. Buffers: scores, turns; places, paths,
+/// codes and where in their bins values are, what codes stand for, lines.
 const SAY: &str = "
-	uint first = bid * SPAN + tid * RUN, at = uint(@c) * uint(@stride);
-	for (uint r = first; r < first + RUN; r++) {
-		if (r >= uint(@n)) break;
-		uint node = (uint(@c) * HEAP + uint(i0[at + r])) * PATH;
-		const GLOBAL int* path = &i1[node];
-		const GLOBAL float* line = &i2[node];
-		int m = path[0];
-		float v = line[0];
-		for (int q = 0; q < m; q++) {
-			int f = path[2 + q];
-			uint k = uint(f) * uint(@stride) + r;
-			v += line[1 + q] * value_(i5, i4, k, f, int(i3[k]));
+#define ROWS 2
+	SHARED float line[LEAVES * (LINE + 1)];
+	SHARED int turn_[1];
+	bring_<float, LEAVES * (LINE + 1)>(line, i5, tid);
+	NEAR
+	for (;;) {
+		if (tid == 0) turn_[0] = ADDG(&o1[1], 1);
+		SYNC;
+		uint first = uint(turn_[0]) * ROWS * GROUP, r[ROWS];
+		SYNC;
+		if (first >= n) return;
+		float score[ROWS];
+		for (uint q = 0; q < ROWS; q++) {
+			uint at = first + q * GROUP + tid;
+			r[q] = at < n ? at : n - 1;
+			score[q] = o0[r[q]];
 		}
-		o0[at + r] += v;
+		LEAF
+		VALUES
+		for (uint q = 0; q < ROWS; q++) {
+			float v = line[leaf[q]];
+			int m = way[leaf[q]] >> 28;
+			for (int e = 0; e < LINE; e++) {
+				uint at = q * LINE + uint(e);
+				v += e < m ? line[(e + 1) * LEAVES + leaf[q]] * value_(bin[at], in_[at]) : 0.0f;
+			}
+			if (first + q * GROUP + tid < n) o0[r[q]] = score[q] + v;
+		}
 	}
 ";
 
 struct Kernels {
     paths: u64,
     sums: u64,
-    fold: u64,
     say: u64,
 }
 
-/// The kernels compiled so far by their device and the trees' depth, which live
-/// as long as the program.
-type Kept = (Arc<dyn Driver>, usize, Arc<Kernels>);
+/// The kernels compiled so far by their device, the trees' depth, and whether
+/// every Hessian is 1 and a round has several trees, which live as long as the
+/// program.
+type Kept = (Arc<dyn Driver>, (usize, [bool; 2]), Arc<Kernels>);
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
 impl Kernels {
-    fn kept(dev: &Arc<dyn Driver>, depth: usize) -> Result<Arc<Self>> {
+    fn kept(dev: &Arc<dyn Driver>, depth: usize, grad: Grad, k: usize) -> Result<Arc<Self>> {
+        let what = (depth, [grad.flat(), k > 1]);
         let mut all = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(k) = (all.iter()).find(|k| Arc::ptr_eq(&k.0, dev) && k.1 == depth) {
+        if let Some(k) = (all.iter()).find(|k| Arc::ptr_eq(&k.0, dev) && k.1 == what) {
             return Ok(Arc::clone(&k.2));
         }
-        let k = Arc::new(Self::new(&**dev, Shape::new(depth))?);
-        all.push((Arc::clone(dev), depth, Arc::clone(&k)));
+        let k = Arc::new(Self::new(&**dev, Shape::new(depth), what.1)?);
+        all.push((Arc::clone(dev), what, Arc::clone(&k)));
         Ok(k)
     }
 
-    fn new(dev: &dyn Driver, shape: Shape) -> Result<Self> {
-        use Ty::{Byte as B, F, I};
-        let make = |outs: &[Ty], ins: &[Ty], params: &[&str], body: &str| {
+    fn new(dev: &dyn Driver, shape: Shape, kind: [bool; 2]) -> Result<Self> {
+        let make = |outs: &[Buf], ins: &[Buf], params: &[&str], body: &str| {
             let t = Text {
                 outs,
                 ins,
                 params,
-                body,
+                body: &(body.replace("NEAR\n", NEAR))
+                    .replace("LEAF\n", LEAF)
+                    .replace("VALUES\n", VALUES),
             };
-            dev.compile(&t.source(dev.dialect(), &shape.consts(), &[HELP]))
+            dev.compile(&t.source(dev.dialect(), kind, &shape.consts(), &[HELP]))
         };
-        let rows = ["c", "n", "stride", "spans", "groups"];
+        // In small letters what each tree has for itself.
+        let [f, i, b] = OWN;
+        let rows = ["n", "stride"];
         Ok(Self {
-            paths: make(&[I], &[I], &["c"], PATHS)?,
-            sums: make(&[I], &[B, I, B, B, F, I, F, F, F], &rows, SUMS)?,
-            fold: make(&[I], &[I, F], &["c", "groups"], FOLD)?,
-            say: make(&[F], &[B, I, F, B, B, F], &rows[..3], SAY)?,
+            paths: make(&[i, i, i], &[i, f], &[], PATHS)?,
+            sums: make(&[i, i], &[b, i, B, B, F, I, f, f, f], &rows, SUMS)?,
+            say: make(&[f, i], &[b, i, B, B, F, f], &rows, SAY)?,
         })
     }
 }
@@ -261,19 +348,15 @@ impl Kernels {
 pub(super) struct Slopes {
     k: Arc<Kernels>,
     shape: Shape,
-    /// The runs of rows, and the parts their sums are added up in.
-    spans: usize,
-    groups: usize,
     /// By feature and code, what its values count as.
     table: Mem,
     /// Where in its bin each value is, by column as the codes.
     fine: Mem,
-    /// By output, then by node.
-    paths: Mem,
-    lines: Mem,
-    parts: Mem,
-    /// By output.
-    sums: Mem,
+    /// By output, as are the turns of adding up and of adding to the scores.
+    paths: Parts,
+    lines: Parts,
+    sums: Parts,
+    turns: Parts,
     /// What the CPU has of the trees, the sums and the lines.
     trees: Vec<f32>,
     grown: Vec<[Grown; HEAP]>,
@@ -313,18 +396,15 @@ impl TreeSums<'_> {
     /// Those of the leaf of number `p`.
     pub fn leaf(&self, p: usize) -> LeafSums {
         let Shape { leaves, line } = self.shape;
-        let width = self.shape.width();
-        let mut slot = p.max(1);
-        while slot < leaves {
-            slot *= 2;
-        }
-        let slot = slot & (leaves - 1);
+        let (slot, cells) = (self.shape.place(p), self.shape.cells());
         let sum = |i: usize| {
-            let at = 2 * (slot * width + i);
-            f64::from(self.int(at)) + f64::from(self.int(at + 1)) * 65536.0
+            let at = self.shape.cell(slot, i);
+            let low = self.int(at).cast_unsigned();
+            f64::from(low) + f64::from(self.int(cells + at)) * 65536.0
         };
+        let ends = 2 * cells;
         let most = |i: usize| {
-            let v = self.ints.get(self.shape.part() + i).copied();
+            let v = self.ints.get(ends + 2 * line * leaves + i).copied();
             f64::from(v.unwrap_or(0.0)) / f64::from(FINE)
         };
         let (mh, mg, ms) = (most(0), most(1), most(2));
@@ -333,29 +413,32 @@ impl TreeSums<'_> {
             unit: 0.5 * mh,
             ..LeafSums::default()
         };
-        let ends = leaves * 2 * width + slot * 2 * line;
         for q in 0..line {
             out.h[q] = sum(4 + q) * mh;
             out.g[q] = sum(4 + line + q) * mg;
             for e in 0..=q {
                 out.square[q][e] = sum(4 + 2 * line + q * (q + 1) / 2 + e) * mh;
             }
-            let end = |i: usize| self.int(ends + i).clamp(0, 255) as u8;
+            let end = |i: usize| self.int(ends + i * leaves + slot).clamp(0, 255) as u8;
             (out.lo[q], out.hi[q]) = (end(q), 255 - end(line + q));
         }
         out
     }
 }
 
-/// The lines of a tree's leaves, by their numbers.
-pub(crate) struct Said<'a>(&'a mut [f32]);
+/// The lines of a tree's leaves.
+pub(crate) struct Said<'a> {
+    to: &'a mut [f32],
+    shape: Shape,
+}
 
 impl Said<'_> {
     /// Gives the leaf of number `p` its value at the features' means and its
     /// slopes, for features as [`LeafSums`] has them.
     pub fn set(&mut self, p: usize, value: f64, slopes: impl Iterator<Item = f64>) {
-        let all = std::iter::once(value).chain(slopes.take(LINE));
-        let to = self.0.iter_mut().skip(p * PATH);
+        let all = std::iter::once(value).chain(slopes.take(self.shape.line));
+        let (slot, leaves) = (self.shape.place(p), self.shape.leaves);
+        let to = self.to.iter_mut().skip(slot).step_by(leaves);
         to.zip(all).for_each(|(o, v)| *o = v as f32);
     }
 }
@@ -367,50 +450,44 @@ impl Forge {
     /// Makes ready for trees whose leaves have lines. `table` has, for every
     /// code of each feature, where its bin starts, as a share of the furthest
     /// that the feature is from its mean, and a 256th of its width, or 0 if it
-    /// counts as one value. `fine` writes where in their bins the values of a
-    /// feature are, unless it says that all bins count as one value.
-    pub fn slope(
+    /// counts as one value. `fine` has where in their bins the values of a feature
+    /// are, or nothing if all its bins count as one value.
+    pub fn slope<'a>(
         &mut self,
         table: &[[f32; 2]],
-        mut fine: impl FnMut(usize, &mut [u8]) -> bool,
+        fine: impl Fn(usize) -> &'a [u8],
     ) -> Result<()> {
         let (n, d, k) = (self.plan.rows, self.plan.features, self.plan.outputs);
         if table.len() != d * super::SLOTS || n > MOST {
             return Err(StatError::InvalidParameter("a table of another shape"));
         }
         let shape = Shape::new(self.plan.depth);
-        let spans = n.div_ceil(SPAN);
-        let parts = spans.min(PARTS);
         let stride = self.plan.stride();
         let new = |words: usize| Mem::new(&self.dev, words);
+        let every = |words: usize| Parts::new(&self.dev, k, words);
         let mut to = new(2 * table.len())?;
         to.write(bytes_of(table.as_flattened()))?;
         let mut places = new(super::words(stride * d))?;
-        let mut column = Vec::new();
-        column
-            .try_reserve_exact(stride)
-            .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
-        column.resize(stride, 0u8);
         for f in 0..d {
-            if fine(f, &mut column[..n]) {
-                places.write_at(f * stride / 4, &column)?;
+            let own = fine(f);
+            if !(own.is_empty() || own.len() == n) {
+                return Err(StatError::InvalidParameter("a column of another length"));
             }
+            places.write_at(f * stride / 4, own)?;
         }
         self.slopes = Some(Slopes {
-            k: Kernels::kept(&self.dev, self.plan.depth)?,
+            k: Kernels::kept(&self.dev, self.plan.depth, self.plan.grad, k)?,
             shape,
-            spans,
-            groups: parts,
             table: to,
             fine: places,
-            paths: new(k * HEAP * PATH)?,
-            lines: new(k * HEAP * PATH)?,
-            parts: new(parts * shape.part())?,
-            sums: new(k * shape.all())?,
+            paths: every(shape.leaves * shape.way())?,
+            lines: every(shape.lines())?,
+            sums: every(shape.all())?,
+            turns: every(2)?,
             trees: vec![0.0; k * HEAP * NODE],
             grown: vec![[Grown::None; HEAP]; k],
             heard: vec![0.0; k * shape.all()],
-            said: vec![0.0; k * HEAP * PATH],
+            said: vec![0.0; k * shape.lines()],
         });
         Ok(())
     }
@@ -439,10 +516,10 @@ impl Forge {
             return Err(StatError::InvalidParameter("too many trees not taken"));
         }
         self.start()?;
-        for c in 0..k {
-            self.tree(c, Self::seed(seed, c), false)?;
-            self.done += 1;
-            self.add_up(s, c)?;
+        for (first, trees) in self.lots() {
+            self.grow(first, trees, seed, false)?;
+            self.done += trees;
+            self.add_up(s, first, trees)?;
         }
         self.done = 0;
         self.log.peek(&mut s.trees)?;
@@ -452,66 +529,59 @@ impl Forge {
                 return Ok(false);
             }
         }
-        s.sums.peek(&mut s.heard)?;
+        s.sums.mem.peek(&mut s.heard)?;
         s.said.fill(0.0);
         let shape = s.shape;
         for ((grown, ints), said) in (s.grown.iter().zip(s.heard.chunks_exact(shape.all())))
-            .zip(s.said.as_chunks_mut::<{ HEAP * PATH }>().0)
+            .zip(s.said.chunks_exact_mut(shape.lines()))
         {
-            fit(grown, &TreeSums { ints, shape }, &mut Said(said))?;
+            let mut said = Said { to: said, shape };
+            fit(grown, &TreeSums { ints, shape }, &mut said)?;
         }
-        s.lines.write(bytes_of(&s.said))?;
-        let (n, stride) = (int(self.plan.rows), int(self.plan.stride()));
-        for c in 0..k {
-            launch(
-                &*self.dev,
-                s.k.say,
-                int(s.spans).unsigned_abs(),
-                &[
-                    self.score.written_from()?,
-                    self.place.device()?,
-                    s.paths.device()?,
-                    s.lines.device()?,
-                    self.codes.device()?,
-                    s.fine.device()?,
-                    s.table.device()?,
-                ],
-                &[int(c), n, stride],
-                &self.errors,
-            )?;
-        }
+        s.lines.mem.write(bytes_of(&s.said))?;
+        let bufs = [
+            self.score.from(0)?,
+            s.turns.from(0)?,
+            self.place.from(0)?,
+            s.paths.from(0)?,
+            Part::all(&self.codes)?,
+            Part::all(&s.fine)?,
+            Part::all(&s.table)?,
+            s.lines.from(0)?,
+        ];
+        let (n, over) = (self.plan.rows, self.plan.rows.div_ceil(SPAN));
+        let params = [int(n), int(self.plan.stride())];
+        self.run(s.k.say, k, over, &bufs, &params)?;
         Ok(true)
     }
 
-    /// Adds up what the lines of output `c`'s last tree are fitted from.
-    fn add_up(&mut self, s: &mut Slopes, c: usize) -> Result<()> {
-        let (dev, err, out) = (&*self.dev, &self.errors, int(c));
-        let bufs = [s.paths.written_from()?, self.tree.device()?];
-        launch(dev, s.k.paths, 1, &bufs, &[out], err)?;
-        let (n, stride) = (int(self.plan.rows), int(self.plan.stride()));
-        let scale = self.scale.device()?;
-        launch(
-            dev,
-            s.k.sums,
-            int(s.groups).unsigned_abs(),
-            &[
-                s.parts.written(),
-                self.place.device()?,
-                s.paths.device()?,
-                self.codes.device()?,
-                s.fine.device()?,
-                s.table.device()?,
-                self.feats.device()?,
-                self.g.device()?,
-                self.h.device()?,
-                scale,
-            ],
-            &[out, n, stride, int(s.spans), int(s.groups)],
-            err,
-        )?;
-        let bufs = [s.sums.written_from()?, s.parts.device()?, scale];
-        let all = groups(s.shape.all());
-        launch(dev, s.k.fold, all, &bufs, &[out, int(s.groups)], err)
+    /// Adds up what the lines of some outputs' last trees are fitted from, which
+    /// have just grown together: from the `first` on.
+    fn add_up(&mut self, s: &mut Slopes, first: usize, trees: usize) -> Result<()> {
+        let (paths, sums, turns) = (
+            s.paths.from(first)?,
+            s.sums.from(first)?,
+            s.turns.from(first)?,
+        );
+        let scale = self.scale.from(0)?;
+        let bufs = [paths, sums, turns, self.tree.from(0)?, scale];
+        self.run(s.k.paths, trees, 1, &bufs, &[])?;
+        let bufs = [
+            sums,
+            turns,
+            self.place.from(first)?,
+            paths,
+            Part::all(&self.codes)?,
+            Part::all(&s.fine)?,
+            Part::all(&s.table)?,
+            Part::all(&self.feats)?,
+            self.g.from(first)?,
+            self.h.from(first)?,
+            scale,
+        ];
+        let (n, over) = (self.plan.rows, self.plan.rows.div_ceil(SPAN));
+        let params = [int(n), int(self.plan.stride())];
+        self.run(s.k.sums, trees, over, &bufs, &params)
     }
 }
 
@@ -525,7 +595,7 @@ impl Forge {
 mod tests {
     use super::super::super::tests::devices;
     use super::super::tests::{table, Table};
-    use super::super::{Grad, SLOTS};
+    use super::super::SLOTS;
     use super::*;
 
     /// What the codes stand for: features 0 and 4 have bins that count as one
@@ -578,11 +648,11 @@ mod tests {
                 }
         };
         let mut forge = t.forge(dev);
-        let put = |f: usize, out: &mut [u8]| {
-            out.copy_from_slice(&fine[f * n..(f + 1) * n]);
-            f % 4 != 0
+        let of = |f: usize| match f % 4 {
+            0 => &[],
+            _ => &fine[f * n..(f + 1) * n],
         };
-        forge.slope(&table, put).unwrap();
+        forge.slope(&table, of).unwrap();
         let mut score = vec![0.0f32; n * k];
         for round in 0..3 {
             let before = score.clone();
@@ -708,13 +778,49 @@ mod tests {
         }
     }
 
+    /// The trees of a round and what their lines are fitted from are the same
+    /// however many of them grow together.
+    #[test]
+    fn lines_do_not_care_which_trees_grow_together() {
+        for (name, dev) in devices() {
+            let t = table(9_001, Grad::Softmax, 5);
+            let (table, fine) = stands(&t);
+            let grow = |lot: usize| {
+                let mut forge = t.forge(dev);
+                forge.lot = lot;
+                forge
+                    .slope(&table, |f| &fine[f * 9_001..(f + 1) * 9_001])
+                    .unwrap();
+                let mut all = Vec::new();
+                for round in 0..2 {
+                    let told = forge.lined(round, |tree, sums, said| {
+                        for (p, node) in tree.iter().enumerate() {
+                            if let Grown::Leaf(v) = *node {
+                                let own = sums.leaf(p);
+                                let slopes = own.g.map(|g| -g / (own.all[0] + 1.0));
+                                said.set(p, f64::from(v), slopes.into_iter());
+                                all.push(format!("{p}: {v:?} {own:?}"));
+                            }
+                        }
+                        Ok(())
+                    });
+                    assert!(told.unwrap());
+                }
+                all
+            };
+            let alone = grow(1);
+            assert!(alone.len() > 20);
+            assert!(grow(4) == alone, "{name}");
+        }
+    }
+
     #[test]
     fn tables_of_another_shape_are_errors() {
         for (_, dev) in devices() {
             let t = table(5_000, Grad::Squared, 1);
             let mut forge = t.forge(dev);
             assert!(forge.lined(0, |_, _, _| Ok(())).is_err(), "no room yet");
-            assert!(forge.slope(&[[0.0; 2]; 7], |_, _| false).is_err());
+            assert!(forge.slope(&[[0.0; 2]; 7], |_| &[]).is_err());
         }
     }
 }

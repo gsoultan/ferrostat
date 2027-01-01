@@ -383,7 +383,7 @@ mod tests {
                 let all = pupils(&plan, &give(&mut net.clone()), lot, near);
                 all.into_iter().map(move |p| (taken, p))
             });
-            for (taken, (name, half, pupil)) in every {
+            for (taken, (name, digits, pupil)) in every {
                 let mut pupil = pupil.unwrap();
                 pupil.tell(&takes[..taken * batch]).unwrap();
                 for step in 0..taken {
@@ -394,24 +394,29 @@ mod tests {
                 take(&mut got, pupil.weights().unwrap()).unwrap();
                 assert_eq!(got.mix, want.mix);
                 // Turning a gradient makes most of its least directions, and so
-                // of how numbers are rounded, most of all to 16 bits. It also does
-                // of which one is the largest where two are as good as the same.
+                // of how numbers are rounded, most of all to 16 and to 8 bits. It also
+                // does of which one is the largest where two are as good as the same.
                 // The steps after the first build on that.
-                let most = match (half, taken) {
-                    (true, 1) => 0.06,
-                    (true, _) => 0.3,
-                    (false, 1) => 0.003,
-                    (false, _) => 0.02,
+                let most = match (digits, taken) {
+                    (4, 1) => 0.2,
+                    (4, _) => 0.4,
+                    (11, 1) => 0.06,
+                    (11, _) => 0.3,
+                    (_, 1) => 0.003,
+                    (_, _) => 0.02,
                 };
-                let few = if half { 0.02 } else { 5e-4 };
+                // The slopes by an offset or a bias all but cancel.
+                let (few, room) = match digits {
+                    4 => (0.15, 10.0),
+                    11 => (0.02, 2.5),
+                    _ => (5e-4, 1.0),
+                };
                 let mut worst = 0.0f64;
                 let mut near = |what: &str, a: &[f32], b: &[f32], room: f64| {
                     let off = off(a, b) / room;
                     assert!(off < most, "{name}, {size:?}, {taken}, {what}: {off}");
                     worst = worst.max(off);
                 };
-                // The slopes by an offset or a bias all but cancel.
-                let room = if half { 2.5 } else { 1.0 };
                 near("offsets", &got.offset, &want.offset, 2.0 * room);
                 near("head", &got.head, &want.head, 1.0);
                 for (a, b) in got.layers.iter().zip(&want.layers) {
@@ -703,6 +708,7 @@ mod tests {
             }
             some(&mut net.head, 1.0);
             net.settle().unwrap();
+            net.ready().unwrap();
             let fit = FittedConvClassifier {
                 net,
                 scale,
@@ -714,7 +720,7 @@ mod tests {
             };
             let mut want = vec![0.0; n * 7];
             fit.predict_proba_into(&x, &mut want).unwrap();
-            for (name, half, seer) in fit.away(&x, |plan, w, ways| seers(plan, w, ways, lot)) {
+            for (name, digits, seer) in fit.away(&x, |plan, w, ways| seers(plan, w, ways, lot)) {
                 let mut seer = seer.unwrap();
                 // The second time goes over what the first left.
                 for _ in 0..2 {
@@ -725,7 +731,7 @@ mod tests {
                         .iter_mut()
                         .for_each(|v| super::super::softmax(v));
                     let off = off(&got, &want);
-                    let most = if half { 1e-2 } else { 1e-5 };
+                    let most = if digits < 24 { 1e-2 } else { 1e-5 };
                     assert!(off < most, "{name}, {size:?}: {off}");
                 }
             }

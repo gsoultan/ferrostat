@@ -81,7 +81,7 @@ fn boosters(d: Device) {
         assert!((a - b).abs() < 0.03, "importance {a}, not {b}");
     }
 
-    // As it comes, the first trees have lines, and with `true` all have.
+    // As it comes and with `true`, trees have lines.
     for m in [
         GradientBoostingRegressor::new(40),
         GradientBoostingRegressor::new(40).linear_leaves(true),

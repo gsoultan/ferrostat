@@ -1310,6 +1310,12 @@ pub(crate) fn school_names() -> Vec<&'static str> {
     super::tests::devices().iter().map(|d| d.0).collect()
 }
 
+/// Whether the `i`th of them trains small networks on tensor cores.
+#[cfg(test)]
+pub(crate) fn tensor_cores(i: usize) -> bool {
+    super::tests::devices()[i].1.cores() > 0
+}
+
 /// The networks on the `i`th of them.
 #[cfg(test)]
 pub(crate) fn school(i: usize, plan: &Plan<'_>, start: &[Vec<f32>]) -> Result<Nets> {

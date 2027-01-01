@@ -214,7 +214,7 @@ impl Restore for FittedConvClassifier {
             }
             layers.push(Layer {
                 w: back(&filters, s.inp, s.out),
-                ww: Aligned::zeros(s.points().iter().sum())?,
+                ww: Aligned::zeros(0)?,
                 bias: read(&t, &format!("Bias{i}"), s.out)?,
                 mean: read(&t, &format!("Mean{i}"), s.out)?,
                 var,
@@ -228,6 +228,7 @@ impl Restore for FittedConvClassifier {
             plan,
         };
         net.settle()?;
+        net.ready()?;
         let (shift, by) = (read(&t, "Shift", c)?, read(&t, "Scale", c)?);
         Ok(Self {
             net,

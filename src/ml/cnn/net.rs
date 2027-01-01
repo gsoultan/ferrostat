@@ -16,7 +16,7 @@ use crate::error::{Result, StatError};
 use crate::linalg::{Matrix, SymmetricEigen};
 use crate::ml::dense::{exp, mul};
 use crate::ml::tree::simd::fused;
-use crate::ml::try_vec;
+use crate::ml::{par, try_vec};
 use crate::random::Rng;
 use crate::tensor::aligned::Aligned;
 use crate::tensor::gemm::{gemm, Mat};
@@ -102,14 +102,21 @@ impl Plan {
 }
 
 /// A convolution with its normalization.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(super) struct Layer {
-    /// `[tap, in, out]`, and as passes lay them out.
+    /// `[tap, in, out]`, and as passes lay them out once the network is
+    /// [`ready`](Net::ready).
     pub w: Vec<f32>,
     pub ww: Aligned,
     pub bias: Vec<f32>,
     pub mean: Vec<f32>,
     pub var: Vec<f32>,
+}
+
+impl PartialEq for Layer {
+    fn eq(&self, o: &Self) -> bool {
+        self.w == o.w && self.bias == o.bias && self.mean == o.mean && self.var == o.var
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -375,7 +382,7 @@ impl Net {
     pub fn new(
         plan: Plan,
         pictures: usize,
-        some: impl Fn(usize, &mut [f32]),
+        some: impl Fn(usize, &mut [f32]) + Sync,
         rng: &mut Rng,
     ) -> Result<Self> {
         let mix = filters(&plan, pictures, some)?;
@@ -397,7 +404,7 @@ impl Net {
             }
             layers.push(Layer {
                 w,
-                ww: Aligned::zeros(s.points().iter().sum())?,
+                ww: Aligned::zeros(0)?,
                 bias: try_vec(s.out, 0.0)?,
                 mean: try_vec(s.out, 0.0)?,
                 var: try_vec(s.out, 1.0)?,
@@ -408,34 +415,39 @@ impl Net {
         for h in &mut head {
             *h = ((2.0 * rng.next_f64() - 1.0) * 3f64.sqrt()) as f32;
         }
-        let mut net = Self {
+        Ok(Self {
             offset: try_vec(2 * plan.patch(), 0.0)?,
             plan,
             mix,
             layers,
             head,
-        };
-        net.ready();
-        Ok(net)
+        })
     }
 
-    /// Lays the weights out for answers alone.
+    /// From here on there are only answers to work out.
     pub fn settle(&mut self) -> Result<()> {
         for (l, s) in self.layers.iter_mut().zip(&mut self.plan.layers) {
             if s.way == Way::Tiles {
                 s.way = Way::Fine;
-                l.ww = Aligned::zeros(s.points().iter().sum())?;
+                // Both ways can be of one length, and each leaves other places 0.
+                l.ww = Aligned::zeros(0)?;
             }
         }
-        self.ready();
         Ok(())
     }
 
-    /// Lays the weights out as the passes need them.
-    pub fn ready(&mut self) {
+    /// Lays the weights out as the processor's passes need them.
+    pub fn ready(&mut self) -> Result<()> {
+        for (l, s) in self.layers.iter_mut().zip(&self.plan.layers) {
+            let len = s.points().iter().sum();
+            if l.ww.len() != len {
+                l.ww = Aligned::zeros(len)?;
+            }
+        }
         (self.layers.par_iter_mut())
             .zip(&self.plan.layers)
             .for_each(|(l, s)| transform(s, &l.w, &mut l.ww));
+        Ok(())
     }
 
     /// Writes what the first filters say of the picture in `work` as picture
@@ -634,30 +646,59 @@ impl Net {
 
 /// The filters of the patches of some pictures that make them independent of
 /// each other, and equally strong.
-fn filters(p: &Plan, pictures: usize, some: impl Fn(usize, &mut [f32])) -> Result<Vec<f32>> {
-    let n = p.patch();
-    let mut picture = try_vec(p.h * p.w * p.channels, 0.0f32)?;
-    let mut cov = Matrix::zeros(n, n);
-    let mut patch = try_vec(n, 0.0f64)?;
-    let mut count = 0.0;
-    for i in 0..pictures {
-        some(i, &mut picture);
-        for r in 0..p.h.saturating_sub(SIDE - 1).max(1) {
-            for k in 0..p.w.saturating_sub(SIDE - 1).max(1) {
-                for (j, to) in patch.chunks_exact_mut(p.channels).enumerate() {
-                    let (r, k) = ((r + j / SIDE).min(p.h - 1), (k + j % SIDE).min(p.w - 1));
-                    let from = &picture[(r * p.w + k) * p.channels..];
-                    to.iter_mut()
-                        .zip(from)
-                        .for_each(|(t, f)| *t = f64::from(*f));
-                }
-                for (row, a) in cov.as_mut_slice().chunks_exact_mut(n).zip(&patch) {
-                    row.iter_mut().zip(&patch).for_each(|(c, b)| *c += a * b);
-                }
-                count += 1.0;
-            }
-        }
+fn filters(p: &Plan, pictures: usize, some: impl Fn(usize, &mut [f32]) + Sync) -> Result<Vec<f32>> {
+    let (n, c) = (p.patch(), p.channels);
+    let [down, right] = [p.h, p.w].map(|n| n.saturating_sub(SIDE - 1).max(1));
+    let each = down * right;
+    // A picture, what each place of a patch is in all its patches, and the sums
+    // of the products of two places.
+    let len = [p.h * p.w * c, n * each, n * n];
+    let mut parts = try_vec(
+        par::block_count(pictures, len.iter().sum()),
+        (Vec::new(), Vec::new(), Vec::new()),
+    )?;
+    for (picture, places, sums) in &mut parts {
+        (*picture, *places) = (try_vec(len[0], 0.0f32)?, try_vec(len[1], 0.0f32)?);
+        *sums = try_vec(len[2], 0.0f64)?;
     }
+    par::blocks(
+        &mut parts,
+        pictures,
+        n * n * each / 8,
+        |own, (picture, places, sums)| {
+            for i in own {
+                some(i, picture);
+                for (j, place) in places.chunks_exact_mut(each).enumerate() {
+                    // The edge goes on beyond it.
+                    let (a, b) = (j / c / SIDE, j / c % SIDE);
+                    let (a, b) = (a.min(p.h - 1), b.min(p.w - 1));
+                    for (r, to) in place.chunks_exact_mut(right).enumerate() {
+                        let from = picture[((a + r) * p.w + b) * c + j % c..].iter();
+                        to.iter_mut()
+                            .zip(from.step_by(c))
+                            .for_each(|(t, f)| *t = *f);
+                    }
+                }
+                let all = places.chunks_exact(each);
+                for (a, sums) in all.clone().zip(sums.chunks_exact_mut(n)) {
+                    fused(
+                        #[inline(always)]
+                        |fma| {
+                            for (s, b) in sums.iter_mut().zip(all.clone()) {
+                                *s += product(fma, a, b);
+                            }
+                        },
+                    );
+                }
+            }
+        },
+    );
+    let mut cov = Matrix::zeros(n, n);
+    for (_, _, sums) in &parts {
+        let all = cov.as_mut_slice().iter_mut().zip(sums);
+        all.for_each(|(c, s)| *c += s);
+    }
+    let count = (pictures * each) as f64;
     cov.as_mut_slice().iter_mut().for_each(|c| *c /= count);
     let e = SymmetricEigen::new(&cov)?;
     let mut mix = try_vec(n * n, 0.0f32)?;
@@ -669,9 +710,24 @@ fn filters(p: &Plan, pictures: usize, some: impl Fn(usize, &mut [f32])) -> Resul
     Ok(mix)
 }
 
+/// The sum of the products of `a` and `b`.
+#[inline(always)]
+fn product(fma: bool, a: &[f32], b: &[f32]) -> f64 {
+    let ((a, a_), (b, b_)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    let mut sums = [0.0f32; 16];
+    for (a, b) in a.iter().zip(b) {
+        for (s, (a, b)) in sums.iter_mut().zip(a.iter().zip(b)) {
+            *s = mul(fma, *a, *b, *s);
+        }
+    }
+    let rest: f32 = a_.iter().zip(b_).map(|(a, b)| a * b).sum();
+    f64::from(sums.iter().sum::<f32>() + rest)
+}
+
 impl Trainer {
     /// For batches of `batch` pictures.
-    pub fn new(net: Net, batch: usize) -> Result<Self> {
+    pub fn new(mut net: Net, batch: usize) -> Result<Self> {
+        net.ready()?;
         let floats = |n: usize| try_vec(n, 0.0f32);
         let (offset, head) = (net.offset.len(), net.head.len());
         let pairs = || {
@@ -777,7 +833,7 @@ impl Trainer {
             add(sum, grads, |g| &g.offset);
             push(&mut net.offset, first, sum, rates.offset);
         }
-        net.ready();
+        net.ready()?;
         Ok(loss)
     }
 
@@ -970,7 +1026,7 @@ mod tests {
             *w = 0.1 * rng.standard_normal() as f32;
         }
         let loss = |t: &mut Trainer| -> f64 {
-            t.net.ready();
+            t.net.ready().unwrap();
             let lots = t.pass(goal, true, fill).unwrap();
             t.grads[..lots].iter().map(|g| g.loss).sum()
         };

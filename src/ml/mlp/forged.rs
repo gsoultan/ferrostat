@@ -192,7 +192,7 @@ impl Task<'_> {
 mod tests {
     use super::super::{lanes, Basis, Entry, Mutex, Nets as Every, Steps};
     use super::*;
-    use crate::engine::{school, school_names};
+    use crate::engine::{school, school_names, tensor_cores};
     use crate::linalg::Matrix;
     use std::sync::Arc;
 
@@ -204,115 +204,194 @@ mod tests {
         (gap / size.max(1e-30)).sqrt()
     }
 
-    /// Even values, a few, two, always one, and some far out with others close
-    /// together farther still, or only two.
-    fn table(n: usize, bends: bool, rng: &mut Rng) -> Matrix {
-        let x: Vec<f64> = (0..n)
-            .flat_map(|_| {
+    /// Even values, two, always one, a few, and some far out with others close
+    /// together farther still, or only two; and so on.
+    fn table(n: usize, columns: usize, bends: bool, rng: &mut Rng) -> Matrix {
+        let mut x: Vec<f64> = Vec::new();
+        for _ in 0..n {
+            let row = x.len();
+            while x.len() < row + columns {
                 let v = rng.standard_normal();
                 let two = [v, rng.standard_normal()].map(|v| f64::from(u8::from(v > 0.5)));
-                if bends {
-                    let far = if v > 1.0 { 1e6 + 1e-3 * v } else { v.exp() };
-                    [two[0], v, 3.0, (4.0 * rng.next_f64()).floor(), far]
-                } else {
-                    [two[0], two[1], 1.0, two[1], two[0]]
-                }
-            })
-            .collect();
-        Matrix::from_vec(n, 5, x).unwrap()
+                let far = if v > 1.0 { 1e6 + 1e-3 * v } else { v.exp() };
+                x.extend(match bends {
+                    true => [v, two[0], 3.0, (4.0 * rng.next_f64()).floor(), far],
+                    false => [two[1], two[0], 1.0, two[1], two[0]],
+                });
+            }
+            x.truncate(row + columns);
+        }
+        Matrix::from_vec(n, columns, x).unwrap()
     }
 
-    /// Every device learns what the CPU does: all goals, columns that bend and
-    /// not, layers of any width, few rows in the last batch.
+    /// What networks are to learn, and from how much.
+    struct Lesson<'a> {
+        /// A number, a count, or which of so many classes.
+        goal: usize,
+        many: usize,
+        columns: usize,
+        bends: bool,
+        hidden: &'a [usize],
+        /// The rows learned from, those held back and those of a step.
+        rows: [usize; 3],
+        /// The networks, and those of them whose columns bend.
+        nets: [usize; 2],
+    }
+
+    /// Checks that these devices learn what the CPU does.
+    fn learn(l: &Lesson<'_>, on: &[usize], rng: &mut Rng) {
+        let (goal, many, [fit, held, batch]) = (l.goal, l.many, l.rows);
+        let n = fit + held;
+        let x = table(n, l.columns, l.bends, rng);
+        let score = |i: usize| {
+            let by = [1.0, -1.0, 0.0, 0.5].into_iter().take(l.columns);
+            by.enumerate().map(|(c, by)| by * x[(i, c)]).sum::<f64>() as f32
+        };
+        let values: Vec<f32> = (0..n)
+            .map(|i| match goal {
+                0 => score(i),
+                _ => score(i).abs().floor(),
+            })
+            .collect();
+        let most = (many as f32 / 4.0).max(1.0);
+        let classes: Vec<usize> = (0..n)
+            .map(|i| ((score(i).abs() * most) as usize).min(many - 1))
+            .collect();
+        let bases = Basis::new(&x);
+        let mut xs = vec![0.0; n * l.columns];
+        bases[0].knots().place(x.as_slice(), &mut xs);
+        let mut widths = vec![l.columns];
+        widths.extend_from_slice(l.hidden);
+        widths.push(many);
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        rng.shuffle(&mut order);
+        let steps = Steps::new(2 * l.nets[0]);
+        let mut task = Task {
+            steps: &steps,
+            order: &order,
+            x: &x,
+            xs: &xs,
+            target: match goal {
+                0 => Target::Values(&values),
+                1 => Target::Counts(&values),
+                _ => Target::Classes(&classes),
+            },
+            bases: &bases,
+            bent: l.nets[1],
+            widths: &widths,
+            held,
+            batch,
+            epochs: 2,
+            rate: 0.015,
+            decay: 0.1,
+        };
+        let seeds: Vec<u64> = (4..).take(l.nets[0]).collect();
+        let own: Vec<Net> = (seeds.iter().enumerate())
+            .map(|(j, &s)| task.network(j, &mut Rng::seed_from_u64(s)).unwrap())
+            .collect();
+        // Devices ask for the rows as they take them.
+        task.xs = &[];
+        for &i in on {
+            // Numbers of 16 bits are off by more.
+            let most = if tensor_cores(i) { 5e-3 } else { 2e-3 };
+            let name = format!(
+                "{}, goal {goal}, {} columns, {:?}, {batch} rows",
+                school_names()[i],
+                l.columns,
+                l.hidden
+            );
+            let one = |plan: &NetPlan<'_>, start: &[Vec<f32>]| school(i, plan, start);
+            let (mut nets, said) = task.taught(one, &seeds, true).unwrap();
+            for (j, (a, b)) in nets.iter().zip(&own).enumerate() {
+                assert_eq!(a.kept, b.kept);
+                let off = off(&a.params, &b.params);
+                assert!(off < most, "{name}, network {j}: {off}");
+            }
+            let Some(said) = said else { continue };
+            // The CPU says the same of the rows held back.
+            for (j, net) in nets.iter_mut().enumerate() {
+                net.settle(task.basis(j), widths[1]).unwrap();
+                net.share = 1.0;
+            }
+            let mut nets = Every {
+                entry: Entry::Knots(Arc::clone(bases[0].knots())),
+                lanes: Mutex::new(lanes(&widths).unwrap()),
+                widths: widths.clone(),
+                each: nets,
+                epochs: 2,
+            };
+            let told = nets.told(&task, None).unwrap();
+            assert_eq!(said.len(), seeds.len() * held);
+            for (j, (told, said)) in told.iter().zip(said.chunks(held.max(1))).enumerate() {
+                let last = nets.each[j].kept == 2;
+                for (a, b) in told.iter().zip(said).filter(|_| last) {
+                    let off = (a - b).abs() / b.abs().max(1.0);
+                    assert!(off < most as f32, "{name}, network {j}: {a}, not {b}");
+                }
+            }
+        }
+    }
+
+    /// Every device learns what the CPU does: all goals, few columns and many,
+    /// that bend and not, layers of any width, few rows in the last batch.
     #[test]
     fn devices_learn_as_the_cpu_does() {
         let mut rng = Rng::seed_from_u64(3);
-        let (n, held) = (520, 70);
-        for (goal, bends, hidden) in [
-            (0, true, &[16, 24, 8][..]),
-            (1, true, &[80, 40]),
-            (1, true, &[32, 32]),
-            (2, true, &[64, 8]),
-            (2, true, &[40, 33, 32]),
-            (2, false, &[32]),
-            (0, true, &[64, 32, 48]),
-            (1, true, &[48, 64]),
-            (2, true, &[32, 32, 32, 32]),
+        let all: Vec<usize> = (0..school_names().len()).collect();
+        for (goal, many, columns, bends, hidden, batch) in [
+            (0, 1, 5, true, &[16, 24, 8][..], 140),
+            (1, 1, 5, true, &[80, 40], 140),
+            (1, 1, 5, true, &[32, 32], 140),
+            (2, 3, 5, true, &[64, 8], 140),
+            (2, 3, 5, true, &[40, 33, 32], 140),
+            (2, 3, 5, false, &[32], 140),
+            (0, 1, 5, true, &[64, 32, 48], 140),
+            (1, 1, 5, true, &[48, 64], 140),
+            (2, 3, 5, true, &[32, 32, 32, 32], 140),
+            (2, 20, 40, true, &[32, 48], 140),
+            (0, 1, 35, false, &[32, 32], 110),
         ] {
-            let x = table(n, bends, &mut rng);
-            let score = |i: usize| (x[(i, 1)] + 0.5 * x[(i, 3)] - x[(i, 0)]) as f32;
-            let values: Vec<f32> = (0..n)
-                .map(|i| match goal {
-                    0 => score(i),
-                    _ => score(i).abs().floor(),
-                })
-                .collect();
-            let classes: Vec<usize> = values.iter().map(|&v| (v as usize).min(2)).collect();
-            let bases = Basis::new(&x);
-            let mut xs = vec![0.0; n * 5];
-            bases[0].knots().place(x.as_slice(), &mut xs);
-            let mut widths = vec![5];
-            widths.extend_from_slice(hidden);
-            widths.push(if goal == 2 { 3 } else { 1 });
-            let mut order: Vec<u32> = (0..n as u32).collect();
-            rng.shuffle(&mut order);
-            let steps = Steps::new(6);
-            let mut task = Task {
-                steps: &steps,
-                order: &order,
-                x: &x,
-                xs: &xs,
-                target: match goal {
-                    0 => Target::Values(&values),
-                    1 => Target::Counts(&values),
-                    _ => Target::Classes(&classes),
-                },
-                bases: &bases,
-                bent: 2,
-                widths: &widths,
-                held,
-                batch: 140,
-                epochs: 2,
-                rate: 0.015,
-                decay: 0.1,
+            let lesson = Lesson {
+                goal,
+                many,
+                columns,
+                bends,
+                hidden,
+                rows: [450, 70, batch],
+                nets: [3, 2],
             };
-            let seeds = [4, 5, 6];
-            let own: Vec<Net> = (seeds.iter().enumerate())
-                .map(|(j, &s)| task.network(j, &mut Rng::seed_from_u64(s)).unwrap())
-                .collect();
-            // Devices ask for the rows as they take them.
-            task.xs = &[];
-            for (i, name) in school_names().into_iter().enumerate() {
-                let one = |plan: &NetPlan<'_>, start: &[Vec<f32>]| school(i, plan, start);
-                let (mut nets, said) = task.taught(one, &seeds, true).unwrap();
-                for (j, (a, b)) in nets.iter().zip(&own).enumerate() {
-                    assert_eq!(a.kept, b.kept);
-                    let off = off(&a.params, &b.params);
-                    assert!(off < 2e-3, "{name}, goal {goal}, network {j}: {off}");
-                }
-                let Some(said) = said else { continue };
-                // The CPU says the same of the rows held back.
-                for (j, net) in nets.iter_mut().enumerate() {
-                    net.settle(task.basis(j), widths[1]).unwrap();
-                    net.share = 1.0;
-                }
-                let mut nets = Every {
-                    entry: Entry::Knots(Arc::clone(bases[0].knots())),
-                    lanes: Mutex::new(lanes(&widths).unwrap()),
-                    widths: widths.clone(),
-                    each: nets,
-                    epochs: 2,
-                };
-                let told = nets.told(&task, None).unwrap();
-                assert_eq!(said.len(), 3 * held);
-                for (j, (told, said)) in told.iter().zip(said.chunks(held.max(1))).enumerate() {
-                    let last = nets.each[j].kept == 2;
-                    for (a, b) in told.iter().zip(said).filter(|_| last) {
-                        let off = (a - b).abs() / b.abs().max(1.0);
-                        assert!(off < 2e-3, "{name}, goal {goal}, network {j}: {a}, not {b}");
-                    }
-                }
-            }
+            learn(&lesson, &all, &mut rng);
+        }
+    }
+
+    /// So do tensor cores for the shapes that share their work out in other ways:
+    /// a single column, so many that a group has fewer waves, two classes and
+    /// as many as they take, a row a step, or one more than a group takes.
+    #[test]
+    fn tensor_cores_learn_any_shape() {
+        let mut rng = Rng::seed_from_u64(8);
+        let Some(on) = (0..school_names().len()).find(|&i| tensor_cores(i)) else {
+            return;
+        };
+        for (goal, many, columns, hidden, rows, nets) in [
+            (0, 1, 1, &[64, 64, 64, 64][..], [129, 9, 64], [2, 1]),
+            (2, 2, 7, &[32, 64], [131, 9, 65], [1, 1]),
+            (1, 1, 203, &[48, 32], [100, 7, 33], [2, 2]),
+            (0, 1, 700, &[32], [40, 5, 17], [2, 1]),
+            (2, 64, 17, &[64, 48], [385, 65, 128], [4, 3]),
+            (0, 1, 3, &[32, 48, 64], [6, 2, 1], [3, 0]),
+            (1, 1, 24, &[32, 32, 32, 32, 32], [300, 129, 150], [5, 3]),
+        ] {
+            let lesson = Lesson {
+                goal,
+                many,
+                columns,
+                bends: true,
+                hidden,
+                rows,
+                nets,
+            };
+            learn(&lesson, &[on], &mut rng);
         }
     }
 }

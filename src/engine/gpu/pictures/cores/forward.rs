@@ -10,7 +10,6 @@
 //! the first Gram matrix. So the steps work out their product, small matrices all
 //! of them, and the gradient itself takes part in the first product and the last.
 
-use super::super::super::cores::step;
 use super::super::super::dialect::{Dialect, Ty, GROUP};
 use super::super::super::text::{bits, bytes, int, Text};
 use super::super::super::{Driver, Mem};
@@ -36,12 +35,14 @@ const BLOCK: usize = ROWS * ROWS;
 /// before the odd ones. The first factor of a product, of 16 bits, lies as the
 /// waves need it, a pair of words for each thread and half of the columns. A matrix
 /// that is its own transpose can be the second one, too.
-const MORE: &str = "
-/// A layer: its blocks of channels, how many come out, and where it has its gradient,
-/// what moves it and the sums of the squares of that, weights, factors, small matrices
-/// and weights at the points.
+pub(in super::super) const MORE: &str = "
+/// A layer: its blocks of channels, how many come out, what its weights are multiplied
+/// by as factors, and where it has its gradient, what moves it and the sums of the
+/// squares of that, weights, factors of these products, small matrices, and the weights
+/// as those of its maps and of slopes.
 struct __align__(8) Side {
-	int in, out, real, none;
+	int in, out, real;
+	float by;
 	float *grad, *slow, *w, *squares;
 	uint *x, *mats;
 	ushort *ww, *wt;
@@ -366,60 +367,60 @@ const LAY: &str = "
 	}
 ";
 
-/// The kernels.
-pub(super) struct Kernels {
-    fold: u64,
+/// The kernels that move weights.
+pub(in super::super) struct Kernels {
     pull: u64,
     gram: u64,
     small: u64,
     shift: u64,
+}
+
+/// Those between weights and their gradients and the points.
+pub(super) struct Points {
+    fold: u64,
     lay: u64,
 }
 
-/// The kernels' sources in the order that [`Kernels::new`] has them in.
-fn sources(d: Dialect) -> [String; 6] {
-    use Ty::{F, I};
-    let make = |outs: &[Ty], ins: &[Ty], params: &[&str], body: &str| {
-        let t = Text {
-            outs,
-            ins,
-            params,
-            body,
-        };
-        super::super::source(d, "", &[step::HELP, HELP, MORE], &t)
+fn source(d: Dialect, outs: &[Ty], ins: &[Ty], params: &[&str], body: &str) -> String {
+    let t = Text {
+        outs,
+        ins,
+        params,
+        body,
     };
-    // These write only to what the table names.
-    let all = |params: &[&str], body: &str| make(&[], &[I], &[&["layers"], params].concat(), body);
-    [
-        make(&[F, F], &[F, F], &["in", "out", "add", "last"], FOLD),
-        all(&[], PULL),
-        all(&[], GRAM),
-        all(&["a", "b", "to", "x", "y", "by", "gram"], SMALL),
-        all(&["with", "x", "rate"], MOVE),
-        all(&[], LAY),
-    ]
+    super::super::source(d, "", &[HELP, MORE], &t)
+}
+
+/// The source of a kernel that only writes to what a table names.
+fn of_all(d: Dialect, params: &[&str], body: &str) -> String {
+    source(d, &[], &[Ty::I], &[&["layers"], params].concat(), body)
 }
 
 impl Kernels {
-    pub fn new(dev: &dyn Driver) -> Result<Self> {
-        let mut all = [0; 6];
-        for (k, text) in all.iter_mut().zip(sources(dev.dialect())) {
-            *k = dev.compile(&text)?;
-        }
-        let [fold, pull, gram, small, shift, lay] = all;
+    pub(in super::super) fn new(dev: &dyn Driver) -> Result<Self> {
+        let make = |params: &[&str], body| dev.compile(&of_all(dev.dialect(), params, body));
         Ok(Self {
-            fold,
-            pull,
-            gram,
-            small,
-            shift,
-            lay,
+            pull: make(&[], PULL)?,
+            gram: make(&[], GRAM)?,
+            small: make(&["a", "b", "to", "x", "y", "by", "gram"], SMALL)?,
+            shift: make(&["with", "x", "rate"], MOVE)?,
+        })
+    }
+}
+
+impl Points {
+    pub fn new(dev: &dyn Driver) -> Result<Self> {
+        let (d, two) = (dev.dialect(), [Ty::F; 2]);
+        let fold = source(d, &two, &two, &["in", "out", "add", "last"], FOLD);
+        Ok(Self {
+            fold: dev.compile(&fold)?,
+            lay: dev.compile(&of_all(d, &[], LAY))?,
         })
     }
 }
 
 /// A layer's blocks of channels that go in, and that come out.
-fn blocks(l: &Layer) -> [usize; 2] {
+pub(in super::super) fn blocks(l: &Layer) -> [usize; 2] {
     [l.inp / ROWS, l.out / ROWS]
 }
 
@@ -492,17 +493,22 @@ impl Forward {
     }
 
     /// The room for moving the weights of `layers`, or only for laying them out if
-    /// they never `learn`.
+    /// they never `learn`. Where products are not at the points, `scale` says what a
+    /// layer's weights are multiplied by as factors.
     pub(in super::super) fn new(
         dev: &Arc<dyn Driver>,
         layers: &[Side],
         learns: bool,
+        scale: Option<fn(&Side) -> f32>,
     ) -> Result<Self> {
         let own = |n: usize| if learns { n } else { 0 };
         let pairs = |s: &Side| s.at.inp * s.at.out;
         let small = |s: &Side| MATS * sides(&s.at)[1].pow(2) * BLOCK / 2;
         let all = |f: &dyn Fn(&Side) -> usize| own(layers.iter().map(f).sum());
-        let most = layers.iter().map(pairs).max().unwrap_or(0);
+        let most = match scale {
+            Some(_) => 0,
+            None => layers.iter().map(pairs).max().unwrap_or(0),
+        };
         let me = Self {
             points: Mem::new(dev, own(POINTS * most))?,
             factors: Mem::new(dev, all(&|s| TAPS * pairs(s)))?,
@@ -513,7 +519,8 @@ impl Forward {
         let [mut factors, mut mats] = [me.factors.device()?, me.mats.device()?];
         for s in layers {
             let [inp, out] = blocks(&s.at);
-            told.extend([inp, out, s.real[1], 0].map(int));
+            told.extend([inp, out, s.real[1]].map(int));
+            told.push(bits(scale.map_or(1.0, |f| f(s))));
             let grad = [&s.gw, &s.first, &s.w, &s.parts];
             for m in grad {
                 told.extend(words(m.device()?));
@@ -534,7 +541,7 @@ impl Forward {
 
 /// Launches a kernel for all layers, whose table is the first buffer and how many they
 /// are the first parameter.
-fn go(net: &Pupil, kernel: u64, groups: usize, params: &[i32]) -> Result<()> {
+pub(in super::super) fn go(net: &Pupil, kernel: u64, groups: usize, params: &[i32]) -> Result<()> {
     let Some(f) = &net.forth else {
         return Ok(());
     };
@@ -543,14 +550,14 @@ fn go(net: &Pupil, kernel: u64, groups: usize, params: &[i32]) -> Result<()> {
 }
 
 /// So many things of each layer together.
-fn all(net: &Pupil, each: impl Fn(&Layer) -> usize) -> usize {
+pub(in super::super) fn all(net: &Pupil, each: impl Fn(&Layer) -> usize) -> usize {
     net.layers.iter().map(|s| each(&s.at)).sum()
 }
 
 /// Adds the gradient at the points, which is in [`Forward::points`], to that by a
 /// layer's weights, or puts it there if it is not to `add`. After the `last` lot it
 /// also measures what will move the weights.
-pub(super) fn fold(net: &Pupil, k: &Kernels, s: &Side, add: bool, last: bool) -> Result<()> {
+pub(super) fn fold(net: &Pupil, k: &Points, s: &Side, add: bool, last: bool) -> Result<()> {
     let Some(f) = &net.forth else {
         return Ok(());
     };
@@ -569,12 +576,12 @@ pub(super) fn fold(net: &Pupil, k: &Kernels, s: &Side, add: bool, last: bool) ->
 }
 
 /// Lays all weights out at the points.
-pub(super) fn lay(net: &Pupil, k: &Kernels) -> Result<()> {
+pub(super) fn lay(net: &Pupil, k: &Points) -> Result<()> {
     go(net, k.lay, all(net, |l| blocks(l).iter().product()), &[])
 }
 
 /// Moves the weights of all layers by their gradients.
-pub(super) fn forward(net: &Pupil, k: &Kernels, rate: f32) -> Result<()> {
+pub(in super::super) fn forward(net: &Pupil, k: &Kernels, rate: f32) -> Result<()> {
     let taps = all(net, |l| TAPS * blocks(l).iter().product::<usize>());
     go(net, k.pull, taps.div_ceil(WAVES), &[])?;
     let cells = |l: &Layer| sides(l)[1].div_ceil(4) * sides(l)[1].div_ceil(2);
@@ -612,6 +619,5 @@ pub(super) fn forward(net: &Pupil, k: &Kernels, rate: f32) -> Result<()> {
         k.shift,
         all(net, cells).div_ceil(WAVES),
         &[1, bits(a * a * a), bits(rate)],
-    )?;
-    lay(net, k)
+    )
 }

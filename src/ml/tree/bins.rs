@@ -118,7 +118,8 @@ pub(crate) struct Bins {
     pub n: usize,
     pub d: usize,
     /// Bin codes, row-major: `codes[i * d + f]`, so one pass over a node's
-    /// rows reads each row's codes together.
+    /// rows reads each row's codes together. Empty until [`Bins::by_rows`] if they
+    /// were left out.
     pub codes: Vec<u8>,
     /// The same codes column-major, `cols[f * n + i]`, for partitions.
     pub cols: Vec<u8>,
@@ -141,13 +142,25 @@ impl Bins {
                 "bins must be between 2 and 256",
             ));
         }
-        Self::with_cuts(x, Self::cuts(x, None, max_bins, kinds)?, kinds.clone())
+        Self::with_cuts(
+            x,
+            Self::cuts(x, None, max_bins, kinds)?,
+            kinds.clone(),
+            true,
+        )
     }
 
-    /// [`Bins::new`], with the cuts where the targets `y` jump if they do.
-    pub fn for_targets(x: &Matrix, y: &[f64], max_bins: usize, kinds: &Kinds) -> Result<Self> {
+    /// [`Bins::new`], with the cuts where the targets `y` jump if they do, and the
+    /// codes by rows only if `rows`.
+    pub fn for_targets(
+        x: &Matrix,
+        y: &[f64],
+        max_bins: usize,
+        kinds: &Kinds,
+        rows: bool,
+    ) -> Result<Self> {
         let y = (y.len() == x.rows()).then_some(y);
-        Self::with_cuts(x, Self::cuts(x, y, max_bins, kinds)?, kinds.clone())
+        Self::with_cuts(x, Self::cuts(x, y, max_bins, kinds)?, kinds.clone(), rows)
     }
 
     /// Each feature's cuts for at most `max_bins` codes, from the rows of
@@ -165,32 +178,59 @@ impl Bins {
             ));
         }
         let (n, d) = x.shape();
+        if kinds.cats.len() != d || kinds.missing.len() != d {
+            return Err(StatError::InvalidParameter("a kind for every column"));
+        }
         let mut cuts: Vec<Vec<f64>> = Vec::new();
         cuts.try_reserve_exact(d)
             .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
         cuts.resize_with(d, Vec::new);
-        par::rows(&mut cuts, 1, n.min(CUT_SAMPLE) * 8, |first, block| {
-            for (j, c) in block.iter_mut().enumerate() {
-                let f = first + j;
-                *c = match kinds.cats.get(f) {
-                    Some(&k) if k > 0 => (0..k - 1).map(|c| f64::from(c) + 0.5).collect(),
-                    _ => {
-                        let miss = kinds.missing.get(f).copied().unwrap_or(false);
-                        let bins = max_bins - usize::from(miss);
-                        match y {
-                            Some(y) => target_cuts(x, y, f, bins),
-                            None => feature_cuts(x, f, bins),
-                        }
+        let take = n.min(CUT_SAMPLE);
+        let row = |k: usize| k * n / take.max(1);
+        let y: Option<Vec<f64>> = y.map(|y| (0..take).map(|k| y[row(k)]).collect());
+        // Some features together, as their values are next to each other.
+        let some = d.div_ceil(looma::current_num_threads()).clamp(1, 8);
+        let amount = |f: usize| kinds.cats[f] == 0;
+        let one = |(part, cuts): (usize, &mut [Vec<f64>])| {
+            let first = part * some;
+            let mut values: Vec<Vec<f64>> = (first..first + cuts.len())
+                .map(|f| Vec::with_capacity(if amount(f) { take } else { 0 }))
+                .collect();
+            for k in 0..take {
+                let row = &x.row(row(k))[first..];
+                for (f, (to, &v)) in (first..).zip(values.iter_mut().zip(row)) {
+                    if amount(f) {
+                        to.push(v);
                     }
+                }
+            }
+            let mut sorter = Sorter::default();
+            for (f, (cuts, values)) in (first..).zip(cuts.iter_mut().zip(&values)) {
+                *cuts = if amount(f) {
+                    let bins = max_bins - usize::from(kinds.missing[f]);
+                    let rows = sorter.sort(values, y.as_deref());
+                    if y.is_some() {
+                        target_cuts(rows, bins)
+                    } else {
+                        feature_cuts(rows, bins)
+                    }
+                } else {
+                    (1..kinds.cats[f]).map(|c| f64::from(c) - 0.5).collect()
                 };
             }
-        });
+        };
+        if take * d * 8 < par::MIN_PARALLEL_WORK {
+            cuts.chunks_mut(some).enumerate().for_each(one);
+        } else {
+            cuts.par_chunks_mut(some).enumerate().for_each(one);
+        }
         Ok(cuts)
     }
 
     /// Bins the columns of `x` at the given cuts (increasing, and at most
-    /// 255 codes a feature with the missing one).
-    pub fn with_cuts(x: &Matrix, cuts: Vec<Vec<f64>>, kinds: Kinds) -> Result<Self> {
+    /// 255 codes a feature with the missing one), with the codes by rows too
+    /// if `rows`.
+    pub fn with_cuts(x: &Matrix, cuts: Vec<Vec<f64>>, kinds: Kinds, rows: bool) -> Result<Self> {
         let (n, d) = x.shape();
         if cuts.len() != d
             || kinds.cats.len() != d
@@ -204,15 +244,13 @@ impl Bins {
         let len = n
             .checked_mul(d)
             .ok_or(StatError::InvalidParameter("allocation too large"))?;
-        let mut codes = try_vec(len, 0u8)?;
+        let mut codes = try_vec(if rows { len } else { 0 }, 0u8)?;
         let mut cols = try_vec(len, 0u8)?;
-        // Each feature's cuts in a table of one size, filled up with +∞.
-        let mut tables = try_vec(d, [f64::INFINITY; 256])?;
-        for (t, c) in tables.iter_mut().zip(&cuts) {
-            for (t, c) in t.iter_mut().zip(c) {
-                *t = *c;
-            }
-        }
+        let mut finders = Vec::new();
+        finders
+            .try_reserve_exact(d)
+            .map_err(|_| StatError::InvalidParameter("allocation too large"))?;
+        finders.extend(cuts.iter().map(|c| Finder::new(c)));
         // Some rows at a time: into their part of every column, then from
         // those parts, still in cache, into the rows.
         let unknown = AtomicBool::new(false);
@@ -221,25 +259,27 @@ impl Bins {
                 .chunks_mut(n.max(1))
                 .map(|c| c.chunks_mut(ROWS))
                 .collect();
+            let mut by_row = codes.chunks_mut(ROWS * d.max(1));
             let mut parts = Vec::with_capacity(n.div_ceil(ROWS));
-            for rows in codes.chunks_mut(ROWS * d.max(1)) {
+            for _ in 0..n.div_ceil(ROWS) {
                 let c: Vec<&mut [u8]> = by_col.iter_mut().filter_map(Iterator::next).collect();
-                parts.push((rows, c));
+                parts.push((by_row.next().unwrap_or_default(), c));
             }
             let one = |(b, (rows, cols)): (usize, &mut (&mut [u8], Vec<&mut [u8]>))| {
-                let data = &x.as_slice()[b * ROWS * d..][..rows.len()];
+                let data = &x.as_slice()[b * ROWS * d..n.min((b + 1) * ROWS) * d];
                 super::simd::wide(
                     #[inline(always)]
                     || {
                         for (f, col) in cols.iter_mut().enumerate() {
-                            let (table, miss) = (&tables[f], (cuts[f].len() as u8).wrapping_add(1));
+                            let (finder, miss) =
+                                (&finders[f], (cuts[f].len() as u8).wrapping_add(1));
                             let mut nan = false;
                             for (col, data) in col.chunks_mut(SIDE).zip(data.chunks(SIDE * d)) {
                                 let mut v = [0.0; SIDE];
                                 for (v, row) in v.iter_mut().zip(data.chunks_exact(d)) {
                                     *v = row[f];
                                 }
-                                let at = place(table, &v);
+                                let at = finder.place(&v);
                                 for ((c, v), at) in col.iter_mut().zip(&v).zip(&at) {
                                     *c = if v.is_nan() { miss } else { *at as u8 };
                                     nan |= v.is_nan();
@@ -283,6 +323,27 @@ impl Bins {
 }
 
 impl Bins {
+    /// Lays the codes out by rows too, if they aren't yet.
+    pub fn by_rows(&mut self) -> Result<()> {
+        if self.codes.len() == self.cols.len() {
+            return Ok(());
+        }
+        self.codes = try_vec(self.cols.len(), 0)?;
+        let (n, d, cols) = (self.n, self.d, &self.cols);
+        par::rows(&mut self.codes, ROWS * d, ROWS * d, |first, block| {
+            for (b, rows) in block.chunks_mut(ROWS * d).enumerate() {
+                let from = (first + b) * ROWS;
+                for f in 0..d {
+                    let col = &cols[f * n + from..(f + 1) * n];
+                    for (row, &c) in rows.chunks_exact_mut(d).zip(col) {
+                        row[f] = c;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// The codes of feature `f`, one per row.
     #[inline]
     pub fn column(&self, f: usize) -> &[u8] {
@@ -299,6 +360,76 @@ impl Bins {
 
 /// Values binned side by side.
 pub(super) const SIDE: usize = 32;
+
+/// Finds the bins of a feature's values: a value's cell, out of some of one width
+/// from the first cut to the last, leaves few cuts to compare it with.
+struct Finder {
+    /// The cuts, filled up with +∞.
+    cuts: [f64; 512],
+    /// How many cuts are in lower cells.
+    before: [u32; CELLS],
+    from: f64,
+    by: f64,
+    /// Halvings that the cell with the most cuts takes.
+    halvings: u32,
+}
+
+const CELLS: usize = 512;
+
+impl Finder {
+    fn new(cuts: &[f64]) -> Self {
+        let mut out = Self {
+            cuts: [f64::INFINITY; 512],
+            before: [0; CELLS],
+            from: cuts.first().copied().unwrap_or(0.0),
+            by: 0.0,
+            halvings: 0,
+        };
+        for (o, c) in out.cuts.iter_mut().zip(cuts) {
+            *o = *c;
+        }
+        let by = (CELLS - 1) as f64 / (cuts.last().copied().unwrap_or(0.0) - out.from);
+        if by.is_finite() {
+            out.by = by;
+        }
+        for &c in cuts {
+            out.before[out.cell(c)] += 1;
+        }
+        let most = out.before.iter().copied().max().unwrap_or(0);
+        out.halvings = u32::BITS - most.leading_zeros();
+        let mut all = 0;
+        for c in &mut out.before {
+            all += std::mem::replace(c, all);
+        }
+        out
+    }
+
+    /// The cell of `v`, never lower than that of a lower value.
+    #[inline(always)]
+    fn cell(&self, v: f64) -> usize {
+        // Added to 2^52, a number has its whole part in the lowest bits.
+        const WHOLE: f64 = (1u64 << 52) as f64;
+        let at = ((v - self.from) * self.by).max(0.0).min((CELLS - 1) as f64);
+        (at + WHOLE).to_bits() as usize % CELLS
+    }
+
+    /// For each value the number of cuts below it.
+    #[inline(always)]
+    fn place(&self, v: &[f64; SIDE]) -> [u32; SIDE] {
+        let mut at = [0u32; SIDE];
+        for (at, v) in at.iter_mut().zip(v) {
+            *at = self.before[self.cell(*v)];
+        }
+        for half in (0..self.halvings).rev().map(|h| 1u32 << h) {
+            for (at, v) in at.iter_mut().zip(v) {
+                let next = *at + half;
+                let below = self.cuts[(next as usize - 1) % 512] < *v;
+                *at = if below { next } else { *at };
+            }
+        }
+        at
+    }
+}
 
 /// The bins of some values: for each the number of cuts below it, in a table
 /// filled up with +∞, by eight halvings without a branch to guess, each of
@@ -317,23 +448,75 @@ pub(super) fn place(cuts: &[f64; 256], v: &[f64; SIDE]) -> [u32; SIDE] {
     at
 }
 
-/// Cut points for one feature: midpoints between consecutive distinct
-/// values when there are few enough, [`cut_places`] otherwise.
-fn feature_cuts(x: &Matrix, f: usize, max_bins: usize) -> Vec<f64> {
-    let n = x.rows();
-    let take = n.min(CUT_SAMPLE);
-    let mut sample: Vec<f64> = Vec::with_capacity(take);
-    if take == n {
-        sample.extend((0..n).map(|i| x[(i, f)]).filter(|v| !v.is_nan()));
-    } else {
-        // Evenly spaced rows: deterministic and covers the whole table.
-        sample.extend(
-            (0..take)
-                .map(|k| x[(k * n / take, f)])
-                .filter(|v| !v.is_nan()),
-        );
+/// Sorts values by their digits.
+#[derive(Default)]
+struct Sorter {
+    /// Where among all a value is, and its place before.
+    order: Vec<(u32, u32)>,
+    spare: Vec<(u32, u32)>,
+    rows: Vec<(f64, f64)>,
+}
+
+impl Sorter {
+    /// The values that are not missing in order, each with what is next to it in
+    /// `y`.
+    ///
+    /// The range of the values is cut into four million steps, so few that are not
+    /// equal share one. Those are compared; the rest two passes over the
+    /// steps' digits put in order.
+    fn sort(&mut self, values: &[f64], y: Option<&[f64]>) -> &[(f64, f64)] {
+        const BITS: u32 = 11;
+        const ALL: usize = 1 << BITS;
+        let (lo, hi) = (values.iter()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, &v| {
+            (a.0.min(v), a.1.max(v))
+        });
+        let last = (ALL * ALL - 1) as f64;
+        let by = last / (hi - lo);
+        let mut counts = [[0u32; ALL]; 2];
+        self.order.clear();
+        for (i, &v) in values.iter().enumerate() {
+            if !v.is_nan() {
+                // Never lower for a higher value, whatever `by` is.
+                let step = ((v - lo) * by).min(last) as u32;
+                counts[0][step as usize % ALL] += 1;
+                counts[1][(step >> BITS) as usize % ALL] += 1;
+                self.order.push((step, i as u32));
+            }
+        }
+        self.spare.clear();
+        self.spare.resize(self.order.len(), (0, 0));
+        for (counts, shift) in counts.iter_mut().zip([0, BITS]) {
+            let mut before = 0;
+            for c in counts.iter_mut() {
+                before += std::mem::replace(c, before);
+            }
+            for &(step, i) in &self.order {
+                let to = &mut counts[(step >> shift) as usize % ALL];
+                self.spare[*to as usize] = (step, i);
+                *to += 1;
+            }
+            std::mem::swap(&mut self.order, &mut self.spare);
+        }
+        self.rows.clear();
+        let of = |&(_, i): &(u32, u32)| (values[i as usize], y.map_or(0.0, |y| y[i as usize]));
+        self.rows.extend(self.order.iter().map(of));
+        let mut from = 0;
+        for same in self.order.chunk_by(|a, b| a.0 == b.0) {
+            let rows = &mut self.rows[from..from + same.len()];
+            if rows.windows(2).any(|w| w[0].0 > w[1].0) {
+                rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+            from += same.len();
+        }
+        &self.rows
     }
-    sample.sort_unstable_by(f64::total_cmp);
+}
+
+/// Cut points for one feature, whose values come in order: midpoints
+/// between consecutive distinct values when there are few enough,
+/// [`cut_places`] otherwise.
+fn feature_cuts(rows: &[(f64, f64)], max_bins: usize) -> Vec<f64> {
+    let mut sample: Vec<f64> = rows.iter().map(|r| r.0).collect();
     sample.dedup_by(|a, b| *a == *b);
     let distinct = sample.len();
     let mut cuts = Vec::new();
@@ -377,23 +560,13 @@ pub(super) fn cuts_of(sorted: &mut [f64], most: usize) -> [f64; 256] {
 }
 
 /// [`feature_cuts`], each cut moved to where the targets `y` jump.
-fn target_cuts(x: &Matrix, y: &[f64], f: usize, max_bins: usize) -> Vec<f64> {
-    let n = x.rows();
-    let take = n.min(CUT_SAMPLE);
-    let mut rows: Vec<(f64, f64)> = Vec::with_capacity(take);
-    rows.extend(
-        (0..take)
-            .map(|k| k * n / take)
-            .map(|i| (x[(i, f)], y[i]))
-            .filter(|(v, _)| !v.is_nan()),
-    );
-    rows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+fn target_cuts(rows: &[(f64, f64)], max_bins: usize) -> Vec<f64> {
     // The distinct values, and the targets' sums up to and with each.
     let mut values: Vec<f64> = Vec::with_capacity(rows.len());
     let mut sums: Vec<Sum> = Vec::with_capacity(rows.len() + 1);
     let mut sum = Sum::default();
     sums.push(sum);
-    for &(v, y) in &rows {
+    for &(v, y) in rows {
         if values.last().is_some_and(|last| *last == v) {
             sums.pop();
         } else {
@@ -539,7 +712,7 @@ pub(crate) fn midpoint(a: f64, b: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cut_places, Bins, Kinds};
+    use super::{cut_places, Bins, Finder, Kinds, Sorter, SIDE};
     use crate::linalg::Matrix;
     use crate::random::Rng;
 
@@ -549,6 +722,67 @@ mod tests {
         assert!(p.windows(2).all(|w| w[0] <= w[1]));
         assert!(p.iter().all(|&p| p < v.len()));
         p
+    }
+
+    /// Values that are even, in a heap, far apart, whole, or all the same.
+    fn kinds_of_values(n: usize) -> Vec<Vec<f64>> {
+        let mut rng = Rng::seed_from_u64(5);
+        let mut draw = |f: fn(f64) -> f64| {
+            (0..n)
+                .map(|_| f(rng.normal(0.0, 1.0).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        vec![
+            draw(|z| z),
+            draw(|z| (4.0 * z).exp()),
+            draw(|z| (300.0 * z).exp()),
+            draw(|z| (3.0 * z).round()),
+            draw(|z| if z > 2.0 { 1e300 } else { z * 1e-9 }),
+            draw(|z| if z > 0.0 { f64::MAX } else { -f64::MAX }),
+            draw(|z| if z > 0.0 { 0.0 } else { -0.0 }),
+            draw(|_| 7.0),
+            draw(|z| if z > 1.0 { f64::NAN } else { z }),
+            draw(|_| f64::NAN),
+        ]
+    }
+
+    #[test]
+    fn digits_sort_as_comparing_does() {
+        let mut sorter = Sorter::default();
+        for n in [0, 1, 2, 300, 20_000] {
+            for v in kinds_of_values(n) {
+                let y: Vec<f64> = (0..n).map(|i| i as f64).collect();
+                let mut want: Vec<(f64, f64)> = (v.iter().copied().zip(y.iter().copied()))
+                    .filter(|r| !r.0.is_nan())
+                    .collect();
+                want.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let mut got = sorter.sort(&v, Some(&y)).to_vec();
+                assert!(got.windows(2).all(|w| w[0].0 <= w[1].0));
+                got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                assert_eq!(got, want);
+            }
+        }
+    }
+
+    #[test]
+    fn finders_count_the_cuts_below() {
+        for mut cuts in kinds_of_values(255) {
+            cuts.retain(|v| !v.is_nan());
+            cuts.sort_by(f64::total_cmp);
+            cuts.dedup();
+            let finder = Finder::new(&cuts);
+            let near = |c: &f64| [c.next_down(), *c, c.next_up(), c * 0.5, -c];
+            let mut v: Vec<f64> = cuts.iter().flat_map(near).collect();
+            v.extend([0.0, -1e308, 1e308, f64::MAX, -f64::MAX]);
+            for v in v.chunks(SIDE) {
+                let mut side = [0.0; SIDE];
+                side[..v.len()].copy_from_slice(v);
+                for (at, v) in finder.place(&side).iter().zip(side) {
+                    let below = cuts.iter().filter(|c| **c < v).count();
+                    assert_eq!(*at as usize, below, "{v}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -638,10 +872,10 @@ mod tests {
             for by in [0.0, 1.0, 1e3, 1e160, f64::MAX] {
                 let (x, y) = jumping(n, 0.1, by, round);
                 for bins in [2, 3, 50, 256] {
-                    let b = Bins::for_targets(&x, &y, bins, &kinds).unwrap();
+                    let b = Bins::for_targets(&x, &y, bins, &kinds, true).unwrap();
                     assert!(b.cuts[0].len() < bins);
                     let y = vec![by; n];
-                    Bins::for_targets(&x, &y, bins, &kinds).unwrap();
+                    Bins::for_targets(&x, &y, bins, &kinds, true).unwrap();
                 }
             }
         }

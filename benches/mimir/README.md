@@ -88,22 +88,22 @@ same three draws and cores: the fastest training of the three, and the mean of
 the errors times 1000. YDF is TensorFlow's library for forests, and PyTorch has
 none.
 
-| table | ferrostat | ferrostat, `linear_leaves` | XGBoost | LightGBM | LightGBM, linear | mimir | YDF |
+| table | ferrostat | ferrostat, no lines | XGBoost | LightGBM | LightGBM, linear | mimir | YDF |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| friedman | 1.6 s, 26.5 | 2.0 s, **21.6** | 3.1 s, 70.9 | 3.5 s, 70.6 | 4.0 s, 77.9 | 4.4 s, 71.8 | 26.5 s, 73.4 |
-| additive | 1.1 s, 1.54 | 1.8 s, **1.51** | 3.1 s, 9.88 | 2.8 s, 9.98 | 4.1 s, 5.35 | 4.4 s, 9.97 | 23.6 s, 9.99 |
-| interaction | 1.5 s, 4.66 | 2.1 s, **3.99** | 3.2 s, 44 | 3.3 s, 38.8 | 4.7 s, 93.8 | 4.3 s, 35.7 | 24.1 s, 32.9 |
-| steps | 1.2 s, **4.27** | 1.8 s, 4.28 | 2.9 s, 25 | 2.6 s, 22.8 | 3.7 s, 32.6 | 3.5 s, 19.3 | 24.7 s, 32.8 |
-| heavy_noise | 1.3 s, 14.1 | 1.8 s, **13.6** | 3.3 s, 61.6 | 2.7 s, 58.5 | 3.8 s, 438 | 4.1 s, 57.2 | 26.3 s, 59.1 |
-| counts | 1.3 s, **1.04** | 2.0 s, **1.04** | 3.2 s, 6.88 | 4.3 s, 16.6 | 4.5 s, 8.15 | 5.7 s, 17.8 | 26.4 s, 9.3 |
-| two_classes | 1.2 s, 0.258 | 1.9 s, **0.209** | 3.3 s, 2.78 | 3.4 s, 2.24 | 4.9 s, 1.89 | 4.1 s, 1.93 | 25.7 s, 2.88 |
-| rare_class | 1.1 s, 0.0463 | 1.7 s, **0.0427** | 3.0 s, 0.112 | 2.8 s, 0.128 | 4.1 s, 0.152 | 3.4 s, 0.12 | 23.0 s, 0.0993 |
-| three_classes | 3.0 s, 0.262 | 5.2 s, **0.248** | 8.7 s, 1.46 | 8.7 s, 1.57 | 11.3 s, 1.04 | 6.0 s, 1.08 | 71.1 s, 1.08 |
+| friedman | 2.4 s, **22.9** | 2.3 s, 57.6 | 3.1 s, 70.9 | 3.5 s, 70.6 | 4.0 s, 77.9 | 4.4 s, 71.8 | 26.5 s, 73.4 |
+| additive | 1.9 s, **1.46** | 1.9 s, 8.19 | 3.1 s, 9.88 | 2.8 s, 9.98 | 4.1 s, 5.35 | 4.4 s, 9.97 | 23.6 s, 9.99 |
+| interaction | 2.5 s, **3.72** | 2.3 s, 15.2 | 3.2 s, 44 | 3.3 s, 38.8 | 4.7 s, 93.8 | 4.3 s, 35.7 | 24.1 s, 32.9 |
+| steps | 2.1 s, **4.25** | 1.8 s, 4.68 | 2.9 s, 25 | 2.6 s, 22.8 | 3.7 s, 32.6 | 3.5 s, 19.3 | 24.7 s, 32.8 |
+| heavy_noise | 2.2 s, **12.8** | 2.0 s, 39.4 | 3.3 s, 61.6 | 2.7 s, 58.5 | 3.8 s, 438 | 4.1 s, 57.2 | 26.3 s, 59.1 |
+| counts | 2.1 s, **1.06** | 1.3 s, 4.31 | 3.2 s, 6.88 | 4.3 s, 16.6 | 4.5 s, 8.15 | 5.7 s, 17.8 | 26.4 s, 9.3 |
+| two_classes | 2.2 s, **0.214** | 1.2 s, 0.451 | 3.3 s, 2.78 | 3.4 s, 2.24 | 4.9 s, 1.89 | 4.1 s, 1.93 | 25.7 s, 2.88 |
+| rare_class | 1.9 s, **0.0443** | 1.3 s, 0.0581 | 3.0 s, 0.112 | 2.8 s, 0.128 | 4.1 s, 0.152 | 3.4 s, 0.12 | 23.0 s, 0.0993 |
+| three_classes | 6.1 s, **0.264** | 3.2 s, 0.494 | 8.7 s, 1.46 | 8.7 s, 1.57 | 11.3 s, 1.04 | 6.0 s, 1.08 | 71.1 s, 1.08 |
 
-As it comes, ferrostat gives lines to the leaves of its first 20 or 30 trees;
-`linear_leaves` gives them to all. It is the fastest on every table as it comes
-and errs less than all other libraries on every one, with or without
-`linear_leaves`. The look at pairs of features and the lines were made with
+As it comes, ferrostat gives lines to the leaves of all trees for tables of more
+than 50,000 rows, and `linear_leaves(false)` gives them to none. It errs less than
+all other libraries on every table, and is the fastest on all but three_classes,
+where mimir takes as long. The look at pairs of features and the lines were made with
 tables like these, which are smooth but for steps; targets of other kinds gain
 less.
 
@@ -123,15 +123,15 @@ nothing else running.
 
 | | ferrostat | CatBoost | XGBoost | LightGBM |
 | :--- | ---: | ---: | ---: | ---: |
-| amounts, 36 tables | **0.976** | 1 | 1.023 | 1.018 |
-| classes, 23 tables | **0.978** | 1 | 1.003 | 0.988 |
-| best on | **27** | 18 | 3 | 11 |
-| seconds | 81 | 634 | 41 | **37** |
-| processor seconds | 265 | 1284 | 160 | **143** |
+| amounts, 36 tables | **0.973** | 1 | 1.023 | 1.018 |
+| classes, 23 tables | **0.968** | 1 | 1.003 | 0.988 |
+| best on | **32** | 16 | 2 | 9 |
+| seconds | 99 | 634 | 41 | **37** |
+| processor seconds | 305 | 1284 | 160 | **143** |
 
 XGBoost's log loss is not a number on one table of classes, which its mean leaves
-out. ferrostat errs less than CatBoost on 35 tables, than XGBoost on 54 and than
-LightGBM on 41, so it's the best guess but not the best everywhere. It takes
+out. ferrostat errs less than CatBoost on 38 tables, than XGBoost on 52 and than
+LightGBM on 45, so it's the best guess but not the best everywhere. It takes
 longer than XGBoost and LightGBM here, for the small models with which it chooses
 its kind of trees, and its lines. The numbers that this choice goes by were set
 on these tables: expect a little less on others.
@@ -229,6 +229,70 @@ So training is 1.6 to 2.5 times as fast as PyTorch's and answering 1.3 to 1.6
 times, in a fifth to a quarter of the memory. On MNIST PyTorch is right about
 three more pictures of 10,000, which seeds differ by.
 
+### On an NVIDIA GPU
+
+`gpu_app.py` trains on an L4 of [Modal](https://modal.com), next to four cores of a
+processor: the same boosted trees and networks as above, on one draw of the tables of
+1,000,000 rows, each library on the GPU. Below are the fastest training of five, from
+the table in the processor's memory to the model there, and the error times 1000. A
+program's first fit takes longer and is left out: ferrostat compiles its kernels then,
+in about 2 s. The libraries are XGBoost 3.5, CatBoost 1.2.10, PyTorch 2.16 and
+TensorFlow 2.22.
+
+Boosted trees:
+
+| table | ferrostat | XGBoost | CatBoost |
+| :--- | ---: | ---: | ---: |
+| friedman | **0.16 s**, **20.3** | 1.59 s, 70.8 | 1.27 s, 56.6 |
+| additive | **0.18 s**, **1.35** | 1.59 s, 10.1 | 1.23 s, 8.33 |
+| interaction | **0.19 s**, **3.34** | 1.57 s, 49.7 | 1.23 s, 205 |
+| steps | **0.18 s**, **4.12** | 1.60 s, 23.5 | 1.22 s, 27.6 |
+| heavy_noise | **0.18 s**, **9.9** | 1.65 s, 65.2 | 1.22 s, 52.1 |
+| counts | **0.17 s**, **0.865** | 1.62 s, 9.19 | 1.26 s, 5.65 |
+| two_classes | **0.16 s**, **0.209** | 1.63 s, 1.94 | 1.26 s, 0.508 |
+| rare_class | **0.16 s**, 0.039 | 1.58 s, 0.107 | 1.30 s, **0.037** |
+| three_classes | **0.31 s**, **0.236** | 2.10 s, 1.29 | 1.50 s, 1.29 |
+
+Networks:
+
+| table | ferrostat | PyTorch | PyTorch, Muon | TensorFlow |
+| :--- | ---: | ---: | ---: | ---: |
+| friedman | **0.20 s**, **0.978** | 7.88 s, 3.06 | 8.41 s, 1.41 | 5.13 s, 2.8 |
+| additive | **0.19 s**, **0.53** | 7.84 s, 1.37 | 8.38 s, 0.848 | 4.92 s, 1.2 |
+| interaction | **0.20 s**, **4.5** | 7.84 s, 8.4 | 8.33 s, 7.49 | 5.14 s, 8.16 |
+| steps | **0.20 s**, **50.3** | 7.90 s, 134 | 8.28 s, 122 | 5.42 s, 125 |
+| heavy_noise | **0.20 s**, 2.91 | 7.85 s, 4.48 | 8.19 s, **2.72** | 5.30 s, 3.36 |
+| counts | **0.21 s**, 1.04 | 8.34 s, 1.42 | 8.48 s, **0.952** | 5.22 s, 0.971 |
+| two_classes | **0.21 s**, **0.057** | 8.37 s, 0.16 | 8.56 s, 0.087 | 5.23 s, 0.129 |
+| rare_class | **0.21 s**, 0.018 | 8.28 s, 0.027 | 8.60 s, 0.027 | 5.11 s, **0.017** |
+| three_classes | **0.21 s**, **0.068** | 8.49 s, 0.158 | 8.10 s, 0.118 | 10.89 s, 7.91 |
+
+ferrostat's trees train 5 to 10 times as fast as the others', and its networks 24 to 50
+times. CatBoost errs a little less on rare_class, and so do Muon and TensorFlow with
+networks where they are bold.
+
+Over the nine tables, a training takes this much (`watch.py`; the joules of fits this
+short are rough, and CatBoost keeps most of the GPU's memory for itself unless told
+otherwise):
+
+| | ferrostat, trees | XGBoost | CatBoost | ferrostat, networks | PyTorch | PyTorch, Muon | TensorFlow |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| processor seconds | 0.8 to 1.3 | 4.8 to 5.4 | 4.5 to 5.7 | 0.3 to 0.6 | 7.1 to 7.6 | 7.6 to 8.2 | 7.4 to 23.4 |
+| the GPU's joules | 2 to 9 | 13 to 39 | 24 to 40 | 6 to 9 | 88 to 99 | 108 to 116 | 80 to 133 |
+| MiB of the GPU's memory | 271 to 327 | 387 to 429 | 21,491 | 320 | 397 to 595 | 403 to 601 | 717 to 2,255 |
+
+Networks for pictures, as under [Pictures](#pictures): the share of CIFAR-10's pictures
+held back that they get right, the seconds to train, the processor seconds, the seconds
+to answer for 10,000 pictures, and the GPU's memory. ferrostat's are the means over 12
+seeds and PyTorch's over 3, with numbers of 16 bits, its fastest.
+
+| pictures, network | ferrostat | PyTorch |
+| :--- | ---: | ---: |
+| CIFAR-10, large | **94.18%**, 5.6 s, 0.8, 0.41 s, 1.2 GB | 94.04%, 15.2 s, 15, 1.08 s, 6.1 GB |
+| CIFAR-10, small | **91.20%**, 1.5 s, 0.8, 0.16 s, 1.2 GB | 90.92%, 8.5 s, 8.3, 0.72 s, 6.1 GB |
+
+With 11 passes in place of 8, ferrostat's large network gets 94.51% right, in 7.6 s.
+
 ### Classic classifiers
 
 `cargo run --release --example classify -- DIR`, `python classify.py DIR` and
@@ -272,24 +336,23 @@ others).
 | rare_class | 26.4, 115, 0.14 | 160.2, 202, 0.58 | 109.8, 209, 0.64 | 125.5, 300, 0.57 | 241.9, 235, 0.67 |
 | three_classes | 26.9, 115, 0.22 | 138.1, 202, 0.73 | 102.5, 213, 0.61 | 116.5, 299, 0.54 | 209.9, 236, 0.46 |
 
-| boosted trees | ferrostat | ferrostat, `linear_leaves` | XGBoost | LightGBM | LightGBM, linear | mimir | YDF |
+| boosted trees | ferrostat | ferrostat, no lines | XGBoost | LightGBM | LightGBM, linear | mimir | YDF |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| friedman | 5.4, 127, 0.12 | 7.1, 127, 0.20 | 12.4, 107, 0.18 | 13.2, 90, 0.66 | 19.6, 185, 0.77 | 13.0, 80, 0.15 | 50.0, 76, 0.20 |
-| additive | 4.0, 129, 0.11 | 6.5, 129, 0.21 | 11.4, 107, 0.14 | 11.0, 90, 0.64 | 16.0, 166, 0.74 | 12.1, 81, 0.14 | 44.2, 77, 0.19 |
-| interaction | 5.4, 127, 0.12 | 7.6, 127, 0.21 | 11.3, 107, 0.12 | 11.2, 103, 0.59 | 15.2, 166, 0.66 | 12.8, 80, 0.15 | 41.5, 77, 0.18 |
-| steps | 4.5, 126, 0.11 | 6.5, 126, 0.20 | 11.4, 107, 0.12 | 10.3, 89, 0.45 | 14.8, 185, 0.48 | 11.3, 81, 0.15 | 43.6, 77, 0.18 |
-| heavy_noise | 4.6, 121, 0.12 | 6.6, 121, 0.19 | 11.3, 107, 0.13 | 12.6, 90, 0.65 | 15.8, 166, 0.65 | 10.8, 81, 0.14 | 40.6, 76, 0.18 |
-| counts | 4.9, 116, 0.12 | 7.3, 117, 0.21 | 11.5, 107, 0.12 | 13.2, 89, 0.51 | 16.9, 166, 0.58 | 17.2, 80, 0.14 | 39.7, 77, 0.18 |
-| two_classes | 4.2, 124, 0.12 | 7.0, 124, 0.24 | 12.2, 107, 0.12 | 11.4, 99, 0.59 | 16.4, 166, 0.68 | 12.4, 77, 0.16 | 43.1, 88, 0.19 |
-| rare_class | 3.9, 124, 0.11 | 6.4, 124, 0.20 | 11.4, 111, 0.13 | 10.2, 103, 0.55 | 15.0, 166, 0.65 | 10.7, 80, 0.14 | 40.5, 88, 0.17 |
-| three_classes | 11.1, 166, 0.35 | 19.7, 165, 0.67 | 33.3, 154, 0.33 | 33.4, 139, 1.83 | 46.9, 235, 2.25 | 18.4, 98, 0.16 | 120.8, 109, 1.85 |
+| friedman | 7.9, 132, 0.20 | 8.1, 121, 0.09 | 12.4, 107, 0.18 | 13.2, 90, 0.66 | 19.6, 185, 0.77 | 13.0, 80, 0.15 | 50.0, 76, 0.20 |
+| additive | 6.8, 133, 0.18 | 6.8, 121, 0.09 | 11.4, 107, 0.14 | 11.0, 90, 0.64 | 16.0, 166, 0.74 | 12.1, 81, 0.14 | 44.2, 77, 0.19 |
+| interaction | 8.5, 133, 0.20 | 8.1, 121, 0.09 | 11.3, 107, 0.12 | 11.2, 103, 0.59 | 15.2, 166, 0.66 | 12.8, 80, 0.15 | 41.5, 77, 0.18 |
+| steps | 7.3, 138, 0.18 | 7.1, 121, 0.10 | 11.4, 107, 0.12 | 10.3, 89, 0.45 | 14.8, 185, 0.48 | 11.3, 81, 0.15 | 43.6, 77, 0.18 |
+| heavy_noise | 7.3, 132, 0.18 | 7.2, 121, 0.09 | 11.3, 107, 0.13 | 12.6, 90, 0.65 | 15.8, 166, 0.65 | 10.8, 81, 0.14 | 40.6, 76, 0.18 |
+| counts | 7.7, 126, 0.20 | 4.7, 107, 0.09 | 11.5, 107, 0.12 | 13.2, 89, 0.51 | 16.9, 166, 0.58 | 17.2, 80, 0.14 | 39.7, 77, 0.18 |
+| two_classes | 6.8, 133, 0.21 | 4.1, 115, 0.10 | 12.2, 107, 0.12 | 11.4, 99, 0.59 | 16.4, 166, 0.68 | 12.4, 77, 0.16 | 43.1, 88, 0.19 |
+| rare_class | 6.9, 133, 0.18 | 4.4, 115, 0.10 | 11.4, 111, 0.13 | 10.2, 103, 0.55 | 15.0, 166, 0.65 | 10.7, 80, 0.14 | 40.5, 88, 0.17 |
+| three_classes | 20.9, 174, 0.73 | 11.3, 154, 0.27 | 33.3, 154, 0.33 | 33.4, 139, 1.83 | 46.9, 235, 2.25 | 18.4, 98, 0.16 | 120.8, 109, 1.85 |
 
 ferrostat isn't ahead everywhere. Its boosted trees take more memory than most
-of the others', trees with lines take about twice as long to answer as those
-that have none after the first rounds, and mimir answers for three_classes in
-less than half the time. A training allocates 26,000 to 150,000 times for
-boosted trees and 1,700 for networks, where the others allocate 80,000 to 26
-million times; answering doesn't allocate.
+of the others', and trees with lines take about twice as long to answer as those
+without, longer than XGBoost's and mimir's. A training allocates 23,000 to 151,000
+times for boosted trees and 1,700 for networks, where the others allocate 80,000 to
+26 million times; answering doesn't allocate.
 
 ### Several processes
 
@@ -301,21 +364,21 @@ several devices of one process only, so it isn't in the tables.
 
 Boosted trees:
 
-| table | ferrostat | ferrostat, `linear_leaves` | XGBoost | LightGBM | LightGBM, linear |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| friedman | 2.8 s, 27.8 | 3.2 s, **23.6** | 5.0 s, 68.8 | 4.0 s, 69.6 | 4.5 s, 53.8 |
-| additive | 1.7 s, 1.65 | 2.5 s, **1.63** | 5.1 s, 9.65 | 3.3 s, 9.69 | 3.9 s, 10 |
-| interaction | 3.0 s, 4.58 | 3.8 s, **3.97** | 5.1 s, 39 | 3.2 s, 29 | 5.1 s, 61.9 |
-| steps | 2.1 s, **3.36** | 3.4 s, 3.42 | 5.3 s, 16.7 | 2.9 s, 28.4 | 3.6 s, 54.8 |
-| heavy_noise | 2.8 s, **11.2** | 3.6 s, 12.2 | 5.2 s, 67.3 | 3.4 s, 57.1 | 4.5 s, 236 |
-| counts | 3.1 s, 1.15 | 3.7 s, **1.06** | 6.3 s, 6.84 | 4.0 s, 17.3 | 4.9 s, 16.2 |
-| two_classes | 2.3 s, 0.272 | 2.9 s, **0.205** | 6.2 s, 1.83 | 3.7 s, 2.23 | 6.0 s, 3.23 |
-| rare_class | 2.3 s, **0.044** | 3.0 s, 0.045 | 4.9 s, 0.113 | 3.0 s, 0.109 | 5.9 s, 0.146 |
-| three_classes | 4.1 s, 0.278 | 8.0 s, **0.253** | 15.3 s, 1.44 | 9.5 s, 1.44 | 15.2 s, 1.84 |
+| table | ferrostat | XGBoost | LightGBM | LightGBM, linear |
+| :--- | ---: | ---: | ---: | ---: |
+| friedman | 2.7 s, **22** | 5.0 s, 68.8 | 4.0 s, 69.6 | 4.5 s, 53.8 |
+| additive | 2.5 s, **1.41** | 5.1 s, 9.65 | 3.3 s, 9.69 | 3.9 s, 10 |
+| interaction | 3.4 s, **3.78** | 5.1 s, 39 | 3.2 s, 29 | 5.1 s, 61.9 |
+| steps | 3.3 s, **3.35** | 5.3 s, 16.7 | 2.9 s, 28.4 | 3.6 s, 54.8 |
+| heavy_noise | 3.2 s, **10.5** | 5.2 s, 67.3 | 3.4 s, 57.1 | 4.5 s, 236 |
+| counts | 3.4 s, **0.957** | 6.3 s, 6.84 | 4.0 s, 17.3 | 4.9 s, 16.2 |
+| two_classes | 3.9 s, **0.214** | 6.2 s, 1.83 | 3.7 s, 2.23 | 6.0 s, 3.23 |
+| rare_class | 2.5 s, **0.048** | 4.9 s, 0.113 | 3.0 s, 0.109 | 5.9 s, 0.146 |
+| three_classes | 8.3 s, **0.309** | 15.3 s, 1.44 | 9.5 s, 1.44 | 15.2 s, 1.84 |
 
-As it comes, ferrostat is the fastest and errs less than the other libraries on
-every one of these tables. With `linear_leaves`,
-LightGBM trains faster on three.
+ferrostat errs less than the other libraries on every one of these tables and is the
+fastest on six. LightGBM trains a little faster on the other three: interaction, steps
+and two_classes.
 
 Networks:
 

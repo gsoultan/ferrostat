@@ -1,7 +1,9 @@
 //! The kernels that make records of rows, and put them in orders.
 
-/// The records of `@rows` rows from `@first` on: what each is to say, then two
-/// places in columns to a word, in steps from 0 at the first knot.
+/// The records of `@rows` rows from `@first` on, as the thread of a wave that
+/// takes columns `2 * l` and one on of each 8 wants them: two places to a word,
+/// in steps from 0 at the first knot, by 32 columns, then `l`, then 8 of these
+/// columns. After the last 8 comes what the row is to say, for each `l`.
 ///
 /// Buffers: the table; the rows' numbers in the table's order with what they are
 /// to say after them, where each piece starts and one over its length, and of
@@ -9,21 +11,23 @@
 pub(super) const PLACE: &str = "
 	if (gid >= uint(@rows)) return;
 	uint from = gid * uint(@d + 1), to = (uint(@first) + gid) * uint(@stride);
-	o0[to] = int(ubits(i0[from + uint(@d)]));
-	EACH(w, @stride - 1) {
-		uint both = 0u;
+	int blocks = (@d + 7) / 8 + 1;
+	EACH(w, 4 * blocks) {
+		int n = w / 4, l = w % 4, left = blocks - n / 4 * 4;
+		uint both = n + 1 < blocks ? 0u : ubits(i0[from + uint(@d)]);
 		EACH(h, 2) {
-			int c = 2 * w + h;
-			if (c >= @d) continue;
+			int c = 8 * n + 2 * l + h;
+			if (c >= @d || n + 1 == blocks) continue;
 			float x = i0[from + uint(i2[2 * c])], sum = 0.0f;
 			EACH(k, i2[2 * c + 1]) {
 				int at = 2 * (c * PIECES + k);
 				float share = (x - i1[at]) * i1[at + 1];
 				sum += share < 0.0f ? 0.0f : share > 1.0f ? 1.0f : share;
 			}
-			both |= uint(sum * STEPS + 0.5f) << uint(16 * h);
+			sum = sum * STEPS + 0.5f;
+			both |= (sum < 65535.0f ? uint(sum) : 65535u) << uint(16 * h);
 		}
-		o0[to + 1u + uint(w)] = int(both);
+		o0[to + uint(n / 4 * 16 + (left > 2 ? 4 : left) * l + n % 4)] = int(both);
 	}
 ";
 

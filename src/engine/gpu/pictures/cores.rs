@@ -16,11 +16,10 @@
 //! So a layer goes over a lot in parts whose points the GPU's cache holds, and on
 //! the way back it works out again those of what goes in.
 
-mod forward;
+pub(super) mod forward;
 
 pub(super) use forward::{plain, seated, squares, Forward};
 
-use super::super::cores::step;
 use super::super::dialect::{Dialect, Ty, GROUP};
 use super::super::text::{bits, int, Text};
 use super::super::{Driver, Mem};
@@ -118,15 +117,60 @@ pub(super) fn sums(layers: &[Layer], lot: usize) -> [usize; 2] {
 /// A number that comes from memory takes hundreds of clocks, in which as many
 /// others can start. So kernels ask for all that they can before they need it, by
 /// pairs, since the smaller ones would take as long.
-const HELP: &str = "
+pub(super) const HELP: &str = "
 #define WAVES (GROUP / 32)
 #define PRAGMA(x) _Pragma(#x)
 #define SOME(n) PRAGMA(unroll n)
+#define FULL PRAGMA(unroll)
+struct __align__(16) Four { float v[4]; };
+struct __align__(8) Two { float v[2]; };
 struct __align__(8) Pair { uint v[2]; };
+#define LD4(p) (*(const Four*)(p))
+#define LD2(p) (*(const Two*)(p))
+DECL void put2(float* p, float a, float b) { Two v; v.v[0] = a; v.v[1] = b; *(Two*)p = v; }
 DECL Pair take2(const uint* from) { return *(const Pair*)from; }
 DECL void lay2(uint* to, uint x, uint y) { Pair v; v.v[0] = x; v.v[1] = y; *(Pair*)to = v; }
 
-/// Two numbers of 16 bits.
+/// Adds to `c` a block of 16 rows and 8 columns of a product of 16 numbers of 16
+/// bits for each. All threads of a wave call it together.
+DECL void mma16(float (&c)[4], uint a0, uint a1, uint a2, uint a3, uint b0, uint b1) {
+	asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\"
+		: \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])
+		: \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));
+}
+template <int A, int B>
+DECL void clear(float (&g)[A][B]) { FULL EACH(i, A) FULL EACH(j, B) g[i][j] = 0.0f; }
+template <int A, int B, int C>
+DECL void clear(float (&g)[A][B][C]) { FULL EACH(i, A) clear(g[i]); }
+/// A thread's wave, its place there, and that place as one of eight by four.
+struct Lane { int wave, own, g, l; };
+DECL Lane lane_(int tid) {
+	Lane t;
+	t.wave = tid / 32;
+	t.own = tid % 32;
+	t.g = t.own / 4;
+	t.l = t.own % 4;
+	return t;
+}
+
+/// 2 to a power, and one over a number, about.
+DECL float two_to(float x) {
+	float r;
+	asm(\"ex2.approx.ftz.f32 %0, %1;\" : \"=f\"(r) : \"f\"(x));
+	return r;
+}
+DECL float one_over(float x) {
+	float r;
+	asm(\"rcp.approx.ftz.f32 %0, %1;\" : \"=f\"(r) : \"f\"(x));
+	return r;
+}
+
+/// Two numbers of 16 bits, and a word of them.
+DECL uint half2(float x, float y) {
+	uint r;
+	asm(\"{ .reg .b16 a, b; cvt.rn.f16.f32 a, %1; cvt.rn.f16.f32 b, %2; mov.b32 %0, {a, b}; }\" : \"=r\"(r) : \"f\"(x), \"f\"(y));
+	return r;
+}
 DECL void floats2(uint w, float& x, float& y) {
 	asm(\"{ .reg .b16 a, b; mov.b32 {a, b}, %2; cvt.f32.f16 %0, a; cvt.f32.f16 %1, b; }\" : \"=f\"(x), \"=f\"(y) : \"r\"(w));
 }
@@ -447,11 +491,11 @@ const LEAVE: &str = "
 
 /// What the network says of a picture, and if it learns the loss's slopes by
 /// that and by the last maps, of which the largest numbers alone count; a group
-/// for each picture. Buffers: the largest numbers, what they were before the
-/// activation, where they are, answers or their slopes, slopes by the maps,
-/// moments, sums of slopes by pictures; maps, blocks, biases, takes, classes,
-/// last weights.
-const TOP: &str = "
+/// for each picture. First it finds these. Buffers: the largest numbers, what they
+/// were before the activation, where they are, answers or their slopes, slopes by
+/// the maps, moments, sums of slopes by pictures; maps, blocks, biases, takes,
+/// classes, last weights.
+const LARGEST: &str = "
 	SHARED float part[LINE * WAVES];
 	int pic = int(bid), shard = pic / SHARD, from = shard * @join, to = least_(from + @join, @held);
 	int lane = int(tid) % 32, wave = int(tid) / 32;
@@ -491,6 +535,10 @@ const TOP: &str = "
 		o2[base + uint(c)] = at;
 	}
 	SYNC_ALL;
+";
+
+/// Then it multiplies them by the last weights.
+pub(super) const ANSWER: &str = "
 	for (int first = 0; first < @classes; first += LINE) {
 		int most = least_(LINE, @classes - first);
 		for (int j = 0; j < most; j += 8) {
@@ -518,7 +566,10 @@ const TOP: &str = "
 		}
 		SYNC_ALL;
 	}
-	if (@join == 0) return;
+";
+
+/// The slopes of the loss by that.
+pub(super) const LOSS: &str = "
 	int goal = i4[i3[2 * (@first + pic)]];
 	float by = fbits(@by), off = fbits(@smooth) / float(@classes), top = -3e38f, all = 0.0f;
 	for (int j = int(tid); j < @classes; j += GROUP) top = fmaxf(top, o3[said + uint(j)] * by);
@@ -538,6 +589,10 @@ const TOP: &str = "
 		o3[said + uint(j)] = (share - off - (j == goal ? 1.0f - fbits(@smooth) : 0.0f)) * by * UP;
 	}
 	SYNC_ALL;
+";
+
+/// And those by the last maps.
+const SLOPES: &str = "
 	for (int c = int(tid); c < @out; c += GROUP) {
 		float s = 0.0f, d, none, z = o1[base + uint(c)], bias = i2[c];
 		int at = o2[base + uint(c)];
@@ -856,6 +911,7 @@ pub(super) struct Kernels {
     /// Without pooling, and with it.
     leave: [u64; 2],
     spread: [u64; 2],
+    points: forward::Points,
     forward: forward::Kernels,
 }
 
@@ -879,7 +935,7 @@ fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 11] {
             params,
             body,
         };
-        super::source(d, &consts, &[step::HELP, HELP], &t)
+        super::source(d, &consts, &[HELP], &t)
     };
     let map = |more: &[&'static str]| [&MAP[..], more].concat();
     let leave = |pool| make(pool, &[I, I, F], &[I], &map(&["out"]), LEAVE);
@@ -888,6 +944,7 @@ fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 11] {
         make(pool, &[I, F], &[I, I, F, F, F, I], &params, SPREAD)
     };
     let pixels = if bytes { B } else { F };
+    let top = [LARGEST, ANSWER, "\tif (@join == 0) return;\n", LOSS, SLOPES].concat();
     [
         make(
             false,
@@ -912,7 +969,7 @@ fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 11] {
             &[
                 "lot", "size", "out", "ghost", "first", "classes", "by", "smooth", "join", "held",
             ],
-            TOP,
+            &top,
         ),
         make(
             false,
@@ -960,6 +1017,7 @@ impl Kernels {
             times,
             leave: [a, b],
             spread: [c, d],
+            points: forward::Points::new(dev)?,
             forward: forward::Kernels::new(dev)?,
         })
     }
@@ -1207,7 +1265,7 @@ pub(super) fn back(
                 &[l.inp, l.out, p.blocks, shares, high, side, add].map(int),
             )?;
             if p.start + p.blocks == blocks(l, lot) {
-                forward::fold(net, &k.forward, s, !first, last)?;
+                forward::fold(net, &k.points, s, !first, last)?;
             }
             if i == 0 && !offsets {
                 continue;
@@ -1248,12 +1306,13 @@ pub(super) fn back(
 
 /// Lays all weights out at the points.
 pub(super) fn lay(net: &Pupil, k: &Kernels) -> Result<()> {
-    forward::lay(net, &k.forward)
+    forward::lay(net, &k.points)
 }
 
 /// Moves the weights of all convolutions by the gradients of the batch.
 pub(super) fn forward(net: &Pupil, k: &Kernels, rate: f32) -> Result<()> {
-    forward::forward(net, &k.forward, rate)
+    forward::forward(net, &k.forward, rate)?;
+    lay(net, k)
 }
 
 /// Among how many waves the `blocks` are shared out that so many would add up a
