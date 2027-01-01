@@ -53,6 +53,33 @@ where
         .for_each(|(b, chunk)| f(b * block_rows, chunk));
 }
 
+/// Calls `f(i, a[i], b[i])` for each pair, in parallel when there are enough
+/// that take `work` each.
+pub(crate) fn pairs<T: Send>(
+    a: &mut [T],
+    b: &mut [T],
+    work: usize,
+    f: impl Fn(usize, &mut T, &mut T) + Sync,
+) {
+    let n = a.len().min(b.len());
+    let threads = looma::current_num_threads();
+    if threads <= 1 || n < 2 || n.saturating_mul(work) < MIN_PARALLEL_WORK {
+        for (i, (a, b)) in a.iter_mut().zip(b).enumerate() {
+            f(i, a, b);
+        }
+        return;
+    }
+    let some = (n / (threads * 8)).max(1);
+    a.par_chunks_mut(some)
+        .zip(b.par_chunks_mut(some))
+        .enumerate()
+        .for_each(|(k, (a, b))| {
+            for (i, (a, b)) in a.iter_mut().zip(b).enumerate() {
+                f(k * some + i, a, b);
+            }
+        });
+}
+
 /// The sum of `f` of each of `v`, the same on any number of threads.
 pub(crate) fn sum(v: &[f64], f: impl Fn(f64) -> f64 + Sync) -> f64 {
     /// Sums that a core adds to side by side, and numbers worth a thread.

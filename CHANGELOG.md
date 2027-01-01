@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased: networks for pictures learn faster and in less memory
+
+- Convolutions that look at each channel by itself, as those of `MobileNetV2` do, have
+  loops of their own. Before, each of their windows was copied for a product of
+  matrices. Batch normalizations use all cores and the vectors of the CPU; one core
+  did them a number at a time. On a 4-core Xeon a step on 32 pictures of 48 by 48
+  takes `MobileNetV2` of half the width 16 ms a picture in place of 54 ms, and
+  ResNet-18 17 ms in place of 26 ms.
+- What a batch normalization gives, and the sums in these networks, lend their place
+  to the activation after them, and a gradient no longer sits in a buffer much larger
+  than it is. That step takes 1.4 GB in place of 4.4 GB for `MobileNetV2`, and 519 MB
+  in place of 938 MB for ResNet-18.
+- `Tape::relu6` is a function of its own. Its gradient at 6 is 0, as in PyTorch, where
+  it was 1.
+- `Tape::keep` resets a tape for all but one value, so that a long network can answer
+  in the memory of a few of its steps.
+
 ## Unreleased: boosted trees grow wholly on a GPU
 
 - The first trees of a boosted model, which have lines in their leaves, now grow on

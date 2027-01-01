@@ -347,6 +347,101 @@ pub(crate) fn sum<T: Float>(x: &[T]) -> T {
     s
 }
 
+/// Sums that a core adds to side by side.
+const LANES: usize = 16;
+
+vectors! {
+    /// The mean and the variance of a channel of `x`: of `len` elements every
+    /// `apart`, `count` in all.
+    pub(crate) fn moments<'a, T>(x: &'a [T], len: usize, apart: usize, count: f64) -> [f64; 2] {
+        let mut sums = [0.0f64; LANES];
+        for part in x.chunks(apart.max(1)) {
+            for some in part[..len].chunks(LANES) {
+                for (s, &v) in sums.iter_mut().zip(some) {
+                    *s += v.to_f64();
+                }
+            }
+        }
+        let mean = sums.iter().sum::<f64>() / count;
+        let mut sums = [0.0f64; LANES];
+        for part in x.chunks(apart.max(1)) {
+            for some in part[..len].chunks(LANES) {
+                for (s, &v) in sums.iter_mut().zip(some) {
+                    *s += (v.to_f64() - mean).powi(2);
+                }
+            }
+        }
+        [mean, sums.iter().sum::<f64>() / count]
+    }
+
+    /// For the same elements of a channel of `x` and of the gradient `dy` of
+    /// what it was normalized to: the sums of `dy`, and of `dy` times that.
+    pub(crate) fn moments_back<'a, T>(
+        x: &'a [T],
+        dy: &'a [T],
+        len: usize,
+        apart: usize,
+        mean: T,
+        inv: T,
+    ) -> [f64; 2] {
+        let (mut sums, mut with) = ([0.0f64; LANES], [0.0f64; LANES]);
+        for (x, dy) in x.chunks(apart.max(1)).zip(dy.chunks(apart.max(1))) {
+            for (x, dy) in x[..len].chunks(LANES).zip(dy[..len].chunks(LANES)) {
+                for (((s, w), &v), &d) in sums.iter_mut().zip(&mut with).zip(x).zip(dy) {
+                    let d = d.to_f64();
+                    *s += d;
+                    *w += d * ((v - mean) * inv).to_f64();
+                }
+            }
+        }
+        [sums.iter().sum(), with.iter().sum()]
+    }
+
+    /// Rows `first…`, of `len` elements each, of what `x` is normalized to.
+    /// Its channels take turns, and `by` has their means, inverse deviations,
+    /// scales and shifts.
+    pub(crate) fn normed<'a, T>(
+        x: &'a [T],
+        len: usize,
+        first: usize,
+        by: [&'a [T]; 4],
+        out: &'a mut [T],
+    ) {
+        let [mean, inv, scale, shift] = by;
+        for (row, out) in (first..).zip(out.chunks_exact_mut(len)) {
+            let ch = row % mean.len();
+            let by = scale[ch] * inv[ch];
+            let more = shift[ch] - by * mean[ch];
+            for (o, &v) in out.iter_mut().zip(&x[row * len..][..len]) {
+                *o = v * by + more;
+            }
+        }
+    }
+
+    /// The same rows of the gradient of `x`, given that of what it was
+    /// normalized to, `dy`. `by` has the channels' means, inverse deviations
+    /// and scales, and the means of `dy` and of `dy` times that.
+    pub(crate) fn normed_back<'a, T>(
+        x: &'a [T],
+        dy: &'a [T],
+        len: usize,
+        first: usize,
+        by: [&'a [T]; 5],
+        out: &'a mut [T],
+    ) {
+        let [mean, inv, scale, less, with] = by;
+        for (row, out) in (first..).zip(out.chunks_exact_mut(len)) {
+            let ch = row % mean.len();
+            let (mean, inv, less, with) = (mean[ch], inv[ch], less[ch], with[ch]);
+            let by = scale[ch] * inv;
+            let (x, dy) = (&x[row * len..][..len], &dy[row * len..][..len]);
+            for ((o, &d), &v) in out.iter_mut().zip(dy).zip(x) {
+                *o = by * (d - less - (v - mean) * inv * with);
+            }
+        }
+    }
+}
+
 /// `out[o, i] = Σ_k x[o, k, i]` for `x` viewed as `outer × n × inner`.
 pub(crate) fn sum_axis<T: Float>(x: &[T], outer: usize, n: usize, inner: usize, out: &mut [T]) {
     if inner == 1 {

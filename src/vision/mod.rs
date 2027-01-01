@@ -201,7 +201,7 @@ impl<T: Float> Module<T> for ConvBn {
         let y = self.conv.forward(tape, x)?;
         let y = self.bn.forward(tape, y)?;
         match &mut self.act {
-            Some(a) => a.forward(tape, y),
+            Some(a) => a.forward_own(tape, y),
             None => Ok(y),
         }
     }
@@ -275,8 +275,8 @@ impl Block {
             Some(d) => d.forward(tape, x)?,
             None => x,
         };
-        let s = tape.add(y, short)?;
-        tape.relu(s)
+        let s = tape.add_own(y, short)?;
+        tape.relu_own(s)
     }
 }
 
@@ -626,7 +626,7 @@ impl<T: Float> Model<T> for MobileNetV2 {
             }
             y = b.depth.forward(tape, y)?;
             y = b.project.forward(tape, y)?;
-            x = if b.short { tape.add(y, x)? } else { y };
+            x = if b.short { tape.add_own(y, x)? } else { y };
         }
         let x = self.last.forward(tape, x)?;
         global_avg(tape, x)

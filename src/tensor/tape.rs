@@ -125,6 +125,7 @@ enum Unary<T> {
     Scale(T),
     Shift(T),
     LeakyRelu(T),
+    Relu6,
     Exp2,
     Log2,
     Lgamma,
@@ -159,6 +160,7 @@ macro_rules! each_unary {
             Unary::Scale(c) => $call!(Unary::Scale(c)),
             Unary::Shift(c) => $call!(Unary::Shift(c)),
             Unary::LeakyRelu(c) => $call!(Unary::LeakyRelu(c)),
+            Unary::Relu6 => $call!(Unary::Relu6),
             Unary::Exp2 => $call!(Unary::Exp2),
             Unary::Log2 => $call!(Unary::Log2),
             Unary::Lgamma => $call!(Unary::Lgamma),
@@ -467,6 +469,16 @@ impl<T: Float> Unary<T> {
                     a * x
                 }
             }
+            Unary::Relu6 => {
+                let six = T::from_f64(6.0);
+                if x > six {
+                    six
+                } else if x > T::ZERO {
+                    x
+                } else {
+                    T::ZERO
+                }
+            }
             Unary::Exp2 => x.lift(f64::exp2, |x| x.exp2() * std::f64::consts::LN_2),
             Unary::Log2 => x.lift(f64::log2, |x| 1.0 / (x * std::f64::consts::LN_2)),
             Unary::Lgamma => x.lift(crate::special::ln_gamma, digamma),
@@ -527,6 +539,13 @@ impl<T: Float> Unary<T> {
                     one
                 } else {
                     a
+                }
+            }
+            Unary::Relu6 => {
+                if y > T::ZERO && y < T::from_f64(6.0) {
+                    one
+                } else {
+                    T::ZERO
                 }
             }
             Unary::Exp2 => y * T::from_f64(std::f64::consts::LN_2),
@@ -1069,8 +1088,26 @@ impl<T: Float> Tape<T> {
         }
         let mut buf = self.take_dirty(g.len())?;
         buf.copy_from_slice(g);
-        self.nodes[p.0].grad = Some(buf);
+        self.nodes[p.0].grad = Some(self.fitted(buf));
         Ok(())
+    }
+
+    /// A parameter's gradient in a buffer of about its size. It stays when
+    /// the values it came with are gone, and would keep a buffer that has
+    /// room for many times as much from the next of those. Where there is no
+    /// memory for another, it stays where it is.
+    fn fitted(&mut self, g: Vec<T>) -> Vec<T> {
+        let n = g.len();
+        if g.capacity() / 2 <= n || self.budget != usize::MAX && self.make_room(n).is_err() {
+            return g;
+        }
+        let mut own = Vec::new();
+        if own.try_reserve_exact(n).is_err() {
+            return g;
+        }
+        own.extend_from_slice(&g);
+        self.give(g);
+        own
     }
 
     /// Drops every gradient, parameters' too, keeping the buffers (before
@@ -1116,6 +1153,30 @@ impl<T: Float> Tape<T> {
         if self.budget != usize::MAX {
             self.held = self.count();
         }
+    }
+
+    /// [`reset`](Self::reset) for all but `v`, which becomes an input, and
+    /// where it is then. A long network that only answers takes no more
+    /// memory than its widest step if it does this after each.
+    pub fn keep(&mut self, v: Var) -> Result<Var> {
+        let n_params = self.n_params;
+        let node = self.nodes.get_mut(v.0);
+        let node = node.ok_or(bad("variable not on this tape"))?;
+        if v.0 < n_params {
+            self.reset();
+            return Ok(v);
+        }
+        let shape = node.value.shape();
+        if node.value.data().len() != shape.numel() {
+            return Err(bad("another value has taken the place of this one"));
+        }
+        let data = std::mem::take(&mut node.value.data);
+        self.reset();
+        let v = self.push(shape, data, Op::Leaf, false);
+        if self.budget != usize::MAX {
+            self.held = self.count();
+        }
+        Ok(v)
     }
 
     /// The number of values on the tape.
@@ -1192,6 +1253,10 @@ impl<T: Float> Tape<T> {
     /// `max(a, 0)` (gradient 0 at 0).
     pub fn relu(&mut self, a: Var) -> Result<Var> {
         self.unary(a, Unary::Relu)
+    }
+    /// `min(max(a, 0), 6)` (gradient 0 from 6 on).
+    pub fn relu6(&mut self, a: Var) -> Result<Var> {
+        self.unary(a, Unary::Relu6)
     }
     /// `a` for `a > 0`, else `slope · a`.
     pub fn leaky_relu(&mut self, a: Var, slope: T) -> Result<Var> {
@@ -1493,6 +1558,7 @@ impl<T: Float> Tape<T> {
                 | Op::MaxPool(..)
                 | Op::MaxPoolBy(..)
                 | Op::AvgPool(..)
+                | Op::BatchNorm { .. }
         )
         .then(|| std::mem::take(&mut node.value.data))
     }
@@ -1510,7 +1576,8 @@ impl<T: Float> Tape<T> {
     }
 
     /// [`add`](Self::add) to a value that nobody else has seen.
-    pub(crate) fn add_own(&mut self, a: Var, b: Var) -> Result<Var> {
+    #[doc(hidden)]
+    pub fn add_own(&mut self, a: Var, b: Var) -> Result<Var> {
         let (s, sb) = (self.shape_of(a)?, self.shape_of(b)?);
         if a.0 != b.0 && s.broadcast(&sb)? == s {
             if let Some(mut v) = self.spend(a) {
@@ -1535,6 +1602,11 @@ impl<T: Float> Tape<T> {
     /// [`relu`](Self::relu) of a value that nobody else has seen.
     pub(crate) fn relu_own(&mut self, a: Var) -> Result<Var> {
         self.unary_own(a, Unary::Relu)
+    }
+
+    /// [`relu6`](Self::relu6) of a value that nobody else has seen.
+    pub(crate) fn relu6_own(&mut self, a: Var) -> Result<Var> {
+        self.unary_own(a, Unary::Relu6)
     }
 
     /// [`tanh`](Self::tanh) of a value that nobody else has seen.
@@ -1845,27 +1917,13 @@ impl<T: Float> Tape<T> {
                 }
                 None => {
                     // Per-channel two-pass mean and variance, in f64.
-                    let inv_n = 1.0 / count as f64;
+                    let (mu, var) = batch[..2 * c].split_at_mut(c);
+                    crate::ml::par::pairs(mu, var, 2 * count, |ch, mu, var| {
+                        [*mu, *var] = k::moments(&xd[ch * sp..], sp, c * sp, count as f64);
+                    });
                     for ch in 0..c {
-                        let mut sum = 0.0;
-                        for b in 0..n {
-                            let r = (b * c + ch) * sp;
-                            sum += xd[r..r + sp].iter().map(|v| v.to_f64()).sum::<f64>();
-                        }
-                        let mu = sum * inv_n;
-                        let mut ss = 0.0;
-                        for b in 0..n {
-                            let r = (b * c + ch) * sp;
-                            ss += xd[r..r + sp]
-                                .iter()
-                                .map(|v| (v.to_f64() - mu).powi(2))
-                                .sum::<f64>();
-                        }
-                        let var = ss * inv_n;
-                        batch[ch] = mu;
-                        batch[c + ch] = var;
-                        means[ch] = T::from_f64(mu);
-                        invs[ch] = T::from_f64(1.0 / (var + eps).sqrt());
+                        means[ch] = T::from_f64(mu[ch]);
+                        invs[ch] = T::from_f64(1.0 / (var[ch] + eps).sqrt());
                     }
                 }
             }
@@ -1877,17 +1935,9 @@ impl<T: Float> Tape<T> {
                 self.nodes[gamma.0].value.data(),
                 self.nodes[beta.0].value.data(),
             );
-            let st = &self.consts[at..at + 2 * c];
+            let (mu, inv) = self.consts[at..at + 2 * c].split_at(c);
             crate::ml::par::rows(&mut out, sp.max(1), 2 * sp, |first, block| {
-                for (r, o) in block.chunks_exact_mut(sp.max(1)).enumerate() {
-                    let row = first + r;
-                    let ch = row % c;
-                    let (mu, inv) = (st[ch], st[c + ch]);
-                    let (sc, sh) = (g[ch] * inv, b[ch] - g[ch] * inv * mu);
-                    for (y, &v) in o.iter_mut().zip(&xd[row * sp..(row + 1) * sp]) {
-                        *y = v * sc + sh;
-                    }
-                }
+                k::normed(xd, sp.max(1), first, [mu, inv, g, b], block);
             });
         }
         let ng = self.nodes[x.0].needs_grad
@@ -2070,15 +2120,15 @@ impl<T: Float> Tape<T> {
             self.give(g);
             return;
         }
-        match &mut self.nodes[i].grad {
-            Some(cur) => {
-                for (c, v) in cur.iter_mut().zip(&g) {
-                    *c += *v;
-                }
-                self.give(g);
+        if let Some(cur) = &mut self.nodes[i].grad {
+            for (c, v) in cur.iter_mut().zip(&g) {
+                *c += *v;
             }
-            slot @ None => *slot = Some(g),
+            self.give(g);
+            return;
         }
+        let g = if i < self.n_params { self.fitted(g) } else { g };
+        self.nodes[i].grad = Some(g);
     }
 
     /// Back-propagates from `loss`: adds `∂(Σ loss)/∂v` to the gradient
@@ -2156,6 +2206,7 @@ impl<T: Float> Tape<T> {
                     | Unary::Tanh
                     | Unary::Sigmoid
                     | Unary::Relu
+                    | Unary::Relu6
                     | Unary::Exp2
                     | Unary::Erfinv => self.data(i),
                     Unary::Neg | Unary::Scale(_) | Unary::Shift(_) => &[],
@@ -2368,20 +2419,12 @@ impl<T: Float> Tape<T> {
                 {
                     let xd = self.data(x);
                     let st = &self.consts[at..at + 2 * c];
-                    for ch in 0..c {
-                        let (mu, inv) = (st[ch], st[c + ch]);
-                        let (mut sd, mut sdx) = (0.0f64, 0.0f64);
-                        for b in 0..n {
-                            let r = (b * c + ch) * sp;
-                            for (&d, &v) in dy[r..r + sp].iter().zip(&xd[r..r + sp]) {
-                                let d = d.to_f64();
-                                sd += d;
-                                sdx += d * ((v - mu) * inv).to_f64();
-                            }
-                        }
-                        sums[ch] = T::from_f64(sd);
-                        sums[c + ch] = T::from_f64(sdx);
-                    }
+                    let (sd, sdx) = sums.split_at_mut(c);
+                    crate::ml::par::pairs(sd, sdx, 2 * n * sp, |ch, sd, sdx| {
+                        let (xd, dy) = (&xd[ch * sp..], &dy[ch * sp..]);
+                        let by = k::moments_back(xd, dy, sp, c * sp, st[ch], st[c + ch]);
+                        [*sd, *sdx] = by.map(T::from_f64);
+                    });
                 }
                 if self.ng(gamma) {
                     let mut g = self.take_dirty(c)?;
@@ -2396,29 +2439,22 @@ impl<T: Float> Tape<T> {
                 if self.ng(x) {
                     let mut g = self.take_dirty(sx.numel())?;
                     {
-                        let xd = self.data(x);
-                        let gm = self.data(gamma);
-                        let st = &self.consts[at..at + 2 * c];
+                        let (xd, gm) = (self.data(x), self.data(gamma));
+                        let (mu, inv) = self.consts[at..at + 2 * c].split_at(c);
                         let inv_n = T::from_f64(1.0 / count);
-                        let sums = &sums;
+                        sums.iter_mut().for_each(|s| *s *= inv_n);
+                        let (md, mdx) = sums.split_at(c);
                         crate::ml::par::rows(&mut g, sp.max(1), 4 * sp, |first, block| {
-                            for (r, o) in block.chunks_exact_mut(sp.max(1)).enumerate() {
-                                let row = first + r;
-                                let ch = row % c;
-                                let (mu, inv) = (st[ch], st[c + ch]);
-                                let gi = gm[ch] * inv;
-                                let span = row * sp..(row + 1) * sp;
-                                if train {
-                                    let (md, mdx) = (sums[ch] * inv_n, sums[c + ch] * inv_n);
-                                    for ((o, &d), &v) in
-                                        o.iter_mut().zip(&dy[span.clone()]).zip(&xd[span])
-                                    {
-                                        *o = gi * (d - md - (v - mu) * inv * mdx);
-                                    }
-                                } else {
-                                    for (o, &d) in o.iter_mut().zip(&dy[span]) {
-                                        *o = gi * d;
-                                    }
+                            if train {
+                                let by = [mu, inv, gm, md, mdx];
+                                k::normed_back(xd, dy, sp.max(1), first, by, block);
+                                return;
+                            }
+                            let rows = block.chunks_exact_mut(sp.max(1));
+                            for (row, o) in (first..).zip(rows) {
+                                let gi = gm[row % c] * inv[row % c];
+                                for (o, &d) in o.iter_mut().zip(&dy[row * sp..]) {
+                                    *o = gi * d;
                                 }
                             }
                         });
