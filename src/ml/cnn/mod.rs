@@ -630,7 +630,7 @@ impl ConvClassifier {
             }
             t.end()?
         };
-        net.settle();
+        net.settle()?;
         let mut works = Vec::new();
         if self.device == Device::Cpu {
             net.ready()?;

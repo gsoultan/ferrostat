@@ -707,7 +707,7 @@ mod tests {
                 some(&mut l.var, 0.1);
             }
             some(&mut net.head, 1.0);
-            net.settle();
+            net.settle().unwrap();
             net.ready().unwrap();
             let fit = FittedConvClassifier {
                 net,

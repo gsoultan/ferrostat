@@ -425,12 +425,15 @@ impl Net {
     }
 
     /// From here on there are only answers to work out.
-    pub fn settle(&mut self) {
-        for s in &mut self.plan.layers {
+    pub fn settle(&mut self) -> Result<()> {
+        for (l, s) in self.layers.iter_mut().zip(&mut self.plan.layers) {
             if s.way == Way::Tiles {
                 s.way = Way::Fine;
+                // Both ways can be of one length, and each leaves other places 0.
+                l.ww = Aligned::zeros(0)?;
             }
         }
+        Ok(())
     }
 
     /// Lays the weights out as the processor's passes need them.

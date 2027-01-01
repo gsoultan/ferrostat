@@ -227,7 +227,7 @@ impl Restore for FittedConvClassifier {
             head: read(&t, "Head", last * k)?,
             plan,
         };
-        net.settle();
+        net.settle()?;
         net.ready()?;
         let (shift, by) = (read(&t, "Shift", c)?, read(&t, "Scale", c)?);
         Ok(Self {
