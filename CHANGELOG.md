@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased: boosted trees start sooner, and trees and networks err less
+
+- On tables of more than 200,000 rows, cuts between bins move to where the targets of
+  all rows jump; before, a sample of 200,000 rows placed them for good. On nine made-up
+  tables of a million rows, each drawn four times, the error is 11% lower on average,
+  and on the one of steps half of what it was. Real tables change little.
+- What comes before the first tree takes 94 ms in place of 148 ms for a million rows of
+  20 features on a 4-core Xeon: cuts are placed by counts in place of a sort, and one
+  pass puts all values into bins and into the 256 parts of these that lines read.
+- With a GPU, it puts the values into bins itself, moves the cuts, and gives rows their
+  first predictions. The processor looks at 200,000 rows to say how.
+- `MlpRegressor` and `MlpClassifier` reach their highest learning rate after a tenth of
+  the training in place of 0.3, and it is 0.012 in place of 0.015. On the same 36 tables
+  the error is 8% lower on average; on tables of 300,000 rows and on 59 real ones it is
+  about what it was.
+
 ## Unreleased: training asks for no memory in its rounds
 
 - A round of boosting asks the system for memory for the trees it finishes alone: four

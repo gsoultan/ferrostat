@@ -274,6 +274,47 @@ fn networks(d: Device) {
     assert!((on - cpu).abs() < 0.02, "{d:?}: {on} are wrong, not {cpu}");
 }
 
+/// Tables so large that the device sorts their rows into bins do as well as on the CPU,
+/// whatever numbers they have: of 32 bits or 64, far from 0, few, missing, and a few
+/// that none of the rows that place the bins has.
+fn large(d: Device) {
+    let make = |n: usize, seed: u64| {
+        let mut r = Rng::seed_from_u64(seed);
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            let v: [f64; 5] = std::array::from_fn(|_| r.next_f64());
+            let hole = v[4] < 0.2;
+            let few = if i % 70_001 == 7 {
+                2.5
+            } else {
+                (v[2] * 6.0).floor()
+            };
+            y.push((6.0 * v[0]).sin() + v[1] + few * 0.2 + if hole { 1.0 } else { v[3] });
+            x.extend([
+                f64::from(v[0] as f32),
+                v[1] / 3.0,
+                few,
+                1.7e9 + 1e4 * v[3],
+                if hole { f64::NAN } else { v[4] },
+            ]);
+        }
+        (Matrix::from_vec(n, 5, x).unwrap(), y)
+    };
+    let ((x, y), (xt, yt)) = (make(210_000, 1), make(10_000, 2));
+    let fit = |m: GradientBoostingRegressor| {
+        let m = m.max_depth(4).learning_rate(0.5);
+        let m = m.fit(&x, &y, &mut Rng::seed_from_u64(3)).unwrap();
+        error(&m.predict(&xt).unwrap(), &yt)
+    };
+    for lines in [false, true] {
+        let m = GradientBoostingRegressor::new(6)
+            .linear_leaves(lines)
+            .max_bins(if lines { 256 } else { 64 });
+        let (on, cpu) = (fit(m.clone().device(d)), fit(m));
+        assert!(on < cpu * 1.05 + 0.002, "{d:?}, {lines}: {on}, not {cpu}");
+    }
+}
+
 /// One test: the default device is the whole program's.
 #[test]
 fn a_device_is_chosen() {
@@ -304,6 +345,7 @@ fn a_device_is_chosen() {
             std::env::set_var("FERROSTAT_CLOCK", "1");
         }
         boosters(d);
+        large(d);
         std::env::remove_var("FERROSTAT_CLOCK");
         let times = device_clock(d);
         assert_eq!(times.is_some(), timed);
@@ -315,6 +357,8 @@ fn a_device_is_chosen() {
             };
             let compiled = times.contains(" processor: compile");
             assert!(kernels(&times) > 10 && compiled, "{times}");
+            // The large tables' targets were added up there, by part of a bin.
+            assert!(times.contains(", many = uint("), "{times}");
             assert_eq!(kernels(&device_clock(d).unwrap()), 0);
         }
         pictures(d);

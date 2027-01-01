@@ -25,8 +25,10 @@
 //! that, or look at a value that settles nothing.
 
 mod slopes;
+mod sort;
 
 pub(crate) use slopes::LeafSums;
+pub(crate) use sort::Values;
 
 use super::dialect::{Dialect, Lang, Ty, GROUP};
 use super::mem::{launch, Mem};
@@ -380,6 +382,9 @@ pub(crate) struct Forge {
     log: Mem,
     errors: Mem,
     done: usize,
+    /// By column which 256th of its bin each row's value is in, until trees whose leaves
+    /// have lines take it, if the device has sorted the rows.
+    fine: Option<Mem>,
     /// What trees whose leaves have lines take.
     slopes: Option<Slopes>,
 }
@@ -394,6 +399,7 @@ static inline void mins(threadgroup int* p, int v) {
 	atomic_fetch_min_explicit((threadgroup atomic_int*)p, v, memory_order_relaxed);
 }
 struct Two { float x, y; };
+#define ADDTWO(p, hi, lo) { ADDG(p, lo); ADDG((p) + 1, hi); }
 ";
 
 const TREE_CUDA: &str = "#define ADDG(p, v) atomicAdd(p, v)
@@ -401,6 +407,8 @@ const TREE_CUDA: &str = "#define ADDG(p, v) atomicAdd(p, v)
 static __device__ inline void adds(int* p, int v) { atomicAdd(p, v); }
 static __device__ inline void mins(int* p, int v) { atomicMin(p, v); }
 struct alignas(8) Two { float x, y; };
+// Two integers, the first of which does not overflow.
+#define ADDTWO(p, hi, lo) atomicAdd((unsigned long long*)(p), ((unsigned long long)(hi) << 32) + uint(lo))
 ";
 
 /// What the threads of a group find together, of rows of numbers that have one
@@ -1909,11 +1917,11 @@ impl Forge {
         start: &[f32],
     ) -> Result<Self> {
         let (n, d, k) = (plan.rows, plan.features, plan.outputs);
+        let bare = codes.is_empty() && start.is_empty();
         if !plan.fits()
-            || codes.len() != n * d
+            || !bare && (codes.len() != n * d || start.len() != n * k)
             || cuts.len() != d
             || y.len() != n
-            || start.len() != n * k
             || plan.order.iter().any(|&f| f >= d)
         {
             return Err(StatError::InvalidParameter("a table of another shape"));
@@ -1926,7 +1934,9 @@ impl Forge {
         let each = |words: usize| Parts::new(dev, lot, words);
         // The words that hold bytes, with zeros past each column's rows.
         let mut all = new(words(stride * d))?;
-        if stride == n {
+        if bare {
+            // `sort` writes them.
+        } else if stride == n {
             all.write(codes)?;
         } else {
             let mut padded: Vec<u8> = Vec::new();
@@ -1948,11 +1958,13 @@ impl Forge {
         let mut targets = new(stride)?;
         targets.host_mut(n)?.copy_from_slice(y);
         let mut score = every(stride)?;
-        let all_scores = score.mem.host_mut(stride * k)?;
-        for (s, from) in all_scores.chunks_mut(stride).zip(start.chunks(n)) {
-            let (s, rest) = s.split_at_mut(n);
-            s.copy_from_slice(from);
-            rest.fill(0.0);
+        if !bare {
+            let all_scores = score.mem.host_mut(stride * k)?;
+            for (s, from) in all_scores.chunks_mut(stride).zip(start.chunks(n)) {
+                let (s, rest) = s.split_at_mut(n);
+                s.copy_from_slice(from);
+                rest.fill(0.0);
+            }
         }
         // No tree yet: every row at a leaf worth nothing.
         let mut place = every(words(stride))?;
@@ -2019,6 +2031,7 @@ impl Forge {
             log: new((BATCH + k) * HEAP * NODE)?,
             errors,
             done: 0,
+            fine: None,
             slopes: None,
             dev: Arc::clone(dev),
             plan: plan.clone(),

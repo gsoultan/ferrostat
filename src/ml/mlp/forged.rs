@@ -1,7 +1,7 @@
 //! Training on a GPU, all networks side by side.
 
 use super::super::dense::{start, BENDS, BETAS, MOMENTUM, TURNS};
-use super::{try_vec, Net, Target, Task, AWAY};
+use super::{try_vec, Net, Target, Task, AWAY, WARM};
 use crate::engine::{Device, NetEnter, NetGoal, NetPlan, NetRates, NetWays, Nets};
 use crate::error::Result;
 use crate::nn::optim::schedule;
@@ -73,7 +73,7 @@ impl Task<'_> {
 
     /// The rates of step `at` of `steps`, as `Dense::step` has them.
     fn rates(&self, at: usize, steps: usize) -> NetRates {
-        let lr = schedule::one_cycle(self.rate, steps, 0.3, at);
+        let lr = schedule::one_cycle(self.rate, steps, WARM, at);
         let step = i32::try_from(at + 1).unwrap_or(i32::MAX);
         let [c1, c2] = BETAS.map(|b| 1.0 - b.powi(step));
         let bends = lr * BENDS / (self.bases[0].weights() as f64).sqrt();
