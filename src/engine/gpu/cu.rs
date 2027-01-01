@@ -163,7 +163,7 @@ pub(super) struct Cu {
     blas: Option<(Blas, Handle)>,
     options: Vec<CString>,
     dialect: Dialect,
-    /// Its processors, if they multiply small matrices of 19 bits.
+    /// Its processors, if they multiply small matrices of 16 bits.
     cores: usize,
     /// The compiled kernels by source. Also held while compiling: the
     /// compiler of ROCm 5 does not take two programs at once.

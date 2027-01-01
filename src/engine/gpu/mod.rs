@@ -31,7 +31,7 @@ mod whole;
 
 pub(super) use mem::Mem;
 #[cfg(test)]
-pub(crate) use nets::{school, school_names};
+pub(crate) use nets::{school, school_names, tensor_cores};
 pub(crate) use nets::{
     Enter as NetEnter, Goal as NetGoal, Marks as NetMarks, Nets, Plan as NetPlan,
     Rates as NetRates, Ways as NetWays, KNOTS,
@@ -103,7 +103,7 @@ trait Driver: Send + Sync {
         params: &[i32],
         errors: u64,
     ) -> Result<()>;
-    /// How many processors it has that multiply small matrices of 19 bits, as
+    /// How many processors it has that multiply small matrices of 16 bits, as
     /// NVIDIA's have since Ampere.
     fn cores(&self) -> usize {
         0

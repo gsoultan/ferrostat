@@ -7,9 +7,11 @@
 // would go wrong quietly:
 //
 // - Every buffer ends at a page that cannot be touched, and starts full of
-//   NaN.
+//   NaN. So does what a group shares.
 // - All threads of a group must reach the same barrier, and all of a wave
 //   the same shuffle or product.
+// - From one barrier to the next each wave runs by itself, now one first and
+//   now another, so that a missing barrier changes the results.
 // - Work is queued, and runs when the host waits. Freed memory is gone at
 //   once.
 //
@@ -61,6 +63,7 @@ inline float sinpi_(float x) {
 struct Sys_ {
 	void (*wait)(int);
 	float (*down)(float, unsigned, int, int);
+	float (*across)(float, unsigned, int);
 	void (*product)(float *, const unsigned *, const unsigned *, int);
 	unsigned tid, bid, dim;
 };
@@ -75,7 +78,7 @@ const char *const CUDA = R"(
 #define __global__
 #define __launch_bounds__(n)
 #define __align__(n) __attribute__((aligned(n)))
-#define __shared__ static
+#define __shared__ static __attribute__((section("shared_")))
 #define __syncthreads() sys_->wait(__LINE__)
 #define __syncwarp() (void)sys_->down(0.0f, 0, 32, __LINE__)
 struct Idx_ { unsigned x; };
@@ -115,6 +118,53 @@ inline void floats2_(unsigned w, float &x, float &y) {
 	__builtin_memcpy(v, &w, 4);
 	x = v[0], y = v[1];
 }
+// Of two numbers of 16 bits each: their sums, as far as they are from 0 to 1;
+// their products, of the first no more than 28,672; the first, no larger than
+// such numbers can be; and (1 - x) * y + (1 + x).
+inline unsigned share2_(unsigned x, unsigned y) {
+	_Float16 a[2], b[2];
+	unsigned r;
+	__builtin_memcpy(a, &x, 4);
+	__builtin_memcpy(b, &y, 4);
+	for (int i = 0; i < 2; i++) {
+		_Float16 s = (_Float16)((float)a[i] + (float)b[i]);
+		a[i] = s > 0 ? s < 1 ? s : (_Float16)1 : (_Float16)0;
+	}
+	__builtin_memcpy(&r, a, 4);
+	return r;
+}
+inline unsigned times2_(unsigned x, unsigned y) {
+	_Float16 a[2], b[2];
+	unsigned r;
+	__builtin_memcpy(a, &x, 4);
+	__builtin_memcpy(b, &y, 4);
+	for (int i = 0; i < 2; i++) a[i] = (_Float16)(fmaxf(fminf((float)a[i], 28672.0f), -28672.0f) * (float)b[i]);
+	__builtin_memcpy(&r, a, 4);
+	return r;
+}
+inline unsigned least2_(unsigned x) {
+	_Float16 a[2];
+	unsigned r;
+	__builtin_memcpy(a, &x, 4);
+	for (int i = 0; i < 2; i++) a[i] = (_Float16)fminf((float)a[i], 65504.0f);
+	__builtin_memcpy(&r, a, 4);
+	return r;
+}
+inline unsigned rise2_(unsigned x, unsigned y) {
+	_Float16 a[2], b[2];
+	unsigned r;
+	__builtin_memcpy(a, &x, 4);
+	__builtin_memcpy(b, &y, 4);
+	for (int i = 0; i < 2; i++) a[i] = (_Float16)((float)(_Float16)(1.0f - (float)a[i]) * (float)b[i] + (float)(_Float16)(1.0f + (float)a[i]));
+	__builtin_memcpy(&r, a, 4);
+	return r;
+}
+inline float whole_(unsigned v) {
+	_Float16 x;
+	__builtin_memcpy(&x, &v, 2);
+	return x;
+}
+inline float __shfl_xor_sync(unsigned, float v, unsigned d) { return sys_->across(v, d, __LINE__); }
 template <class... A, int... I> void call_(void (*f)(A...), void **a, Seq_<I...>) { f(*(A *)a[I]...); }
 template <class... A> void call_(void (*f)(A...), void **a) { call_(f, a, typename Make_<sizeof...(A)>::T()); }
 )";
@@ -126,7 +176,7 @@ typedef _Float16 half;
 #define thread
 #define device
 #define constant const
-#define threadgroup static
+#define threadgroup static __attribute__((section("shared_")))
 struct float4 {
 	float v[4];
 	float& operator[](int i) { return v[i]; }
@@ -161,7 +211,13 @@ template <class... A, int... I> void call_(void (*f)(A...), void **a, Seq_<I...>
 template <class... A> void call_(void (*f)(A...), void **a) { call_(f, a, typename Make_<sizeof...(A)>::T()); }
 )";
 
-const char *const END = "\nextern \"C\" void run_(void **a) { call_(k, a); }\n";
+// How a kernel is called, and from where to where what its groups share lies.
+const char *const END = R"(
+extern "C" void run_(void **a) { call_(k, a); }
+extern char __start_shared_[] __attribute__((weak, visibility("hidden")));
+extern char __stop_shared_[] __attribute__((weak, visibility("hidden")));
+extern "C" { char *ends_[2] = {__start_shared_, __stop_shared_}; }
+)";
 
 // --- Compiling ---
 
@@ -193,17 +249,31 @@ void swap(std::string &src, const std::string &begins, const std::string &with) 
 }
 
 void swap(std::string &src) {
-	const std::string mma = "asm volatile(\"mma.sync.aligned.";
-	const std::string call = "sys_->product(c, a_, b_, ";
-	swap(src, mma + "m16n8k8.row.col.f32.tf32.tf32.f32 ",
-		"unsigned a_[] = {ubits(a0), ubits(a1), ubits(a2), ubits(a3)}, b_[] = {ubits(b0), ubits(b1)}; " + call + "8);");
-	swap(src, mma + "m16n8k16.row.col.f32.f16.f16.f32 ",
-		"unsigned a_[] = {a0, a1, a2, a3}, b_[] = {b0, b1}; " + call + "16);");
+	const std::string mma = "asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},";
+	const std::string factors = "unsigned a_[] = {a0, a1, a2, a3}, b_[] = {b0, b1}; ";
+	swap(src, mma + "{%0,", factors + "sys_->product(c, a_, b_, __LINE__);");
+	swap(src, mma + "{%10,", factors + "__builtin_memcpy(d, c, 16); sys_->product(d, a_, b_, __LINE__);");
 	swap(src, "asm(\"{ .reg .b16 a, b; cvt.rn.f16.f32 a, %1;", "r = half2_(x, y);");
 	swap(src, "asm(\"{ .reg .b16 a, b; mov.b32 {a, b}, %2;", "floats2_(w, x, y);");
 	swap(src, "asm(\"ex2.approx.ftz.f32 ", "r = exp2(x);");
+	// As far off as NVIDIA says that theirs may be.
+	swap(src, "asm(\"tanh.approx.f32 ", "r = tanh(x) * (1.0f + 0x1p-11f * sin(1000.0f * x));");
 	swap(src, "asm(\"rcp.approx.ftz.f32 ", "r = 1.0f / x;");
 	swap(src, "asm(\"rsqrt.approx.ftz.f32 ", "r = 1.0f / sqrtf(x);");
+	swap(src, "asm(\"{ .reg .b16 a, b; mov.b32 {a, b}, %1; cvt.f32.f16 %0, a;", "r = whole_(x);");
+	swap(src, "asm(\"{ .reg .b16 a, b; mov.b32 {a, b}, %1; cvt.f32.f16 %0, b;", "r = whole_(x >> 16);");
+	swap(src, "asm(\"prmt.b32 %0, %1, %2, 0x5410;", "r = (x & 0xffffu) | y << 16;");
+	swap(src, "asm(\"prmt.b32 %0, %1, %2, 0x7632;", "r = x >> 16 | (y & 0xffff0000u);");
+	swap(src, "asm(\"add.rn.sat.f16x2 ", "r = share2_(x, y);");
+	swap(src, "asm(\"{ .reg .b32 a, b; min.f16x2 a,", "r = times2_(x, y);");
+	swap(src, "asm(\"min.f16x2 ", "r = least2_(x);");
+	swap(src, "asm(\"{ .reg .b32 a, b; sub.rn.f16x2 a,", "r = rise2_(t, y);");
+	swap(src, "asm(\"{ .reg .b16 a, b; .reg .b32 c; mov.b32 {a, b}, %1; mov.b32 c, {a, a};",
+		"r = share2_((p & 0xffffu) * 0x10001u, from);");
+	swap(src, "asm(\"{ .reg .b16 a, b; .reg .b32 c; mov.b32 {a, b}, %1; mov.b32 c, {b, b};",
+		"r = share2_((p >> 16) * 0x10001u, from);");
+	swap(src, "asm volatile(\"prefetch.global.L1 ", "(void)*(const volatile char *)p;");
+	swap(src, "asm(\"ld.global.L1::no_allocate.v4.b32 ", "__builtin_memcpy(r.v, p, 16);");
 }
 
 // Dies if NVIDIA's compiler, where there is one, does not take a kernel.
@@ -273,6 +343,7 @@ const size_t STACK = 64 << 10;
 struct Sys {
 	void (*wait)(int);
 	float (*down)(float, unsigned, int, int);
+	float (*across)(float, unsigned, int);
 	void (*product)(float *, const unsigned *, const unsigned *, int);
 	unsigned tid, bid, dim;
 };
@@ -280,11 +351,12 @@ struct Sys {
 struct Kernel {
 	void (*run)(void **);
 	Sys **sys;
+	char **shared;
 	int args, words;
 	bool waits;
 };
 
-enum State { READY, BARRIER, SHUFFLE, PRODUCT, DONE };
+enum State { NEW, READY, BARRIER, SHUFFLE, PRODUCT, DONE };
 
 Sys sys;
 jmp_buf home, at[THREADS];
@@ -301,6 +373,7 @@ struct Part {
 char *stacks;
 const Kernel *running;
 void **arguments;
+ucontext_t begin[THREADS];
 
 void block(State s, int l) {
 	unsigned t = sys.tid;
@@ -320,11 +393,20 @@ float down(float v, unsigned d, int w, int l) {
 	return got[t];
 }
 
-void product(float *c, const unsigned *a, const unsigned *b, int k) {
+float across(float v, unsigned d, int l) {
+	unsigned t = sys.tid;
+	value[t] = v;
+	from[t] = t ^ d;
+	wave[t] = 32;
+	block(SHUFFLE, l);
+	return got[t];
+}
+
+void product(float *c, const unsigned *a, const unsigned *b, int l) {
 	unsigned t = sys.tid;
 	parts[t] = {c, a, b};
 	wave[t] = 32;
-	block(PRODUCT, k);
+	block(PRODUCT, l);
 }
 
 float small(unsigned h) {
@@ -340,43 +422,29 @@ float small(unsigned h) {
 	return all[h];
 }
 
-// Of a wave whose threads are at one product of `k` numbers each, 8 of 19 bits
-// or 16 of 16.
-void multiply(const Part *p, int k) {
+// Of a wave whose threads are at one product, of 16 numbers of 16 bits for each
+// of its results.
+void multiply(const Part *p) {
 	float a[16][16], b[16][8];
-	auto wide = [](unsigned v) {
-		float f;
-		v &= 0xffffe000u;
-		memcpy(&f, &v, 4);
-		return f;
-	};
 	for (int t = 0; t < 32; t++) {
 		int g = t / 4, l = t % 4;
 		for (int i = 0; i < 4; i++) {
 			unsigned v = p[t].a[i];
-			int row = g + i % 2 * 8, col = i / 2;
-			if (k == 8) {
-				a[row][l + 4 * col] = wide(v);
-			} else {
-				a[row][2 * l + 8 * col] = small(v & 0xffff);
-				a[row][2 * l + 8 * col + 1] = small(v >> 16);
-			}
+			int row = g + i % 2 * 8, col = 2 * l + i / 2 * 8;
+			a[row][col] = small(v & 0xffff);
+			a[row][col + 1] = small(v >> 16);
 		}
 		for (int i = 0; i < 2; i++) {
 			unsigned v = p[t].b[i];
-			if (k == 8) {
-				b[l + 4 * i][g] = wide(v);
-			} else {
-				b[2 * l + 8 * i][g] = small(v & 0xffff);
-				b[2 * l + 8 * i + 1][g] = small(v >> 16);
-			}
+			b[2 * l + 8 * i][g] = small(v & 0xffff);
+			b[2 * l + 8 * i + 1][g] = small(v >> 16);
 		}
 	}
 	for (int t = 0; t < 32; t++)
 		for (int i = 0; i < 4; i++) {
 			int row = t / 4 + i / 2 * 8, col = t % 4 * 2 + i % 2;
 			double s = p[t].c[i];
-			for (int j = 0; j < k; j++) s += (double)a[row][j] * b[j][col];
+			for (int j = 0; j < 16; j++) s += (double)a[row][j] * b[j][col];
 			p[t].c[i] = (float)s;
 		}
 }
@@ -387,39 +455,67 @@ void fiber() {
 	_longjmp(home, 1);
 }
 
+// Runs each of some threads until it waits.
+void run(int from, int to) {
+	for (int t = from; t < to; t++) {
+		if (state[t] != NEW && state[t] != READY) continue;
+		const bool fresh = state[t] == NEW;
+		sys.tid = t;
+		if (_setjmp(home)) continue;
+		if (fresh) setcontext(&begin[t]);
+		_longjmp(at[t], 1);
+	}
+}
+
+// Does the shuffles and products that whole waves among some threads wait for.
+// Tells whether there were any.
+bool settle(int from, int to) {
+	bool any = false;
+	for (int t = from; t < to; t++) {
+		const int w = wave[t];
+		if ((state[t] != SHUFFLE && state[t] != PRODUCT) || t % w || t + w > to) continue;
+		for (int i = t; i < t + w; i++)
+			if (state[i] != state[t] || line[i] != line[t]) die("a wave does not shuffle together");
+		if (state[t] == PRODUCT) multiply(parts + t);
+		else for (int i = t; i < t + w; i++) got[i] = value[::from[i]];
+		for (int i = t; i < t + w; i++) state[i] = READY;
+		any = true;
+	}
+	return any;
+}
+
 void group(const Kernel &k, void **args, unsigned bid) {
 	const int size = (int)sys.dim;
 	sys.bid = bid;
+	memset(k.shared[0], 0xff, (size_t)(k.shared[1] - k.shared[0]));
 	if (!k.waits) {
 		for (sys.tid = 0; sys.tid < sys.dim; sys.tid++) k.run(args);
 		return;
 	}
 	running = &k;
 	arguments = args;
-	static ucontext_t start[THREADS], back;
+	static ucontext_t back;
 	if (!stacks) {
 		stacks = (char *)mmap(0, STACK * THREADS, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 		if (stacks == MAP_FAILED) die("no memory for stacks");
 	}
 	for (int t = 0; t < size; t++) {
-		getcontext(&start[t]);
-		start[t].uc_stack.ss_sp = stacks + t * STACK;
-		start[t].uc_stack.ss_size = STACK;
-		start[t].uc_link = &back;
-		makecontext(&start[t], fiber, 0);
-		state[t] = READY;
+		getcontext(&begin[t]);
+		begin[t].uc_stack.ss_sp = stacks + t * STACK;
+		begin[t].uc_stack.ss_size = STACK;
+		begin[t].uc_link = &back;
+		makecontext(&begin[t], fiber, 0);
+		state[t] = NEW;
 	}
-	for (bool first = true;; first = false) {
-		for (int t = 0; t < size; t++) {
-			if (state[t] != READY) continue;
-			sys.tid = t;
-			if (!_setjmp(home)) {
-				if (first) setcontext(&start[t]);
-				_longjmp(at[t], 1);
-			}
+	const unsigned waves = (unsigned)(size + 31) / 32;
+	for (unsigned turn = bid;; turn++) {
+		for (unsigned i = 0; i < waves; i++) {
+			const unsigned w = (turn + (turn / waves % 2 ? waves - i : i)) % waves;
+			const int from = (int)w * 32, to = from + 32 < size ? from + 32 : size;
+			do run(from, to);
+			while (settle(from, to));
 		}
 		int done = 0, barrier = 0;
-		bool moved = false;
 		for (int t = 0; t < size; t++) {
 			done += state[t] == DONE;
 			barrier += state[t] == BARRIER && line[t] == line[0];
@@ -429,17 +525,7 @@ void group(const Kernel &k, void **args, unsigned bid) {
 			for (int t = 0; t < size; t++) state[t] = READY;
 			continue;
 		}
-		for (int t = 0; t < size; t++) {
-			if ((state[t] != SHUFFLE && state[t] != PRODUCT) || t % wave[t]) continue;
-			int w = wave[t];
-			for (int i = t; i < t + w; i++)
-				if (state[i] != state[t] || line[i] != line[t]) die("a wave does not shuffle together");
-			if (state[t] == PRODUCT) multiply(parts + t, line[t]);
-			else for (int i = t; i < t + w; i++) got[i] = value[from[i]];
-			for (int i = t; i < t + w; i++) state[i] = READY;
-			moved = true;
-		}
-		if (!moved) die("not all threads of a group reach a barrier");
+		if (!settle(0, size)) die("not all threads of a group reach a barrier");
 	}
 }
 
@@ -533,6 +619,7 @@ int launch(void *f, unsigned groups, unsigned threads, void **args) {
 		*k.sys = &sys;
 		sys.wait = wait;
 		sys.down = down;
+		sys.across = across;
 		sys.product = product;
 		sys.dim = threads;
 		for (unsigned b = 0; b < groups; b++) group(k, a.data(), b);
@@ -662,8 +749,9 @@ int cuModuleGetFunction(void **f, void *lib, const char *) {
 	Kernel *l = new Kernel;
 	l->run = (void (*)(void **))dlsym(lib, "run_");
 	l->sys = (Sys **)dlsym(lib, "sys_");
+	l->shared = (char **)dlsym(lib, "ends_");
 	int *about = (int *)dlsym(lib, "about_");
-	if (!l->run || !l->sys || !about) die("a kernel lacks its parts");
+	if (!l->run || !l->sys || !l->shared || !about) die("a kernel lacks its parts");
 	l->args = about[0];
 	l->words = about[1];
 	l->waits = about[2];

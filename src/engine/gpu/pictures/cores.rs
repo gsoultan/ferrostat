@@ -20,7 +20,6 @@ mod forward;
 
 pub(super) use forward::{plain, seated, squares, Forward};
 
-use super::super::cores::step;
 use super::super::dialect::{Dialect, Ty, GROUP};
 use super::super::text::{bits, int, Text};
 use super::super::{Driver, Mem};
@@ -122,11 +121,56 @@ const HELP: &str = "
 #define WAVES (GROUP / 32)
 #define PRAGMA(x) _Pragma(#x)
 #define SOME(n) PRAGMA(unroll n)
+#define FULL PRAGMA(unroll)
+struct __align__(16) Four { float v[4]; };
+struct __align__(8) Two { float v[2]; };
 struct __align__(8) Pair { uint v[2]; };
+#define LD4(p) (*(const Four*)(p))
+#define LD2(p) (*(const Two*)(p))
+DECL void put2(float* p, float a, float b) { Two v; v.v[0] = a; v.v[1] = b; *(Two*)p = v; }
 DECL Pair take2(const uint* from) { return *(const Pair*)from; }
 DECL void lay2(uint* to, uint x, uint y) { Pair v; v.v[0] = x; v.v[1] = y; *(Pair*)to = v; }
 
-/// Two numbers of 16 bits.
+/// Adds to `c` a block of 16 rows and 8 columns of a product of 16 numbers of 16
+/// bits for each. All threads of a wave call it together.
+DECL void mma16(float (&c)[4], uint a0, uint a1, uint a2, uint a3, uint b0, uint b1) {
+	asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\"
+		: \"+f\"(c[0]), \"+f\"(c[1]), \"+f\"(c[2]), \"+f\"(c[3])
+		: \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1));
+}
+template <int A, int B>
+DECL void clear(float (&g)[A][B]) { FULL EACH(i, A) FULL EACH(j, B) g[i][j] = 0.0f; }
+template <int A, int B, int C>
+DECL void clear(float (&g)[A][B][C]) { FULL EACH(i, A) clear(g[i]); }
+/// A thread's wave, its place there, and that place as one of eight by four.
+struct Lane { int wave, own, g, l; };
+DECL Lane lane_(int tid) {
+	Lane t;
+	t.wave = tid / 32;
+	t.own = tid % 32;
+	t.g = t.own / 4;
+	t.l = t.own % 4;
+	return t;
+}
+
+/// 2 to a power, and one over a number, about.
+DECL float two_to(float x) {
+	float r;
+	asm(\"ex2.approx.ftz.f32 %0, %1;\" : \"=f\"(r) : \"f\"(x));
+	return r;
+}
+DECL float one_over(float x) {
+	float r;
+	asm(\"rcp.approx.ftz.f32 %0, %1;\" : \"=f\"(r) : \"f\"(x));
+	return r;
+}
+
+/// Two numbers of 16 bits, and a word of them.
+DECL uint half2(float x, float y) {
+	uint r;
+	asm(\"{ .reg .b16 a, b; cvt.rn.f16.f32 a, %1; cvt.rn.f16.f32 b, %2; mov.b32 %0, {a, b}; }\" : \"=r\"(r) : \"f\"(x), \"f\"(y));
+	return r;
+}
 DECL void floats2(uint w, float& x, float& y) {
 	asm(\"{ .reg .b16 a, b; mov.b32 {a, b}, %2; cvt.f32.f16 %0, a; cvt.f32.f16 %1, b; }\" : \"=f\"(x), \"=f\"(y) : \"r\"(w));
 }
@@ -879,7 +923,7 @@ fn sources(d: Dialect, colours: usize, bytes: bool) -> [String; 11] {
             params,
             body,
         };
-        super::source(d, &consts, &[step::HELP, HELP], &t)
+        super::source(d, &consts, &[HELP], &t)
     };
     let map = |more: &[&'static str]| [&MAP[..], more].concat();
     let leave = |pool| make(pool, &[I, I, F], &[I], &map(&["out"]), LEAVE);

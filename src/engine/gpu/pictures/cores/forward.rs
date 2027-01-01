@@ -10,7 +10,6 @@
 //! the first Gram matrix. So the steps work out their product, small matrices all
 //! of them, and the gradient itself takes part in the first product and the last.
 
-use super::super::super::cores::step;
 use super::super::super::dialect::{Dialect, Ty, GROUP};
 use super::super::super::text::{bits, bytes, int, Text};
 use super::super::super::{Driver, Mem};
@@ -386,7 +385,7 @@ fn sources(d: Dialect) -> [String; 6] {
             params,
             body,
         };
-        super::super::source(d, "", &[step::HELP, HELP, MORE], &t)
+        super::super::source(d, "", &[HELP, MORE], &t)
     };
     // These write only to what the table names.
     let all = |params: &[&str], body: &str| make(&[], &[I], &[&["layers"], params].concat(), body);
