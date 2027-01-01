@@ -555,6 +555,9 @@ impl<T: Float> Module<T> for BatchNorm {
         }
         Ok(y)
     }
+    fn lets_go(&self) -> bool {
+        true
+    }
     fn params(&self) -> Vec<Var> {
         vec![self.gamma, self.beta]
     }
@@ -655,6 +658,7 @@ impl<T: Float> Module<T> for Activation {
     fn forward_own(&mut self, tape: &mut Tape<T>, x: Var) -> Result<Var> {
         match *self {
             Activation::Relu => tape.relu_own(x),
+            Activation::Relu6 => tape.relu6_own(x),
             Activation::Tanh => tape.tanh_own(x),
             Activation::Sigmoid => tape.sigmoid_own(x),
             Activation::Flatten => {
@@ -673,11 +677,7 @@ impl<T: Float> Module<T> for Activation {
         };
         match *self {
             Activation::Relu => tape.relu(x),
-            Activation::Relu6 => {
-                let r = tape.relu(x)?;
-                let six = tape.input_fn(&[], |_| T::from_f64(6.0))?;
-                tape.minimum(r, six)
-            }
+            Activation::Relu6 => tape.relu6(x),
             Activation::LeakyRelu(s) => tape.leaky_relu(x, T::from_f64(s)),
             Activation::Gelu => tape.gelu(x),
             Activation::Silu => tape.silu(x),

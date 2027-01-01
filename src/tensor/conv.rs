@@ -58,6 +58,7 @@ macro_rules! simd {
     (@go $go:ident [$g:ident] $s:path, $($arg:ident),*) => { $go::<$s>($($arg),*) };
 }
 
+mod depth;
 #[cfg(target_arch = "x86_64")]
 mod pool;
 mod winograd;
@@ -740,6 +741,9 @@ fn convolve(cv: &Conv, x: &[f32], w: &[f32], flip: bool, out: &mut [f32]) -> Res
     if cv.winograd() {
         return winograd::forward(kern(), cv, x, w, flip, out);
     }
+    if let Some(f) = depth::Frame::of(cv) {
+        return depth::forward(cv, &f, x, w, flip, out);
+    }
     let g = kern();
     let (taps, oo) = (cv.taps(), cv.positions());
     let ck = cv.c * taps;
@@ -822,6 +826,9 @@ fn convolve(cv: &Conv, x: &[f32], w: &[f32], flip: bool, out: &mut [f32]) -> Res
 /// [`image_grad`] for any stride: products of the transposed weights with
 /// the output's gradient, added up where windows overlap.
 fn spread(cv: &Conv, dy: &[f32], w: &[f32], out: &mut [f32]) -> Result<()> {
+    if let Some(f) = depth::Frame::of(cv) {
+        return depth::image_grad(cv, &f, dy, w, out);
+    }
     let g = kern();
     let (taps, oo, plane) = (cv.taps(), cv.positions(), cv.image());
     let ck = cv.c * taps;
@@ -936,6 +943,9 @@ pub(crate) fn weight_grad(cv: &Conv, x: &[f32], dy: &[f32], out: &mut [f32]) -> 
     }
     if cv.winograd() {
         return winograd::weight_grad(kern(), cv, x, dy, out);
+    }
+    if let Some(f) = depth::Frame::of(cv) {
+        return depth::weight_grad(cv, &f, x, dy, out);
     }
     let g = kern();
     let (oo, ck, img) = (cv.positions(), cv.c * cv.taps(), cv.c * cv.image());
@@ -1276,6 +1286,70 @@ mod tests {
             if slow && cv.n * cv.c > 100 {
                 continue;
             }
+            check(&cv, &mut rng);
+        }
+    }
+
+    #[test]
+    fn one_channel_by_itself_matches_the_definition() {
+        let mut rng = Rng::seed_from_u64(7);
+        let slow = cfg!(debug_assertions);
+        for _ in 0..if slow { 60 } else { 600 } {
+            let mut r = |n: usize| (rng.next_u64() % n as u64) as usize;
+            let dims = 1 + r(3);
+            let mut cv = Conv {
+                n: 1 + r(3),
+                g: 1 + r(6),
+                c: 1,
+                m: 1,
+                k: [1; 3],
+                stride: [1; 3],
+                dil: [1; 3],
+                pad: [0; 3],
+                i: [1; 3],
+                o: [1; 3],
+            };
+            for d in 3 - dims..3 {
+                cv.k[d] = 1 + r(if dims == 3 { 3 } else { 7 });
+                cv.stride[d] = 1 + r(4);
+                cv.dil[d] = 1 + r(3);
+                let span = cv.dil[d] * (cv.k[d] - 1) + 1;
+                cv.pad[d] = r(span + 1);
+                cv.i[d] = 1 + r(if d == 2 { 40 } else { 9 });
+                // Windows need not reach the end of the image.
+                let room = cv.i[d] + cv.pad[d] + r(span + 1);
+                cv.o[d] = room.saturating_sub(span) / cv.stride[d] + 1;
+            }
+            assert!(depth::Frame::of(&cv).is_some(), "{cv:?}");
+            check(&cv, &mut rng);
+        }
+        // Enough work to run in parallel.
+        let base = Conv {
+            n: 5,
+            g: 24,
+            c: 1,
+            m: 1,
+            k: [1, 3, 3],
+            stride: [1; 3],
+            dil: [1; 3],
+            pad: [0, 1, 1],
+            i: [1, 48, 47],
+            o: [1, 48, 47],
+        };
+        let half = Conv {
+            stride: [1, 2, 2],
+            o: [1, 24, 24],
+            ..base
+        };
+        // So much padding that it would take more memory than the images do.
+        let far = Conv {
+            stride: [1, 900, 900],
+            pad: [0, 3000, 3000],
+            o: [1, 7, 7],
+            ..base
+        };
+        assert!(depth::Frame::of(&far).is_none());
+        for cv in [base, half, far] {
             check(&cv, &mut rng);
         }
     }

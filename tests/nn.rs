@@ -17,7 +17,7 @@ use ferrostat::nn::{
     Linear, Module, MultiheadAttention, Recurrent, RmsNorm, Sequential, TransformerBlock,
 };
 use ferrostat::random::Rng;
-use ferrostat::tensor::{Tape, Tensor, Var};
+use ferrostat::tensor::{Conv2d, Float, Tape, Tensor, Var};
 use ferrostat::StatError;
 
 include!("reference/nn_optim.rs");
@@ -542,6 +542,101 @@ fn layers_match_definitions_and_differentiate() {
 
 fn softplus(x: f64) -> f64 {
     x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+/// A convolution and its batch norm for images of 3 channels.
+fn normed<T: Float>(tape: &mut Tape<T>, seed: u64) -> (Conv2dLayer, BatchNorm) {
+    let mut rng = Rng::seed_from_u64(seed);
+    let spec = Conv2d {
+        padding: (1, 1),
+        ..Conv2d::default()
+    };
+    let conv = Conv2dLayer::with_spec(tape, 3, 3, (3, 3), spec, false, &mut rng).unwrap();
+    (conv, BatchNorm::new_2d(tape, 3).unwrap())
+}
+
+#[test]
+fn an_activation_can_take_the_place_of_what_batch_norm_gave_it() {
+    let x = randn(&[4, 3, 6, 7], 5);
+    let all = [
+        Activation::Relu,
+        Activation::Relu6,
+        Activation::Tanh,
+        Activation::Sigmoid,
+    ];
+    for act in all {
+        let run = |own: bool| {
+            let mut tape = Tape::<f64>::new();
+            let (mut conv, mut norm) = normed(&mut tape, 2);
+            let xv = tape.input(&x).unwrap();
+            let y = conv.forward(&mut tape, xv).unwrap();
+            let y = norm.forward(&mut tape, y).unwrap();
+            let mut act = act;
+            let y = if own {
+                act.forward_own(&mut tape, y).unwrap()
+            } else {
+                act.forward(&mut tape, y).unwrap()
+            };
+            let held = tape.memory();
+            let l = probe(&mut tape, y);
+            tape.backward(l).unwrap();
+            let values = tape.value(y).unwrap().data().to_vec();
+            let grads = tape.params().map(|p| tape.grad(p).unwrap().to_vec());
+            (values, grads.collect::<Vec<_>>(), held)
+        };
+        let (kept, own) = (run(false), run(true));
+        assert_eq!((kept.0, kept.1), (own.0, own.1), "{act:?}");
+        // One of the values that lie on the tape is gone: of the image, what
+        // the convolution and the norm made of it, and the activation's.
+        assert_eq!(kept.2 - own.2, x.numel() * size_of::<f64>(), "{act:?}");
+    }
+}
+
+#[test]
+fn a_network_can_answer_in_the_room_of_a_few_of_its_steps() {
+    let x = Tensor::<f32>::randn(&[2, 3, 16, 16], &mut Rng::seed_from_u64(6)).unwrap();
+    let mut tape = Tape::<f32>::new();
+    let mut net: Vec<_> = (0..12).map(|i| normed(&mut tape, i)).collect();
+    for (_, norm) in &mut net {
+        <BatchNorm as Module<f32>>::set_training(norm, false);
+    }
+    let all: usize = {
+        let of = |p: Var| tape.value(p).unwrap().numel();
+        tape.params().map(of).sum()
+    };
+    let mut answer = |tape: &mut Tape<f32>, keep: bool| {
+        tape.reset();
+        let mut y = tape.input(&x).unwrap();
+        for (conv, norm) in &mut net {
+            y = conv.forward(tape, y).unwrap();
+            y = norm.forward(tape, y).unwrap();
+            if keep {
+                y = tape.keep(y).unwrap();
+            }
+        }
+        tape.value(y).unwrap().data().to_vec()
+    };
+    let few = answer(&mut tape, true);
+    let of_values = tape.memory() - all * size_of::<f32>();
+    assert_eq!(of_values, 3 * x.numel() * size_of::<f32>());
+    assert_eq!(few, answer(&mut tape, false));
+    assert_eq!(tape.len(), 12 * 3 + 1 + 12 * 2);
+
+    // As much does when there is a limit, and a parameter stays where it is.
+    tape.set_memory_budget(Some(of_values + all * size_of::<f32>()));
+    tape.reset();
+    tape.trim();
+    assert_eq!(few, answer(&mut tape, true));
+    let p = tape.params().next().unwrap();
+    assert_eq!(tape.keep(p).unwrap(), p);
+    assert_eq!(tape.len(), 12 * 3);
+    // What another value has taken the place of is not there to keep.
+    let y = tape.input(&x).unwrap();
+    let y = net[0].1.forward(&mut tape, y).unwrap();
+    let z = Activation::Relu.forward_own(&mut tape, y).unwrap();
+    assert!(tape.keep(y).is_err());
+    assert!(tape.keep(z).is_ok());
+    assert!(tape.keep(z).is_err());
 }
 
 #[test]

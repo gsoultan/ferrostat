@@ -125,6 +125,41 @@ fn models_give_the_right_shapes() {
     .is_err());
 }
 
+/// What the tape holds after steps on `n` pictures of 32 by 32, in values.
+fn held<M: Model<f32>>(make: impl Fn(&mut Tape<f32>, &mut Rng) -> M, n: usize) -> usize {
+    let mut rng = Rng::seed_from_u64(9);
+    let mut t = Tape::new();
+    let mut m = make(&mut t, &mut rng);
+    let x = Tensor::<f32>::randn(&[n, 3, 32, 32], &mut rng).unwrap();
+    for _ in 0..3 {
+        t.reset();
+        t.clear_grads();
+        let x = t.input(&x).unwrap();
+        let y = m.forward(&mut t, x).unwrap();
+        let loss = t.mean_all(y).unwrap();
+        t.backward(loss).unwrap();
+    }
+    t.memory() / size_of::<f32>()
+}
+
+/// A network learns with little more than two values for each convolution: what
+/// it finds, and that after its batch norm, whose place the activation and the
+/// sum with what was before take. Its gradients take no more room than they need.
+///
+/// With a value for each of these steps, and gradients in whatever buffer was
+/// free, a picture took 15.3 and 1.4 million numbers.
+#[test]
+fn a_step_of_a_network_holds_no_value_twice() {
+    let o = VisionOptions::default().small().width(0.5);
+    let mobile = |t: &mut Tape<f32>, rng: &mut Rng| MobileNetV2::new(t, 5, o, rng).unwrap();
+    let residual = |t: &mut Tape<f32>, rng: &mut Rng| ResNet::resnet18(t, 5, o, rng).unwrap();
+    let each = |two: usize, eight: usize| (eight - two) / 6;
+    let mobile = each(held(mobile, 2), held(mobile, 8));
+    let residual = each(held(residual, 2), held(residual, 8));
+    assert!(mobile < 5_500_000, "{mobile} numbers a picture");
+    assert!(residual < 900_000, "{residual} numbers a picture");
+}
+
 #[test]
 fn boxes_iou_nms_and_average_precision() {
     let a = BBox::new(0.0, 0.0, 2.0, 2.0);

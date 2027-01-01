@@ -81,6 +81,7 @@ fn unary_gradients() {
         ("tanh", |t, a| t.tanh(a)),
         ("sigmoid", |t, a| t.sigmoid(a)),
         ("relu", |t, a| t.relu(a)),
+        ("relu6", |t, a| t.relu6(a)),
         ("leaky", |t, a| t.leaky_relu(a, 0.1)),
         ("gelu", |t, a| t.gelu(a)),
         ("silu", |t, a| t.silu(a)),
@@ -103,6 +104,21 @@ fn unary_gradients() {
     for (name, f) in pos {
         grad_check(name, std::slice::from_ref(&p), |t, v| f(t, v[0]).unwrap());
     }
+}
+
+#[test]
+fn relu6_stops_at_both_ends() {
+    let x = vec![-1.0, -0.0, 0.0, 2.5, 6.0, 7.0, f64::INFINITY];
+    let mut t = Tape::<f64>::new();
+    let v = t.leaf(Tensor::from_vec(&[7], x).unwrap(), true);
+    let y = t.relu6(v).unwrap();
+    let l = t.sum_all(y).unwrap();
+    t.backward(l).unwrap();
+    // The ends have no slope, as in PyTorch.
+    let want = [0.0, 0.0, 0.0, 2.5, 6.0, 6.0, 6.0];
+    assert_eq!(t.value(y).unwrap().data(), want);
+    let slope = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+    assert_eq!(t.grad(v).unwrap(), slope);
 }
 
 #[test]
