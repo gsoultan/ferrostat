@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased: boosted trees grow wholly on a GPU
+
+- The first trees of a boosted model, which have lines in their leaves, now grow on
+  the GPU as well, where the processor grew them before. The GPU adds up what the
+  lines are fitted to, and moves the rows' predictions along them. On nine made-up
+  tables the errors are about those of models trained on the processor.
+- A program that waits for an NVIDIA or AMD GPU looks for 50 µs whether it is done
+  and then sleeps, in place of keeping a core busy.
+- A program that gives such a GPU more than it does at the time also sleeps, before
+  the GPU's queue is full, for which the driver would keep the core busy.
+- `engine::device_clock` tells how long each kernel took on an NVIDIA or AMD GPU, and
+  how long the processor waited for it, if `FERROSTAT_CLOCK` is in the environment.
+
 ## Unreleased: boosted trees with lines in every round
 
 - Boosted trees for more than 50,000 rows now have lines in the leaves of all rounds,
@@ -30,19 +43,6 @@
   and Hopper, for half the energy, which is what holds such GPUs back.
 - What the processor does before and after it trains a network for pictures is spread
   over its cores, and a GPU no longer waits for weights laid out for the processor.
-
-## Unreleased: boosted trees grow wholly on a GPU
-
-- The first trees of a boosted model, which have lines in their leaves, now grow on
-  the GPU as well, where the processor grew them before. The GPU adds up what the
-  lines are fitted to, and moves the rows' predictions along them. On nine made-up
-  tables the errors are about those of models trained on the processor.
-- A program that waits for an NVIDIA or AMD GPU looks for 50 µs whether it is done
-  and then sleeps, in place of keeping a core busy.
-- A program that gives such a GPU more than it does at the time also sleeps, before
-  the GPU's queue is full, for which the driver would keep the core busy.
-- `engine::device_clock` tells how long each kernel took on an NVIDIA or AMD GPU, and
-  how long the processor waited for it, if `FERROSTAT_CLOCK` is in the environment.
 
 ## Unreleased: networks for pictures learn on tensor cores
 
