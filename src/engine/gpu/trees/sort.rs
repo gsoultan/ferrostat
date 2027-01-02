@@ -18,8 +18,7 @@ const PARTS: usize = SLOTS * 256;
 /// Rows that a thread gives their first scores.
 const FEW: usize = 4;
 
-/// The values of a table, how a device sorts them into bins, and what the scores of
-/// its rows start from.
+/// The values of a table, and how a device sorts them into bins.
 pub(crate) struct Values<'a> {
     /// Writes the values of some rows from a row on, those of a row side by side and
     /// missing ones NaN.
@@ -32,12 +31,6 @@ pub(crate) struct Values<'a> {
     /// By feature: the least and the largest that values count as, and how far from a
     /// bin's only value others count as it, in all and for each 1 of that value.
     pub ends: &'a [[f32; 4]],
-    /// By output: what scores start from.
-    pub base: &'a [f32],
-    /// The features whose values add to that, and for each what its values are taken
-    /// from and its slope by output.
-    pub on: &'a [usize],
-    pub slopes: &'a [f32],
 }
 
 /// How much of a 256th of its bin a value is moved up before it gets its part, as on
@@ -87,24 +80,25 @@ const SORT: &str = "
 	if (odd != 0) ADDG(o2, 1);
 ";
 
-/// The scores that rows start from. Buffers: scores; values, the features that add to
-/// them, what these are taken from and their slopes, ends, what all start from.
+/// The scores that rows start from, where values are in their bins. Buffers: scores;
+/// codes, places in bins, bins, features, the ones that add to the scores, what their
+/// values are taken from and their slopes, what all start from.
 const FIRST: &str = "
-	uint n = uint(@n), full = uint(@full), d = uint(@d), stride = uint(@stride);
+	uint n = uint(@n), stride = uint(@stride);
 	for (uint turn = 0; turn < FEW; turn++) {
 		uint r = (bid * FEW + turn) * GROUP + tid;
-		if (r >= full) return;
+		if (r >= stride) return;
 		float sum[OUTPUTS];
-		for (int c = 0; c < OUTPUTS; c++) sum[c] = r < n ? i4[c] : 0.0f;
+		for (int c = 0; c < OUTPUTS; c++) sum[c] = r < n ? i6[c] : 0.0f;
 		for (int e = 0; e < @on && r < n; e++) {
-			int f = i1[e];
-			float v = i0[r * d + uint(f)], lo = i3[4 * f], hi = i3[4 * f + 1];
-			if ((ubits(v) & 0x7fffffffu) > 0x7f800000u) continue;
-			const GLOBAL float* line = &i2[e * (OUTPUTS + 1)];
-			v = (v < lo ? lo : v > hi ? hi : v) - line[0];
+			uint f = uint(i4[e]), code = uint(i0[f * stride + r]);
+			if (int(code) == i3[2 * f] + 1) continue;
+			float from = i2[2 * (f * SLOTS + code)], by = i2[2 * (f * SLOTS + code) + 1];
+			const GLOBAL float* line = &i5[e * (OUTPUTS + 1)];
+			float v = from + (by > 0.0f ? (float(i1[f * stride + r]) + 0.5f) / by : 0.0f) - line[0];
 			for (int c = 0; c < OUTPUTS; c++) sum[c] += line[1 + c] * v;
 		}
-		for (int c = 0; c < OUTPUTS; c++) o0[uint(c) * stride + uint(@first) + r] = sum[c];
+		for (int c = 0; c < OUTPUTS; c++) o0[uint(c) * stride + r] = sum[c];
 	}
 ";
 
@@ -139,6 +133,21 @@ const SUMS: &str = "
 	}
 ";
 
+/// The same for all features by half of the rows and bin, and where there is an output
+/// for each class by class too, all of whose targets are 0. Buffers: sums; codes, targets.
+const HALVES: &str = "
+	uint n = uint(@n), stride = uint(@stride), d = uint(@d), f = bid % d;
+	uint at = f * stride, row = bid / d * SPAN + tid;
+	float from = fbits(uint(@from)), by = fbits(uint(@by));
+	for (uint r = row; r < row + SPAN && r < n; r += GROUP) {
+		float y = i1[r];
+		float v = (y - from) * by + float(r * 0x9E3779B9u) * 2.3283064e-10f;
+		int part = v > 0.0f ? v < 255.0f ? int(v) : 255 : 0, class_ = OUTPUTS > 1 ? int(y) : 0;
+		uint to = ((f * 2 + (r / 1024 & 1)) * SLOTS + uint(i0[at + r])) * OUTPUTS + uint(class_);
+		ADDTWO(o0 + 2 * to, 1, OUTPUTS > 1 ? 0 : part);
+	}
+";
+
 /// Where the values of some features go whose cuts have moved. Buffers: codes, places in
 /// bins; both by feature and part, which features.
 const SEND: &str = "
@@ -156,6 +165,7 @@ struct Kernels {
     first: u64,
     clear: u64,
     sums: u64,
+    halves: u64,
     send: u64,
 }
 
@@ -186,12 +196,7 @@ impl Kernels {
         let rows = ["n", "full", "d", "stride", "first"];
         let own = Arc::new(Self {
             sort: make(&[B, B, I], &[F, F, F, F, I], &rows, SORT)?,
-            first: make(
-                &[F],
-                &[F, I, F, F, F],
-                &[&rows[..], &["on"]].concat(),
-                FIRST,
-            )?,
+            first: make(&[F], &[B, B, F, I, I, F, F], &["n", "stride", "on"], FIRST)?,
             clear: make(&[I], &[], &["words"], CLEAR)?,
             sums: make(
                 &[I],
@@ -199,6 +204,7 @@ impl Kernels {
                 &["n", "stride", "on", "from", "by"],
                 SUMS,
             )?,
+            halves: make(&[I], &[B, F], &["n", "stride", "d", "from", "by"], HALVES)?,
             send: make(&[B, B], &[B, I], &["n", "stride", "on"], SEND)?,
         });
         all.push((Arc::clone(dev), k, Arc::clone(&own)));
@@ -217,33 +223,20 @@ fn to(mem: &mut Mem) -> Result<Part> {
 
 impl Forge {
     /// Sorts the values of a table that came without codes and scores into its bins and
-    /// the 256 parts of these, and gives its rows their first scores. `false` says that
-    /// a bin that should have one value has others, or that there is no room to sort in:
-    /// then nothing else may be asked for.
+    /// the 256 parts of these. `false` says that a bin that should have one value has
+    /// others, or that there is no room to sort in: then nothing else may be asked for.
     pub fn sort(&mut self, v: &Values<'_>) -> Result<bool> {
         let (n, d, k) = (self.plan.rows, self.plan.features, self.plan.outputs);
-        if v.cuts.len() != d * SLOTS
-            || v.bins.len() != d * SLOTS
-            || v.ends.len() != d
-            || v.base.len() != k
-            || v.slopes.len() != v.on.len() * (k + 1)
-            || v.on.iter().any(|&f| f >= d)
-        {
+        if v.cuts.len() != d * SLOTS || v.bins.len() != d * SLOTS || v.ends.len() != d {
             return Err(OTHER);
         }
         let own = Kernels::kept(&self.dev, k)?;
-        let with = |bytes: &[u8]| -> Result<Mem> {
-            let mut mem = Mem::new(&self.dev, bytes.len() / 4)?;
-            mem.write(bytes)?;
-            Ok(mem)
-        };
+        let with = |bytes: &[u8]| self.with(bytes);
         let (cuts, bins) = (
             with(bytes_of(v.cuts))?,
             with(bytes_of(v.bins.as_flattened()))?,
         );
         let ends = with(bytes_of(v.ends.as_flattened()))?;
-        let (base, slopes) = (with(bytes_of(v.base))?, with(bytes_of(v.slopes))?);
-        let on = self.list(v.on)?;
         let mut odd = with(&[0; 4])?;
         let stride = self.plan.stride();
         let (Ok(mut values), Ok(mut fine)) = (
@@ -274,20 +267,81 @@ impl Forge {
                 Part::all(&self.feats)?,
             ];
             let groups = full.div_ceil(SPAN) * d.div_ceil(WIDE);
-            self.run(own.sort, 1, groups, &bufs, &params)?;
-            let bufs = [
-                self.score.from(0)?,
-                Part::all(&values)?,
-                Part::all(&on)?,
-                Part::all(&slopes)?,
-                Part::all(&ends)?,
-                Part::all(&base)?,
-            ];
-            let params = [&params[..], &[int(v.on.len())]].concat();
-            self.run(own.first, 1, full.div_ceil(FEW * GROUP), &bufs, &params)
+            self.run(own.sort, 1, groups, &bufs, &params)
         })?;
-        self.fine = Some(fine);
+        (self.fine, self.places) = (Some(fine), Some(bins));
         Ok(odd.look()? == 0)
+    }
+
+    /// Gives rows that are sorted into bins their first scores: for each output its
+    /// `base`, and for each of the features `on` how far its values are from a number,
+    /// times a slope by output; `slopes` has that number and those.
+    pub fn first(&mut self, base: &[f32], on: &[usize], slopes: &[f32]) -> Result<()> {
+        let (n, d, k) = (self.plan.rows, self.plan.features, self.plan.outputs);
+        let (Some(fine), Some(bins)) = (&self.fine, &self.places) else {
+            return Err(OTHER);
+        };
+        if base.len() != k || slopes.len() != on.len() * (k + 1) || on.iter().any(|&f| f >= d) {
+            return Err(OTHER);
+        }
+        let own = Kernels::kept(&self.dev, k)?;
+        let (base, slopes) = (self.with(bytes_of(base))?, self.with(bytes_of(slopes))?);
+        let list = self.list(on)?;
+        let bufs = [
+            self.score.from(0)?,
+            Part::all(&self.codes)?,
+            Part::all(fine)?,
+            Part::all(bins)?,
+            Part::all(&self.feats)?,
+            Part::all(&list)?,
+            Part::all(&slopes)?,
+            Part::all(&base)?,
+        ];
+        let stride = self.plan.stride();
+        let params = [n, stride, on.len()].map(int);
+        self.run(own.first, 1, stride.div_ceil(FEW * GROUP), &bufs, &params)
+    }
+
+    /// For each feature, half of the first `most` rows and code, and where there is an
+    /// output for each class by class: the sum of the targets as [`Self::part_sums`] has
+    /// them, or 0 if there are classes, and how many there are.
+    pub fn halves(&mut self, [from, by]: [f32; 2], most: usize) -> Result<Vec<[u32; 2]>> {
+        let (n, d, k) = (
+            self.plan.rows.min(most),
+            self.plan.features,
+            self.plan.outputs,
+        );
+        let own = Kernels::kept(&self.dev, k)?;
+        let all = d * 2 * SLOTS * k * 2;
+        let mut sums = self.zeros(own.clear, all)?;
+        let bufs = [to(&mut sums)?, Part::all(&self.codes)?, Part::all(&self.y)?];
+        let bits = |v: f32| v.to_bits().cast_signed();
+        let params = [
+            int(n),
+            int(self.plan.stride()),
+            int(d),
+            bits(from),
+            bits(by),
+        ];
+        self.run(own.halves, 1, n.div_ceil(SPAN) * d, &bufs, &params)?;
+        let mut words = try_vec(all, 0.0f32)?;
+        sums.peek(&mut words)?;
+        let two = words.as_chunks::<2>().0.iter();
+        Ok(two.map(|two| two.map(f32::to_bits)).collect())
+    }
+
+    /// Memory with these words in it.
+    fn with(&self, bytes: &[u8]) -> Result<Mem> {
+        let mut mem = Mem::new(&self.dev, bytes.len() / 4)?;
+        mem.write(bytes)?;
+        Ok(mem)
+    }
+
+    /// `all` words of 0, by the kernel `clear`.
+    fn zeros(&self, clear: u64, all: usize) -> Result<Mem> {
+        let mut mem = Mem::new(&self.dev, all)?;
+        self.run(clear, 1, all.div_ceil(SPAN), &[to(&mut mem)?], &[int(all)])?;
+        Ok(mem)
     }
 
     /// Adds up the targets of the first `most` rows by part of the bins of the features
@@ -309,9 +363,7 @@ impl Forge {
         };
         let own = Kernels::kept(&self.dev, self.plan.outputs)?;
         let all = m * PARTS * 2;
-        let mut sums = Mem::new(&self.dev, all)?;
-        let groups = all.div_ceil(SPAN);
-        self.run(own.clear, 1, groups, &[to(&mut sums)?], &[int(all)])?;
+        let mut sums = self.zeros(own.clear, all)?;
         let list = self.list(on)?;
         let bufs = [
             to(&mut sums)?,
@@ -363,17 +415,15 @@ impl Forge {
         Ok(())
     }
 
-    /// Gives back what only sums by part and sending take.
+    /// Gives back what only sums by part, first scores and sending take.
     pub fn sorted(&mut self) {
-        self.fine = None;
+        (self.fine, self.places) = (None, None);
     }
 
     /// Numbers of features, for the device.
     fn list(&self, on: &[usize]) -> Result<Mem> {
-        let mut list = Mem::new(&self.dev, on.len())?;
         let on: Vec<u8> = on.iter().flat_map(|&f| int(f).to_ne_bytes()).collect();
-        list.write(&on)?;
-        Ok(list)
+        self.with(&on)
     }
 }
 
@@ -446,9 +496,6 @@ mod tests {
                     cuts: &cuts,
                     bins: &bins,
                     ends: &ends,
-                    base: &base,
-                    on: &[1, 4],
-                    slopes: &slopes,
                 };
                 let mut forge = Forge::over(dev, &t.plan, &[], &t.cuts, &t.y, &[]).unwrap();
                 assert!(forge.sort(&v).unwrap(), "{name}");
@@ -470,15 +517,19 @@ mod tests {
                         assert_eq!(places[f * stride + i], want, "{name} {f} {i}");
                     }
                 }
+                forge.first(&base, &[1, 4], &slopes).unwrap();
+                assert!(forge.first(&base, &[1, d], &slopes).is_err());
+                assert!(forge.first(&base, &[1], &slopes).is_err());
                 let scores = forge.score.mem.host().unwrap();
                 for (c, scores) in scores.chunks_exact(stride).enumerate() {
                     for (i, got) in scores.iter().enumerate() {
                         let part = |f: usize, mid: f32| {
-                            let v = value(f, i);
-                            let off = if v.is_nan() {
-                                0.0
-                            } else {
-                                v.clamp(-0.9, 0.95) - mid
+                            let row = f * stride + i;
+                            let [from, by] = bins[f * SLOTS + usize::from(codes[row])];
+                            let off = match by {
+                                _ if value(f, i).is_nan() => 0.0,
+                                0.0 => from - mid,
+                                _ => from + (f32::from(places[row]) + 0.5) / by - mid,
                             };
                             off * (mid + c as f32)
                         };
@@ -490,6 +541,26 @@ mod tests {
                         assert!((got - want).abs() < 1e-5, "{name} {c} {i}: {got} {want}");
                     }
                 }
+                // The targets' sums by half of the rows and bin, and by class.
+                let got = forge.halves([-5.0, 20.0], rows - 3).unwrap();
+                let mut want = vec![[0u32; 2]; d * 2 * SLOTS * k];
+                let whole = |i: usize, y: f32| {
+                    let up = (i as u32).wrapping_mul(0x9E37_79B9) as f32 * 2.328_306_4e-10;
+                    ((y + 5.0) * 20.0 + up).clamp(0.0, 255.0) as u32
+                };
+                for f in 0..d {
+                    for (i, &y) in t.y[..rows - 3].iter().enumerate() {
+                        let code = usize::from(codes[f * stride + i]);
+                        let cell = (f * 2 + i / 1024 % 2) * SLOTS + code;
+                        let (class, y) = match k {
+                            1 => (0, whole(i, y)),
+                            _ => (y as usize, 0),
+                        };
+                        let to = &mut want[cell * k + class];
+                        *to = [to[0] + y, to[1] + 1];
+                    }
+                }
+                assert!(got == want, "{name}");
                 // The targets' sums by part, and the rows sent elsewhere by it.
                 let on = [3, 1];
                 let sums = forge.part_sums(&on, [-5.0, 20.0], rows - 3).unwrap();
@@ -500,9 +571,7 @@ mod tests {
                 };
                 for e in 0..2 {
                     for (i, y) in t.y[..rows - 3].iter().enumerate() {
-                        let up = (i as u32).wrapping_mul(0x9E37_79B9) as f32 * 2.328_306_4e-10;
-                        let y = ((y + 5.0) * 20.0 + up).clamp(0.0, 255.0) as u32;
-                        want[at(e, i)] += 1 << 32 | u64::from(y);
+                        want[at(e, i)] += 1 << 32 | u64::from(whole(i, *y));
                     }
                 }
                 assert!(sums == want, "{name}");
@@ -534,7 +603,7 @@ mod tests {
                 let mut forge = Forge::over(dev, &t.plan, &[], &t.cuts, &t.y, &[]).unwrap();
                 let v = Values { fill: &fill, ..v };
                 assert!(!forge.sort(&v).unwrap(), "{name}");
-                assert!(forge.sort(&Values { base: &[], ..v }).is_err());
+                assert!(forge.sort(&Values { ends: &[], ..v }).is_err());
                 t.codes.clear();
             }
         }

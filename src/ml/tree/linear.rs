@@ -32,7 +32,7 @@ use std::sync::atomic::AtomicBool;
 const MOST: usize = 7;
 /// 1 and the features.
 const D: usize = MOST + 1;
-/// How much of what a leaf's slopes would find in noise is taken off them.
+/// How much of what a leaf's value and slopes would find in noise is taken off them.
 const SHRINK: f64 = 0.85;
 /// The most features of the line over all rows.
 const WIDEST: usize = 64;
@@ -60,6 +60,8 @@ const ROUND: [f64; 2] = [1e-9, 1e-12];
 const OWN: f64 = 1e-6;
 /// Rows taken together when the line over all rows is fitted.
 const CHUNK: usize = 1024;
+/// By half of the rows and code two sums.
+const HALVES: usize = 2 * 256 * 2;
 
 /// A line over all rows: its value at the features' means, its terms, and
 /// what each takes off the loss, as a split's gain.
@@ -87,8 +89,18 @@ impl Whole {
         (self.value, &self.terms)
     }
 
-    /// Each feature's part in the line, and what it gains.
-    pub fn gains(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+    /// Counts what `lines` take off the loss as their features' gains, for trees that
+    /// learn at this `rate`: in many steps, each of which leaves most for the next to
+    /// gain again, they would have gained as much.
+    pub fn count(lines: &[Self], rate: f64, importance: &mut [f64]) {
+        let left = (1.0 - rate).powi(2);
+        for (f, gain) in lines.iter().flat_map(Self::gains) {
+            importance[f] += gain / (1.0 - left).max(rate);
+        }
+    }
+
+    /// The features in the line, and what each gains.
+    fn gains(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
         (self.terms.iter().zip(&self.gains)).map(|(t, &g)| (t.feature as usize, g))
     }
 }
@@ -595,13 +607,14 @@ impl Sums {
         let [h, g, squares, rows] = self.all;
         let left = squares - self.right[0] * self.right[0] / weight - gain;
         let noise = left.max(0.0) / (rows - count - 1.0).max(1.0);
-        let keep = if gain > 0.0 {
-            (1.0 - SHRINK * count * noise / gain).max(0.0)
-        } else {
-            0.0
-        };
-        w[1..].iter_mut().for_each(|w| *w *= keep);
-        w[0] = -g / (h + lambda);
+        let keep = |gain: f64, count: f64| (1.0 - SHRINK * count * noise / gain).max(0.0);
+        let slopes = if gain > 0.0 { keep(gain, count) } else { 0.0 };
+        w[1..].iter_mut().for_each(|w| *w *= slopes);
+        // The same for the value: that of a few rows far from all others, or of a
+        // split found by chance, is mostly noise.
+        let own = g * g / h;
+        let value = if own > 0.0 { keep(own, 1.0) } else { 1.0 };
+        w[0] = -g / (h + lambda) * value;
         w.iter().all(|v| v.is_finite()).then_some((w, mean))
     }
 }
@@ -1264,17 +1277,22 @@ impl Liner {
     ///
     /// Features whose slope may be noise stay out. So do those along which
     /// the targets jump: trees do better there without a line, which they
-    /// would have to undo between the jumps.
+    /// would have to undo between the jumps. `halves` has the sums that tell, if
+    /// `bins` are not those of all rows.
     pub fn whole(
         &self,
         bins: &Bins,
         lambda: f64,
         shared: Shared<'_>,
         stat: impl Fn(usize) -> [f32; 2] + Sync,
-        score: impl Fn(f64) -> f64,
-        sure: f64,
+        (score, sure): (impl Fn(f64) -> f64, f64),
+        halves: Option<Vec<f64>>,
     ) -> Result<Whole> {
-        let on = self.straight(bins, shared, &stat, score, sure)?;
+        let halves = match halves {
+            Some(h) => h,
+            None => self.halves(bins, shared, &stat)?,
+        };
+        let on = self.straight(bins, &halves, score, sure);
         let m = on.len() + 2;
         let full = self.products(bins, shared, &on, stat)?;
         let weight = full[0];
@@ -1384,33 +1402,28 @@ impl Liner {
         Ok(idx)
     }
 
-    /// The features that a line over all rows may take: amounts along which
-    /// steps fitted to half the rows predict the other half clearly better on top
-    /// of a line than without, and of those the ones that tell the most.
-    fn straight(
+    /// By feature, half of the rows and code: the sum of the Hessians, and what that of
+    /// the gradients is less than 0.
+    fn halves(
         &self,
         bins: &Bins,
         shared: Shared<'_>,
         stat: impl Fn(usize) -> [f32; 2] + Sync,
-        score: impl Fn(f64) -> f64,
-        sure: f64,
-    ) -> Result<Vec<usize>> {
-        const CELLS: usize = 2 * 512;
-        let (n, d) = (bins.n, bins.d);
-        let count = runs(n);
-        let blocks = par::block_count(count * CHUNK, CELLS * d).min(count.max(1));
+    ) -> Result<Vec<f64>> {
+        let (n, d, count) = (bins.n, bins.d, bins.n.div_ceil(CHUNK));
+        let blocks = par::block_count(count * CHUNK, HALVES * d).min(count.max(1));
         let mut parts = try_vec(blocks, Vec::new())?;
         for p in &mut parts {
-            *p = try_vec(CELLS * d, 0.0f64)?;
+            *p = try_vec(HALVES * d, 0.0f64)?;
         }
         par::blocks(&mut parts, count, 4 * d * CHUNK, |own, sums| {
             let mut stats = [[0.0f32; 2]; CHUNK];
             for q in own {
-                let rows = run(q, n);
+                let rows = q * CHUNK..n.min((q + 1) * CHUNK);
                 let stats = &mut stats[..rows.len()];
                 (stats.iter_mut().zip(rows.clone())).for_each(|(s, i)| *s = stat(i));
                 let half = q % 2 * 512;
-                for (f, sums) in sums.as_chunks_mut::<CELLS>().0.iter_mut().enumerate() {
+                for (f, sums) in sums.as_chunks_mut::<HALVES>().0.iter_mut().enumerate() {
                     let sums = sums[half..half + 512].as_chunks_mut::<2>().0;
                     for (&c, s) in bins.column(f)[rows.clone()].iter().zip(&*stats) {
                         let o = &mut sums[usize::from(c)];
@@ -1420,11 +1433,23 @@ impl Liner {
                 }
             }
         });
-        let sums = first(parts);
-        let mut sums = sums;
+        let mut sums = first(parts);
         shared.sum(&mut sums)?;
+        Ok(sums)
+    }
+
+    /// The features that a line over all rows may take: amounts along which
+    /// steps fitted to half the rows predict the other half clearly better on top
+    /// of a line than without, and of those the ones that tell the most.
+    fn straight(
+        &self,
+        bins: &Bins,
+        halves: &[f64],
+        score: impl Fn(f64) -> f64,
+        sure: f64,
+    ) -> Vec<usize> {
         let mut told: Vec<(f64, usize)> = Vec::new();
-        for (f, sums) in sums.as_chunks::<CELLS>().0.iter().enumerate() {
+        for (f, sums) in halves.as_chunks::<HALVES>().0.iter().enumerate() {
             if bins.kinds.cats.get(f).is_some_and(|&c| c > 0) {
                 continue;
             }
@@ -1452,7 +1477,7 @@ impl Liner {
         }
         let mut on: Vec<usize> = told.iter().map(|t| t.1).collect();
         on.sort_unstable();
-        Ok(on)
+        on
     }
 
     /// Sums over all rows of products of two columns, the lower triangle of
@@ -1903,5 +1928,34 @@ fn find<L: Id>(t: &Tree, bins: &Bins, first: usize, leaves: &mut [L]) {
         for (j, l) in leaves.iter_mut().enumerate() {
             *l = L::of(t.leaf_binned(bins, first + j) as u32);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Sums, D, NONE};
+
+    /// A leaf's own value is the targets' mean where they agree, and less the more of
+    /// it that noise would say as well.
+    #[test]
+    fn values_that_may_be_noise_count_for_less() {
+        let value = |targets: &dyn Fn(usize) -> f64| {
+            let y: Vec<f64> = (0..100).map(targets).collect();
+            let (sum, squares) = (y.iter().sum::<f64>(), y.iter().map(|y| y * y).sum());
+            let mut s = Sums {
+                all: [100.0, -sum, squares, 100.0],
+                ..NONE
+            };
+            (s.square[0][0], s.right[0]) = (100.0, -sum);
+            s.solve(1, 0.0, &[0.0; D], &[0.0; D]).unwrap().0[0]
+        };
+        let sign = |i: usize| if i % 2 == 0 { 1.0 } else { -1.0 };
+        assert!((value(&|i| 5.0 + sign(i)) - 5.0).abs() < 2e-3);
+        // One of 100 is far from all others, and the mean is what it alone says.
+        let wild = value(&|i| if i == 0 { 100.0 } else { sign(i) / 10.0 });
+        assert!(wild > 0.0 && wild < 0.2, "{wild}");
+        // A mean of a tenth in noise of 1 is none.
+        assert_eq!(value(&|i| 0.05 + sign(i)), 0.0);
+        assert_eq!(value(&|_| 0.0), 0.0);
     }
 }

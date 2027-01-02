@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased: boosted trees err less on noisy targets
+
+- A leaf with a line in it counts for less the more its own value may be noise, as its
+  slopes did already. It matters for small leaves with a few targets far from all
+  others. On nine made-up tables, the error is 4% lower on average with a million rows
+  and 5% to 10% with 300,000. On 59 real tables it is the same, and on 14 large ones
+  0.2% higher, which is within chance.
+- The columns that the first line over a table of more than 200,000 rows takes are
+  chosen with all rows, where a sample of 200,000 chose them. On some tables that choice
+  was close to a coin toss, and a wrong one cost a fifth of the error.
+- A GPU that sorts the rows also adds up what that choice needs. Trained there, both
+  changes make the error on the tables of a million rows 8% lower on average.
+
 ## Unreleased: boosted trees start sooner, and trees and networks err less
 
 - On tables of more than 200,000 rows, cuts between bins move to where the targets of

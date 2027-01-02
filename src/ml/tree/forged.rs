@@ -6,7 +6,7 @@ use super::boost::Obj;
 use super::grow::{Node, Tree, NO_SET};
 use super::jumps::{self, Scale};
 use super::linear::{Draft, Liner, Sums, Whole};
-use crate::engine::{Device, Forge, Grad, Grown, TreePlan, Values, BATCH, MAX_DEPTH};
+use crate::engine::{Device, Forge, Grad, Grown, TreePlan, Values, BATCH, MAX_DEPTH, PAIRED};
 use crate::error::{Result, StatError};
 use crate::linalg::Matrix;
 use crate::ml::{par, try_vec};
@@ -19,18 +19,59 @@ const MAX_OUTPUTS: usize = 32;
 
 /// What trees start from.
 pub(super) enum Start<'a> {
-    /// The rows' scores, less `from` and output by output. The bins have the codes of
-    /// all rows.
-    Scores(&'a [f32]),
+    /// The rows' scores, less `from` and output by output, and each output's line over
+    /// them that these have. The bins have the codes of all rows.
+    Scores(&'a [f32], &'a [Whole]),
     /// A table that the device is to sort into bins, which are those of some of its
-    /// rows, how each feature gets there, and each output's score for all rows and line
-    /// over them.
+    /// rows, how each feature gets there, each output's score for all rows, and what
+    /// finds its line over them, if leaves have lines.
     Table {
         x: &'a Matrix,
         raw: &'a [Option<Raw>],
         base: &'a [f64],
-        lines: &'a [Whole],
+        lines: Lines<'a>,
     },
+}
+
+/// Finds lines over all rows from the bins of some, and from what a device told of all,
+/// if it did.
+type Lines<'a> = &'a dyn Fn(&Liner, &Bins, Option<&Told>) -> Result<Vec<Whole>>;
+
+/// The targets of all rows, added up by a device.
+pub(super) struct Told {
+    /// As [`Forge::halves`] gives them, and for how many classes.
+    sums: Vec<[u32; 2]>,
+    k: usize,
+    /// How targets became whole numbers, and a number near them.
+    scale: Scale,
+    near: f64,
+}
+
+impl Told {
+    /// By feature, half of the rows and code: the sum of the Hessians of output `class`,
+    /// and what that of the gradients is less than 0. `grad` gives a row's gradient and
+    /// Hessian by its target, which both follow in a line, where targets are amounts.
+    pub fn halves(&self, class: usize, grad: impl Fn(f64) -> (f64, f64)) -> Vec<f64> {
+        let (k, Scale([from, by])) = (self.k, self.scale);
+        // Those of two targets; the sums are as far along from the first to the second.
+        let (one, two) = if k > 1 {
+            (grad(((class + 1) % k) as f64), grad(class as f64))
+        } else {
+            (grad(self.near), grad(self.near + 1.0))
+        };
+        let mut out = Vec::with_capacity(self.sums.len() / k * 2);
+        for cells in self.sums.chunks_exact(k) {
+            let n: f64 = cells.iter().map(|c| f64::from(c[1])).sum();
+            let along = if k > 1 {
+                f64::from(cells[class][1])
+            } else {
+                n * (from - self.near) + f64::from(cells[0][0]) / by
+            };
+            let of = |one: f64, two: f64| n * one + along * (two - one);
+            out.extend([of(one.1, two.1), -of(one.0, two.0)]);
+        }
+        out
+    }
 }
 
 /// What is boosted.
@@ -116,7 +157,19 @@ impl Task<'_> {
         importance: &mut [f64],
         mut stops: impl FnMut(usize, &mut [Tree]) -> Result<bool>,
     ) -> Result<Option<Vec<Tree>>> {
-        let Some(plan) = self.plan(bins, importance) else {
+        // Which features are paired first hangs on what a line gains by them.
+        let mut gains = match (start, liner.as_deref()) {
+            (Start::Table { lines, .. }, Some(liner)) if self.lined && bins.d > PAIRED => {
+                let mut gains = try_vec(bins.d, 0.0)?;
+                Whole::count(&lines(liner, bins, None)?, self.learning_rate, &mut gains);
+                gains
+            }
+            _ => Vec::new(),
+        };
+        if gains.is_empty() {
+            gains.extend_from_slice(importance);
+        }
+        let Some(plan) = self.plan(bins, &gains) else {
             return Ok(None);
         };
         let (n, k) = (self.y.len(), self.k);
@@ -131,30 +184,34 @@ impl Task<'_> {
             .map(|(c, &m)| (c.len(), m))
             .collect();
         let (codes, scores): (&[u8], &[f32]) = match start {
-            Start::Scores(scores) => (&bins.cols, scores),
+            Start::Scores(scores, _) => (&bins.cols, scores),
             Start::Table { .. } => (&[], &[]),
         };
         let mut forge = Forge::new(self.device, &plan, codes, &cuts, &y, scores)?;
         let seed = |r: usize| ((r as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32;
         let mut trees: Vec<Tree> = Vec::new();
         let mut asked = 0;
-        if let Start::Table { .. } = start {
-            let Some(liner) = liner.as_deref_mut() else {
-                return Ok(None);
-            };
-            if !self.sort(&mut forge, start)? {
-                return Ok(None);
+        let lines = match start {
+            Start::Scores(_, lines) => lines.to_vec(),
+            Start::Table { .. } => {
+                let Some(liner) = liner.as_deref_mut() else {
+                    return Ok(None);
+                };
+                let Some(lines) = self.sort(&mut forge, start, bins, liner)? else {
+                    return Ok(None);
+                };
+                Whole::count(&lines, self.learning_rate, importance);
+                if !self.lined {
+                    forge.sorted();
+                }
+                lines
             }
-            self.move_cuts(&mut forge, bins, liner)?;
-            if !self.lined {
-                forge.sorted();
-            }
-        }
+        };
         let bins = &*bins;
         if let Some(liner) = liner.filter(|_| self.lined) {
             let (tops, table) = &liner.table()?;
             forge.slope(table, |f| match start {
-                Start::Scores(_) => liner.fine(f),
+                Start::Scores(..) => liner.fine(f),
                 Start::Table { .. } => &[],
             })?;
             let mut draft = Draft::default();
@@ -184,6 +241,11 @@ impl Task<'_> {
                     return Ok(None);
                 }
                 asked += 1;
+                if asked == 1 {
+                    for (tree, line) in trees.iter_mut().zip(&lines) {
+                        Liner::fold(tree, line);
+                    }
+                }
                 if stops(asked - 1, &mut trees[(asked - 1) * k..])? {
                     return Ok(Some(trees));
                 }
@@ -212,8 +274,16 @@ impl Task<'_> {
         Ok(Some(trees))
     }
 
-    /// Has the device sort the rows into bins, if it is to. `false` says that it can't.
-    fn sort(&self, forge: &mut Forge, start: &Start<'_>) -> Result<bool> {
+    /// Has the device sort the rows of a table into bins, whose cuts then move to where
+    /// the targets jump, and give them their first scores, and gives the lines that are
+    /// in these. `None` says that it can't.
+    fn sort(
+        &self,
+        forge: &mut Forge,
+        start: &Start<'_>,
+        bins: &mut Bins,
+        liner: &mut Liner,
+    ) -> Result<Option<Vec<Whole>>> {
         let &Start::Table {
             x,
             raw,
@@ -221,22 +291,80 @@ impl Task<'_> {
             lines,
         } = start
         else {
-            return Ok(true);
+            return Ok(None);
         };
-        let (d, k) = (x.cols(), self.k);
+        let d = x.cols();
         let mut near: Vec<f64> = Vec::with_capacity(d);
-        let (mut cuts, mut bins) = (Vec::with_capacity(d * 256), Vec::with_capacity(d * 256));
+        let (mut cuts, mut places) = (Vec::with_capacity(d * 256), Vec::with_capacity(d * 256));
         let mut ends = Vec::with_capacity(d);
         for raw in raw {
             let Some(raw) = raw else {
-                return Ok(false);
+                return Ok(None);
             };
             near.push(raw.near);
             cuts.extend(raw.cuts);
-            bins.extend(raw.bins);
+            places.extend(raw.bins);
             ends.push(raw.ends);
         }
-        // What each feature adds to the scores.
+        let sorted = forge.sort(&Values {
+            fill: &|first, to| {
+                super::simd::wide(
+                    #[inline(always)]
+                    || {
+                        let rows = x.as_slice()[first * d..].chunks_exact(d);
+                        for (to, row) in to.chunks_exact_mut(d).zip(rows) {
+                            for ((o, v), near) in to.iter_mut().zip(row).zip(&near) {
+                                *o = (v - near) as f32;
+                            }
+                        }
+                    },
+                );
+            },
+            cuts: &cuts,
+            bins: &places,
+            ends: &ends,
+        })?;
+        if !sorted {
+            return Ok(None);
+        }
+        let scale = Scale::of(self.y);
+        let whole = if self.lined {
+            let told = (scale.map(|scale| self.told(forge, scale, base[0]))).transpose()?;
+            lines(liner, bins, told.as_ref())?
+        } else {
+            Vec::new()
+        };
+        self.first(forge, base, &whole, &near)?;
+        if let Some(scale) = scale {
+            self.move_cuts(forge, scale, bins, liner)?;
+        }
+        Ok(Some(whole))
+    }
+
+    /// Has the device add up all rows' targets, which are near `base` if they are amounts
+    /// that may be far from 0.
+    fn told(&self, forge: &mut Forge, scale: Scale, base: f64) -> Result<Told> {
+        Ok(Told {
+            sums: forge.halves(self.short(scale), jumps::MOST)?,
+            k: self.k,
+            scale,
+            near: if matches!(self.obj, Obj::Squared) {
+                base
+            } else {
+                0.0
+            },
+        })
+    }
+
+    /// The scale for the targets that the device has.
+    fn short(&self, Scale([from, by]): Scale) -> [f32; 2] {
+        [(from - self.from) as f32, by as f32]
+    }
+
+    /// Gives sorted rows their first scores: each output's `base` and what its line says
+    /// of the values, which the device has less `near`.
+    fn first(&self, forge: &mut Forge, base: &[f64], lines: &[Whole], near: &[f64]) -> Result<()> {
+        let k = self.k;
         let parts = || lines.iter().map(Whole::parts);
         let mut on: Vec<usize> = (parts().flat_map(|p| p.1))
             .map(|t| t.feature as usize)
@@ -255,38 +383,21 @@ impl Task<'_> {
         let base: Vec<f32> = (base.iter().enumerate())
             .map(|(c, b)| (b - self.from + value(c)) as f32)
             .collect();
-        forge.sort(&Values {
-            fill: &|first, to| {
-                super::simd::wide(
-                    #[inline(always)]
-                    || {
-                        let rows = x.as_slice()[first * d..].chunks_exact(d);
-                        for (to, row) in to.chunks_exact_mut(d).zip(rows) {
-                            for ((o, v), near) in to.iter_mut().zip(row).zip(&near) {
-                                *o = (v - near) as f32;
-                            }
-                        }
-                    },
-                );
-            },
-            cuts: &cuts,
-            bins: &bins,
-            ends: &ends,
-            base: &base,
-            on: &on,
-            slopes: &slopes,
-        })
+        forge.first(&base, &on, &slopes)
     }
 
     /// Moves cuts to where the targets jump, and the rows with them, as
     /// [`Liner::move_cuts`] does.
-    fn move_cuts(&self, forge: &mut Forge, bins: &mut Bins, liner: &mut Liner) -> Result<()> {
+    fn move_cuts(
+        &self,
+        forge: &mut Forge,
+        scale: Scale,
+        bins: &mut Bins,
+        liner: &mut Liner,
+    ) -> Result<()> {
         /// Features taken together: their sums are half a megabyte each.
         const MANY: usize = 32;
-        let Some(Scale([from, by])) = Scale::of(self.y) else {
-            return Ok(());
-        };
-        let scale = [(from - self.from) as f32, by as f32];
+        let scale = self.short(scale);
         let on: Vec<usize> = liner.parted(&bins.cuts).collect();
         for on in on.chunks(MANY) {
             let sums = forge.part_sums(on, scale, jumps::MOST)?;
@@ -485,7 +596,8 @@ mod tests {
         let y = sketch::targets(&y).unwrap();
         let line = |b: &Bins, l: &Liner| {
             let stat = |i: usize| [1.0, -y[i] as f32];
-            let whole = l.whole(b, 1.0, Shared(None), stat, |v| v, 0.0).unwrap();
+            let whole = l.whole(b, 1.0, Shared(None), stat, (|v| v, 0.0), None);
+            let whole = whole.unwrap();
             let (value, terms) = whole.parts();
             (
                 value,
@@ -497,6 +609,65 @@ mod tests {
         };
         let own = line(&bins, &liner);
         assert!(own == line(&all, &other) && !own.1.is_empty());
+    }
+
+    /// The Hessians' and gradients' sums that follow from those of targets are those that
+    /// adding them up gives, but for how targets are rounded.
+    #[test]
+    fn sums_of_targets_tell_those_of_gradients() {
+        let mut rng = Rng::seed_from_u64(4);
+        let n = 40_000;
+        let w: Vec<f64> = (0..n).map(|_| rng.next_f64()).collect();
+        for (obj, k, from) in [
+            (Obj::Squared, 1, 1e6),
+            (Obj::Poisson, 1, 0.3),
+            (Obj::Gamma, 1, 0.3),
+            (Obj::Tweedie(1.4), 1, 0.3),
+            (Obj::Logistic(2.5), 1, -0.4),
+            (Obj::Softmax(3), 3, 0.2),
+        ] {
+            let y: Vec<f64> = (w.iter())
+                .map(|w| match obj {
+                    Obj::Squared => 1e6 + 3.0 * w,
+                    Obj::Logistic(_) => f64::from(u8::from(*w < 0.3)),
+                    Obj::Softmax(_) => (3.0 * w * w).floor(),
+                    _ => 2.0 * w,
+                })
+                .collect();
+            let scale = Scale::of(&y).unwrap();
+            let marks = scale.marks(&y).unwrap();
+            let near = if k == 1 && from > 1.0 { from } else { 0.0 };
+            // Four codes that say something of the targets.
+            let code = |i: usize| (4.0 * w[i]) as usize;
+            let mut sums = vec![[0u32; 2]; 4 * k];
+            for (i, mark) in marks.iter().enumerate() {
+                let to = &mut sums[code(i) * k + if k > 1 { y[i] as usize } else { 0 }];
+                let more = if k > 1 { 0 } else { *mark as u32 };
+                *to = [to[0] + more, to[1] + 1];
+            }
+            let told = Told {
+                sums,
+                k,
+                scale,
+                near,
+            };
+            let lse = 0.2 + 3f64.ln();
+            for class in 0..k {
+                let got = told.halves(class, |y| obj.grad(from, y, class, lse));
+                let mut want = vec![0.0; 8];
+                for (i, &y) in y.iter().enumerate() {
+                    let (g, h) = obj.grad(from, y, class, lse);
+                    want[2 * code(i)] += h;
+                    want[2 * code(i) + 1] -= g;
+                }
+                // Ten thousand rows a code, each rounded by about a hundredth.
+                let most = if k > 1 { 1e-6 } else { 5.0 };
+                for (got, want) in got.iter().zip(&want) {
+                    let off = (got - want).abs();
+                    assert!(off < most, "{obj:?} {class}: {got} {want}");
+                }
+            }
+        }
     }
 
     /// What a device works out with numbers of 32 bits is what the CPU does, also where
