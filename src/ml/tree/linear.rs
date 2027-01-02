@@ -28,6 +28,10 @@ use looma::prelude::*;
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
+mod even;
+
+pub(super) use even::{product, turn, Row, LANES, TURN};
+
 /// The most features of a line: those split on nearest to the leaf.
 const MOST: usize = 7;
 /// 1 and the features.
@@ -190,6 +194,7 @@ impl Lines {
 }
 
 /// What fitting lines to many trees shares.
+#[derive(Clone)]
 pub(super) struct Liner {
     at: Values,
     /// The least and the most that each feature's values count as.
@@ -202,15 +207,18 @@ pub(super) struct Liner {
     /// has more.
     leaves: Vec<u8>,
     many: Vec<u32>,
+    /// Whether `leaves` has those of the tree to be fitted next.
+    known: bool,
     sums: Vec<Sums>,
     draft: Draft,
+    sheet: even::Sheet,
 }
 
 /// The features that a leaf's path splits on, and how many.
 type Path = ([u32; MOST], usize);
 
 /// What giving a tree its lines writes down, kept from tree to tree.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Draft {
     /// Each node's parent.
     up: Vec<u32>,
@@ -219,6 +227,7 @@ pub(super) struct Draft {
 }
 
 /// What lines take the features' values for.
+#[derive(Clone)]
 struct Values {
     /// Each feature's mean, which values are taken from and missing ones are at.
     mids: Vec<f64>,
@@ -262,6 +271,18 @@ const NONE: Sums = Sums {
 /// A leaf's line: its value at the features' means over the leaf and its
 /// slopes, and those means.
 type Solution = ([f64; D], [f64; D]);
+
+/// A leaf's line, if it gets one, and where the values of its bins are from and to.
+#[derive(Clone, Copy)]
+struct Solved {
+    line: Option<Solution>,
+    spans: [[f64; 2]; MOST],
+}
+
+const NO_LINE: Solved = Solved {
+    line: None,
+    spans: [[0.0; 2]; MOST],
+};
 
 /// A leaf's number.
 trait Id: Copy + Send + Sync {
@@ -379,6 +400,8 @@ struct Fit<'a> {
     bins: &'a Bins,
     at: &'a Values,
     paths: &'a [Path],
+    /// Whether the rows' leaves are found.
+    known: bool,
 }
 
 impl Fit<'_> {
@@ -400,7 +423,9 @@ impl Fit<'_> {
                 let mut sorted = Sorted::new();
                 for (b, leaves) in leaves.chunks_mut(BLOCK).enumerate() {
                     let first = p * per + b * BLOCK;
-                    find(self.tree, self.bins, first, leaves);
+                    if !self.known {
+                        find(self.tree, self.bins, first, leaves);
+                    }
                     sorted.sort(leaves, count);
                     sorted.each(|l, rows| {
                         super::simd::fused(
@@ -1105,10 +1130,12 @@ impl Liner {
             ends: try_vec(d, [0.0; 2])?,
             least: try_vec(d, 0.0)?,
             places: Vec::new(),
+            known: false,
             leaves: try_vec(n, 0u8)?,
             many: Vec::new(),
             sums: Vec::new(),
             draft: Draft::default(),
+            sheet: even::Sheet::default(),
         })
     }
 
@@ -1642,6 +1669,13 @@ impl Liner {
         }
     }
 
+    /// Takes over the rows' `leaves` in the tree that is to be fitted next, which it
+    /// need not find then.
+    pub fn know(&mut self, leaves: &mut Vec<u8>) {
+        std::mem::swap(&mut self.leaves, leaves);
+        self.known = true;
+    }
+
     /// Gives the leaves of `t`, a tree of one output, their lines, for the
     /// Hessian and gradient that `stat` gives of each row. A line that may
     /// be further than `cap` from 0 is made smaller, if `cap` is not 0.
@@ -1676,6 +1710,7 @@ impl Liner {
             bins,
             at: &self.at,
             paths: at,
+            known: std::mem::take(&mut self.known),
         };
         if count <= 256 {
             fit.rows(&mut self.leaves, per, &mut self.sums, stat)?;
@@ -1748,10 +1783,21 @@ impl Liner {
         l: usize,
         path: &[u32],
         s: &mut Sums,
-        [lambda, cap]: [f64; 2],
+        penalty: [f64; 2],
     ) -> Solution {
+        let solved = self.solve(bins, path, s, penalty);
+        self.give(t, lines, l, path, &solved);
+        solved.line.unwrap_or_else(|| {
+            let mut flat = ([0.0; D], [0.0; D]);
+            flat.0[0] = t.values[l];
+            flat
+        })
+    }
+
+    /// Solves for the line of a leaf whose path splits on `path`, and whose rows add up
+    /// to `s`.
+    fn solve(&self, bins: &Bins, path: &[u32], s: &mut Sums, [lambda, cap]: [f64; 2]) -> Solved {
         let (mut least, mut wide) = ([0.0; D], [0.0; D]);
-        // Where the values of the leaf's bins are from and to.
         let mut spans = [[0.0; 2]; MOST];
         for (q, &f) in path.iter().enumerate() {
             let f = f as usize;
@@ -1763,12 +1809,11 @@ impl Liner {
             least[q + 1] = self.least[f];
             wide[q + 1] = (spans[q][1] - spans[q][0]).max(0.0).powi(2) / 12.0;
         }
-        let mut found = ([0.0; D], [0.0; D]);
-        found.0[0] = t.values[l];
-        if let Some((mut w, mean)) = s.solve(path.len() + 1, lambda, &least, &wide) {
+        let mut line = s.solve(path.len() + 1, lambda, &least, &wide);
+        if let Some((w, mean)) = &mut line {
             // The furthest from 0 that the line may be in the leaf.
             let mut far = w[0].abs();
-            for ((&f, span), (w, mean)) in path.iter().zip(&spans).zip(w.iter().zip(&mean).skip(1))
+            for ((&f, span), (w, mean)) in path.iter().zip(&spans).zip(w.iter().zip(&*mean).skip(1))
             {
                 let side = |v: f64| (v - self.at.mids[f as usize] - mean).abs();
                 far += w.abs() * side(span[0]).max(side(span[1]));
@@ -1776,8 +1821,15 @@ impl Liner {
             if cap > 0.0 && far > cap {
                 w.iter_mut().for_each(|w| *w *= cap / far);
             }
+        }
+        Solved { line, spans }
+    }
+
+    /// Gives leaf `l` of a tree the line found for it, if one was.
+    fn give(&self, t: &mut Tree, lines: &mut Lines, l: usize, path: &[u32], solved: &Solved) {
+        if let Some((w, mean)) = &solved.line {
             t.values[l] = w[0];
-            for (q, (&f, [lo, hi])) in path.iter().zip(spans).enumerate() {
+            for (q, (&f, [lo, hi])) in path.iter().zip(solved.spans).enumerate() {
                 let (slope, mid) = (w[q + 1], self.at.mids[f as usize]);
                 if slope != 0.0 {
                     lines.terms.push(Term {
@@ -1790,10 +1842,8 @@ impl Liner {
                     });
                 }
             }
-            found = (w, mean);
         }
         lines.starts.push(lines.terms.len() as u32);
-        found
     }
 
     /// What a device takes the features' values for: by feature the furthest

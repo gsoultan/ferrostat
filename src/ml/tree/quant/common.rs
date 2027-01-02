@@ -70,7 +70,7 @@ impl Common {
 
 /// Runs `f` with `len` zeros, on the stack for a histogram of as many outputs as
 /// trees here have.
-pub(super) fn with_room<R>(len: usize, f: impl FnOnce(&mut [f64]) -> R) -> Result<R> {
+pub(in crate::ml::tree) fn with_room<R>(len: usize, f: impl FnOnce(&mut [f64]) -> R) -> Result<R> {
     const ONE: usize = 2 * (256 + 3);
     const ALL: usize = (2 * MAX_CLASSES + 1) * (256 + 3);
     if len <= ONE {
