@@ -30,7 +30,7 @@ pub(super) const BLOCK: usize = 1 << 13;
 /// Rows whose gradients are computed side by side. Scores and statistics
 /// are stored so too: 64 rows of output 0, the same rows of output 1, and
 /// on, which turns every step over them into vector instructions.
-const SIDE: usize = 64;
+pub(super) const SIDE: usize = 64;
 
 /// Sixty-four rows of one output.
 type Side<T> = [T; SIDE];
@@ -533,7 +533,7 @@ fn read(grads: &[Side<f32>], lanes: usize, at: usize, i: usize, out: &mut [f32])
 /// The Hessians and gradients of up to 64 rows: `out` gets each output's
 /// two in turn, from the outputs' scores and the rows' targets.
 #[inline(always)]
-fn gradients(obj: Obj, scores: &[Side<f64>], y: &[f64], out: &mut [Side<f32>]) {
+pub(super) fn gradients(obj: Obj, scores: &[Side<f64>], y: &[f64], out: &mut [Side<f32>]) {
     let mut target = [0.0; SIDE];
     target[..y.len()].copy_from_slice(y);
     let (out, _) = out.as_chunks_mut::<2>();

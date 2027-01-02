@@ -137,6 +137,7 @@ pub(super) const DENSER: f64 = 4.0;
 pub(super) const SURE: f64 = 16.0;
 
 /// The binned training table.
+#[derive(Clone)]
 pub(crate) struct Bins {
     pub n: usize,
     pub d: usize,

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased: boosted trees train twice as fast on small tables
+
+- Trees whose nodes at one depth all ask the same question grow level by level over
+  columns: each row keeps the number of its node, a histogram holds the nodes of a
+  level side by side, and a tree's dozen steps go to cores that were called once.
+  Their lines, the scores and gradients of all rows, and the loss on validation rows
+  after every round are each one pass over the rows. On the 59 real tables of OpenML's
+  benchmark, training takes 40 s in place of 89 s and 145 processor seconds in place of
+  284 on a 4-core Xeon, as fast as LightGBM (41 s) and XGBoost (44 s). The errors are
+  the same on average: over three orders of the rows each, 0.999 of what they were for
+  amounts and 0.998 for classes. On 14 large tables and nine made-up ones they are the
+  same as before.
+
 ## Unreleased: boosted trees err less on noisy targets
 
 - A leaf with a line in it counts for less the more its own value may be noise, as its

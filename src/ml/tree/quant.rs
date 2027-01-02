@@ -34,7 +34,8 @@ use crate::ml::{emptied, grown, par, try_vec};
 use looma::prelude::*;
 
 mod common;
-use common::{with_room, Common};
+pub(super) use common::with_room;
+use common::Common;
 
 /// Nodes with no more rows than this are never worth sharing out.
 const SMALL: usize = 1 << 12;
@@ -601,41 +602,11 @@ impl QuantWork {
     ) -> Result<bool> {
         let w = 2 * self.pairs;
         self.n = grads.len() / w;
-        // The unit is the smallest at which no sum can overflow 31 bits
-        // and no value 15. The sums' blocks do not depend on the cores.
-        let mut sizes = [Size::default(); 64];
-        let blocks = par::block_count(self.n, 1);
-        par::blocks(&mut sizes[..blocks], self.n, 2 * w, |rows, out| {
-            super::simd::wide(
-                #[inline(always)]
-                || out.measure(&grads[rows.start * w..rows.end * w]),
-            );
-        });
-        let mut all = Size::default();
-        for s in &sizes[..blocks] {
-            all.add(s);
-        }
-        self.total = self.n;
-        if shared.on() {
-            self.total = shared.rows(self.n)?;
-            all.share(shared)?;
-        }
-        let room = (i32::MAX as usize).saturating_sub(self.total.saturating_mul(w)) as f64;
-        if room < 1e6 {
+        self.total = shared.rows(self.n)?;
+        let Some(units) = Units::of(grads, w, self.total, shared)? else {
             return Ok(false);
-        }
-        for c in 0..2 {
-            let unit = (all.sum[c] / room).max(f64::from(all.max[c]) / 32_000.0);
-            if !unit.is_finite() {
-                return Ok(false);
-            }
-            // Rounding adds a variance of at most |v| · unit per value:
-            // keep it under a hundredth of the values' own.
-            if unit * all.sum[c] > 0.01 * all.square[c] {
-                return Ok(false);
-            }
-            self.unit[c] = if unit > 0.0 { unit } else { 1.0 };
-        }
+        };
+        self.unit = units.unit;
         self.pack(bins, features, rows)?;
         let inv = self.unit.map(|u| (1.0 / u) as f32);
         let (stride, at) = (self.stride, self.at);
@@ -650,19 +621,7 @@ impl QuantWork {
                         let i0 = first + b * B;
                         let int = &mut int[..recs.len() / stride * w];
                         let vals = &grads[i0 * w..i0 * w + int.len()];
-                        // A hash of each value's place and the round, so
-                        // the rounding does not depend on the cores.
-                        let key = (seed as u32).wrapping_add((i0 * w) as u32);
-                        for (j, (v, q)) in vals.iter().zip(int.iter_mut()).enumerate() {
-                            let mut z = key.wrapping_add(j as u32).wrapping_mul(0x9E37_79B9);
-                            z = (z ^ (z >> 15)).wrapping_mul(0x2C1B_3C6D);
-                            z = (z ^ (z >> 12)).wrapping_mul(0x297A_2D39);
-                            let u = f32::from_bits(0x3F80_0000 | (z >> 9)) - 1.0;
-                            // The floor of a number made positive first,
-                            // so that dropping the fraction is the floor.
-                            let x = v * inv[j & 1] + (u + 32_768.0);
-                            *q = (x as i32 - 32_768) as i16;
-                        }
+                        round(vals, inv, seed, i0 * w, int);
                         for (rec, q) in recs.chunks_exact_mut(stride).zip(int.chunks_exact(w)) {
                             for (o, v) in
                                 rec[at..at + 2 * w].as_chunks_mut::<2>().0.iter_mut().zip(q)
@@ -678,15 +637,110 @@ impl QuantWork {
     }
 }
 
+/// What whole-number Hessians and gradients are worth.
+pub(super) struct Units {
+    pub unit: [f64; 2],
+    /// Whether all Hessians are one number.
+    pub alike: bool,
+}
+
+impl Units {
+    /// The units for `grads`, `w` numbers a row, of which the whole group has
+    /// `total`, or nothing when a few rows' gradients are so much larger than the
+    /// rest that no unit suits both.
+    pub fn of(grads: &[f32], w: usize, total: usize, shared: Shared<'_>) -> Result<Option<Self>> {
+        // The sums' blocks do not depend on the cores.
+        let mut sizes = [Size::default(); 64];
+        let n = grads.len() / w;
+        let blocks = par::block_count(n, 1);
+        par::blocks(&mut sizes[..blocks], n, 2 * w, |rows, out| {
+            super::simd::wide(
+                #[inline(always)]
+                || out.measure(&grads[rows.start * w..rows.end * w]),
+            );
+        });
+        Self::for_sizes(&sizes[..blocks], w, total, shared)
+    }
+
+    /// The same where blocks of the rows have these `sizes`.
+    pub fn for_sizes(
+        sizes: &[Size],
+        w: usize,
+        total: usize,
+        shared: Shared<'_>,
+    ) -> Result<Option<Self>> {
+        // The unit is the smallest at which no sum can overflow 31 bits
+        // and no value 15.
+        let mut all = Size::default();
+        for s in sizes {
+            all.add(s);
+        }
+        if shared.on() {
+            all.share(shared)?;
+        }
+        let room = (i32::MAX as usize).saturating_sub(total.saturating_mul(w)) as f64;
+        if room < 1e6 {
+            return Ok(None);
+        }
+        let mut units = [1.0; 2];
+        for c in 0..2 {
+            let unit = (all.sum[c] / room).max(f64::from(all.max[c]) / 32_000.0);
+            if !unit.is_finite() {
+                return Ok(None);
+            }
+            // Rounding adds a variance of at most |v| · unit per value:
+            // keep it under a hundredth of the values' own.
+            if unit * all.sum[c] > 0.01 * all.square[c] {
+                return Ok(None);
+            }
+            if unit > 0.0 {
+                units[c] = unit;
+            }
+        }
+        let count = (total * w / 2) as f64;
+        Ok(Some(Self {
+            unit: units,
+            alike: all.sum[0] == f64::from(all.max[0]) * count,
+        }))
+    }
+}
+
+/// Rounds `values`, which are Hessians and gradients in turn and the first of
+/// which is the `first`th, up or down at random to whole numbers of units, `inv`
+/// being 1 over those. A hash of a value's place and the `seed` draws, so that
+/// the rounding does not depend on the cores.
+#[inline(always)]
+pub(super) fn round(values: &[f32], inv: [f32; 2], seed: u64, first: usize, out: &mut [i16]) {
+    let key = (seed as u32).wrapping_add(first as u32);
+    for (j, (v, q)) in values.iter().zip(out).enumerate() {
+        let mut z = key.wrapping_add(j as u32).wrapping_mul(0x9E37_79B9);
+        z = (z ^ (z >> 15)).wrapping_mul(0x2C1B_3C6D);
+        z = (z ^ (z >> 12)).wrapping_mul(0x297A_2D39);
+        let u = f32::from_bits(0x3F80_0000 | (z >> 9)) - 1.0;
+        // The floor of a number made positive first, so that dropping the
+        // fraction is the floor.
+        let x = v * inv[j & 1] + (u + 32_768.0);
+        *q = (x as i32 - 32_768) as i16;
+    }
+}
+
 /// How large the Hessians and gradients are, in that order.
 #[derive(Clone, Copy, Default)]
-struct Size {
+pub(super) struct Size {
     max: [f32; 2],
     sum: [f64; 2],
     square: [f64; 2],
 }
 
 impl Size {
+    /// The size of some pairs.
+    #[inline(always)]
+    pub fn of(v: &[f32]) -> Self {
+        let mut out = Self::default();
+        out.measure(v);
+        out
+    }
+
     /// Measures pairs, adding their sizes up in short runs of `f32`s.
     #[inline(always)]
     fn measure(&mut self, v: &[f32]) {

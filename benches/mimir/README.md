@@ -125,20 +125,22 @@ nothing else running.
 
 |  | ferrostat | CatBoost | XGBoost | LightGBM |
 | :--- | ---: | ---: | ---: | ---: |
-| amounts, 36 tables | **0.983** | 1 | 1.023 | 1.018 |
-| classes, 23 tables | **0.965** | 1 | 1.002 | 0.988 |
-| best on | **35** | 14 | 2 | 8 |
-| seconds | 103 | 634 | 41 | **37** |
-| processor seconds | 321 | 1284 | 160 | **143** |
+| amounts, 36 tables | **0.970** | 1 | 1.023 | 1.018 |
+| classes, 23 tables | **0.969** | 1 | 0.998 | 0.988 |
+| best on | **34** | 14 | 2 | 9 |
+| seconds | **40** | 634 | 44 | 41 |
+| processor seconds | **145** | 1284 | 171 | 157 |
 
-XGBoost's log loss is not a number on one table of classes, which its mean leaves
-out. ferrostat errs less than CatBoost on 41 tables, than XGBoost on 52 and than
-LightGBM on 45, so it's the best guess but not the best everywhere. A few rows make up
-most of the error on the table 44062, where chance alone moves ferrostat's by half and
-its mean here by 1%. It takes
-longer than XGBoost and LightGBM here, for the small models with which it chooses
-its kind of trees, and its lines. The numbers that this choice goes by were set
-on these tables: expect a little less on others.
+ferrostat errs less than CatBoost on 39 tables, than XGBoost on 52 and than LightGBM
+on 45, so it's the best guess but not the best everywhere. A few rows make up most of
+the error on the table 44062, where chance alone moves ferrostat's by half and its
+mean here by 1%: without that table its amounts are 0.974 of CatBoost's. It is about
+as fast as LightGBM here, and it chooses its kind of trees with small models first.
+The trees whose nodes at one depth all ask the same question, which it takes on most
+of these tables, grow level by level over columns, with the cores called once for all
+the steps of a tree. The numbers that its choice goes by were set on these tables:
+expect a little less on others. XGBoost and LightGBM were timed one after the other
+with ferrostat; CatBoost's numbers are from an earlier run on the same machine.
 
 `real.py forest` and `real_tables ... model=forest` grow 100 trees as each library
 does by default. Below, the errors are against scikit-learn's.

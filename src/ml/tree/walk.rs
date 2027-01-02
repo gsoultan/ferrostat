@@ -146,13 +146,13 @@ impl Steps {
     }
 }
 
-/// Runs `f` with room for the `k` numbers of each of up to 64 rows: on the
+/// Runs `f` with room for the `k` numbers of each of up to 512 rows: on the
 /// stack unless `k` is large.
 pub(crate) fn with_block<R>(k: usize, f: impl FnOnce(&mut [f64]) -> R) -> Result<R> {
     const STACK: usize = 1024;
     if k <= STACK {
         let mut room = [0.0; STACK];
-        let rows = (STACK / k.max(1)).min(BLOCK);
+        let rows = (STACK / k.max(1)).min(8 * BLOCK);
         Ok(f(&mut room[..rows * k]))
     } else {
         Ok(f(&mut try_vec(k, 0.0)?))

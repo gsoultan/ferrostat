@@ -26,22 +26,27 @@
 mod bins;
 mod boost;
 mod category;
+mod crew;
 mod decision;
+mod even;
 mod forged;
 mod group;
 mod grow;
 mod isolation;
 mod jumps;
+mod levels;
 mod linear;
 mod packed;
 mod pairs;
 mod quant;
 mod sampled;
 mod saved;
+mod scored;
 pub(crate) mod simd;
 mod sketch;
 mod tuned;
 mod walk;
+mod watch;
 mod xgboost;
 
 use crate::error::{Result, StatError};
